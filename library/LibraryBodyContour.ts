@@ -1,0 +1,1934 @@
+// ============================================================================
+//  LibraryBodyContour.ts — [Э3.3 / модуль 12 карты §5.1] Body-контур:
+//  полный обход тела PDF (BM25 кеш-движок / линейный findRareTerms),
+//  outline-note-фолбэк, сборка body-полки и body-курсора.
+//
+//  КОНТРАКТ (оси режима, кросс-чек §4.1):
+//   in : ось `domainPriorityMode` ON (буст ×1.25) либо терминальная ветка
+//        OFF-семантики; ось `bodySearchCacheEnabled` выбирает ДВИЖОК
+//        (BM25-кеш vs линейный кап 50 файлов — C-7/B-4); ось 2
+//        `forceBodySearch` (совместно с ExtendedPass); вход
+//        gatherBodySwitchToIndex (ChatView body-index-switch).
+//   out: body-полка ShelfEntry[] в единой шкале [Э2]; курсор isBodyShelf.
+//   рёбра: ExtendedPass → tryBodyFallback («попытайся body, верни бандл или
+//        null» — узкий контракт межконтурного ребра по плану Э3);
+//        CursorNavigator → gatherBodySwitchToIndex; DeepSearch ← слияние
+//        body-попаданий в главную полку; ChapterSummary ← appendOutline….
+// ============================================================================
+//
+//  КАРТА МОДУЛЯ [Q8 DOCBLOCK MAP 2026-09-21] — 9 методов, 3 кластера
+//  (ответ на вопрос «почему эти методы в одном файле»):
+//
+//  Кластер A · outline-note fallback (UX-7) — контекст из outline-заметки,
+//    когда у PDF нет .translations.md. К body-поиску отношения НЕ имеет
+//    (это альтернатива переводу, не поиск) — кандидат на вынос в отдельный
+//    модуль при следующей волне рефакторинга.
+//      A1 useOutlineNoteAsFallback  — полный bundle из заметки (главный вход)
+//      A2 appendOutlineNoteFallback — добавить hit в чужой bundle (режим
+//                                     сравнения нескольких глав)
+//
+//  Кластер B · body-контур (ядро модуля):
+//      B1 tryBodyFallback           — оркестратор: гейты (пустые концепты,
+//                                     forceLibraryMode) → политика minConcepts
+//                                     → выбор движка (BM25-кеш searchInFiles /
+//                                     линейный findRareTerms) → domain-буст
+//                                     → делегирует сборку B2
+//      B2 gatherDeepFromBodyMatches — сборка bundle+cursor, 3 подшага:
+//                                     B3 (полка) → B4 (страница) → B5 (курсор)
+//      B3 bodyBuildShelf            — подшаг 1: пары «мэтч×outline» → полка
+//                                     глав (species-штраф, kind-прогрев,
+//                                     дедуп по главам, единая шкала)
+//      B4 bodyFetchPage             — подшаг 2: текст top-страницы; 4 ветки
+//                                     отказа → pushBodyFallbackHit
+//      B5 bodyBuildCursor           — подшаг 3: курсор isBodyShelf
+//      B6 emergencyIdfRerank        — IDF-переоценка линейного движка; ТОЛЬКО
+//                                     когда кеш включён, но отказал (из B1)
+//      B7 acquireBodyMatches        — [ВОЛНА 10 / DOMAIN-R2] тело B1
+//                                     (minConcepts + выбор движка + emergency-IDF
+//                                     + domainBoost), общее для B1 и B8
+//      B8 searchDomainShelfEntries  — [ВОЛНА 10 / DOMAIN-R2] доменная полка
+//                                     для фонового раунда 2 (полка без курсора)
+//
+//  Кластер C · UI-вход переключения:
+//      C1 gatherBodySwitchToIndex   — выбор entry в dropdown body-полки:
+//                                     fetch страницы по pdfLinktext+page,
+//                                     2 ветки отказа → pushBodyFallbackHit
+//      C2 gatherBodyChapterSwitch   — [ВОЛНА 11 / SHELF-CTX-BODY] выбор
+//                                     body-качественной entry в НЕ-body
+//                                     курсоре (deep-полка + раунд 2):
+//                                     контекст ГЛАВЫ по собственным данным
+//                                     записи (transFilePath + pageFrom/To),
+//                                     без повторного вывода из outline
+//
+//  Сцепка кластеров: A входит в контур как «нет перевода → заметка»;
+//  B — основной путь (кнопка ForceDeepSearch зовёт именно B1); C —
+//  продолжение B после первой выдачи (навигация по готовой полке).
+//
+//  ТЯЖЁЛАЯ МЕХАНИКА ДЕЛЕГИРОВАНА (в этом модуле её НЕТ — только вызовы):
+//    кешевый движок BM25 …… BodySearchCache.searchInFiles
+//    линейный движок ………… BodySearch.findRareTerms (TranslationIndex)
+//    текст страницы ………… pdfHelper.getTranslationForPage / getAvailablePages
+//    границы главы ………… chapterMap.resolveOutlineChapterForPdfPage
+//                              (pure в LibraryOutlineIndex)
+//    дедуп полки по главам … TextUtils.dedupeBodyShelfByChapter
+//    единая шкала [0..100] … LibraryShelfFinalizer.finalizeShelfScores
+//    species-штраф ………… LibraryScoring.computeSpeciesMismatchPenalty
+//    fallback-hit в bundle … shelfAssembly.pushBodyFallbackHit
+//    состав домена ………… extendedPass.collectDomainPdfBasenames
+// ============================================================================
+
+import { TFile } from 'obsidian';
+import { DebugLogger } from '../DebugLogger';
+import { cleanHeadingForScoring, stripPdfWikilinks, normalizePdfPath, dedupeBodyShelfByChapter, buildMatchContextExcerpt, foldYo, phraseIntersectPages, passesBodyConceptFilter } from '../TextUtils';
+import { TranslationIndex } from './BodySearch';
+import { isMainConcept } from '../concepts/ConceptBuilder';
+import type { Concept } from '../concepts/ConceptBuilder';
+import type { BodyMatch } from './BodySearch';
+import type { BodySearchCache } from './BodySearchCache';
+import type { LibraryBundle, LibraryCursor, ShelfEntry, LibraryDeepOptions, LibraryGatherOptions, OutlineMatch } from './LibraryRetrieverTypes';
+import { LIBRARY_CURSOR_VERSION, newCursorId } from './LibraryRetrieverTypes';
+import { bodyMatchHeading, extractSectionFromOutline, type ConcentrationOutlineMatch } from './LibraryOutlineIndex';
+// [Ф2b / Р3-1] Концентрационный скоринг: G-агрегат главы (pure).
+import { chapterAggregateG } from './LibraryBodySearchScoring';
+import { idfFile, computeMatchedTerms, clip, makeCiteWithAlias, headingForExtraction, noteName, computeSpeciesMismatchPenalty } from './LibraryScoring';
+import { finalizeShelfScores } from './LibraryShelfFinalizer';
+import type { QueryState, DeferredPassCtx } from './LibraryQueryState';
+import type { LibraryRetriever } from './LibraryRetriever';
+
+/**
+ * [TASK 16 / F4 — AUDIT H-2] Порог «файл-статья» для псевдо-глав Ф2b:
+ * файл без outline-резолва сворачивается в одну запись полки только при
+ * размере ≤ 60 страниц (7 статей корпуса — 16–33 стр.; книги без outline
+ * — Ocular 442 / Hematopathology 517 — остаются постраничными).
+ */
+export const PSEUDO_CHAPTER_MAX_PAGES = 60;
+
+export class LibraryBodyContour {
+    constructor(public readonly host: LibraryRetriever) {}
+
+    // ── Кластер A: outline-note fallback (UX-7) — карта модуля в шапке ──────
+
+    /**
+     * [AUDIT UX-7] Fallback: использовать содержимое outline-заметки как контекст
+     * для LLM, когда для PDF нет .translations.md файла.
+     *
+     * Вместо того чтобы молча пропустить entry (skipToNext), читаем outline-заметку
+     * целиком и отдаём её как hit text. LLM получает хотя бы какой-то контекст
+     * (часто outline-заметки содержат резюме главы, теги, описание).
+     *
+     * @returns LibraryBundle с hit из outline-заметки, или пустой bundle если
+     *          заметку не удалось прочитать.
+     */
+    public async useOutlineNoteAsFallback(
+        target: ShelfEntry,
+        link: { linktext: string; page: number; raw: string } | null,
+        opts: LibraryGatherOptions | LibraryDeepOptions,
+        bundle: LibraryBundle,
+        shelf: ShelfEntry[],
+        prevCursor: LibraryCursor,
+        targetIndex: number,
+    ): Promise<LibraryBundle> {
+        const debug = DebugLogger.lib;
+        const pageMaxChars = (opts as LibraryDeepOptions).pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+
+        let noteText: string | null = null;
+        let notePath = target.outlinePath;
+
+        try {
+            const file = this.host.app.vault.getAbstractFileByPath(target.outlinePath);
+            if (file instanceof TFile) {
+                const content = await this.host.app.vault.cachedRead(file);
+                // Извлекаем секцию под target.heading
+                noteText = this.host.chapterMap.extractSectionFromOutline(content, target.heading, target.headingRaw || '');
+            }
+        } catch (e) {
+            debug?.warn?.('useOutlineNoteAsFallback: failed to read outline', { error: e, path: notePath });
+        }
+
+        if (!noteText || !noteText.trim()) {
+            // Заметку не удалось прочитать — возвращаем empty bundle, но НЕ skipToNext.
+            // Пользователь явно выбрал эту entry; пусть видит пустой результат.
+            debug?.warn?.('useOutlineNoteAsFallback: note text empty', { path: notePath });
+            bundle.source = 'none';
+            bundle.hits = [];
+            bundle.cursor = { ...prevCursor, shelf };
+            return bundle;
+        }
+
+        const clippedText = this.host.clip(noteText, pageMaxChars);
+        const rawCite = link?.raw ?? `[[${notePath}]]`;
+
+        bundle.hits.push({
+            noteName: target.bookName,
+            filePath: notePath,
+            heading: target.heading,
+            text: `[Заметка без перевода PDF — используется содержимое outline-заметки]\n\n${clippedText}`,
+            source: 'section',
+            pdfName: link?.linktext,
+            pdfPage: link?.page,
+            rawCite,
+        });
+        bundle.source = 'library';
+        // [AUDIT] Это всё ещё 'library' path — просто без PDF-перевода.
+        // UI определяется hasTranslation = false на shelf entry, не searchPath.
+        if (!bundle.searchPath) bundle.searchPath = 'library';
+
+        // Mark target as visited + no-translation
+        target.visited = true;
+        target.hasTranslation = false;
+        target.currentPage = link?.page ?? 0;
+
+        const oldCurrent = shelf[prevCursor.currentIndex];
+        if (oldCurrent) oldCurrent.visited = true;
+
+        bundle.cursor = {
+            ...prevCursor,
+            shelf,
+            currentIndex: targetIndex,
+            outlinePath: notePath,
+            pdfLinktext: link?.linktext ?? '',
+            pdfPath: link?.linktext ?? notePath,
+            chapterFrom: link?.page ?? 0,
+            chapterTo: link?.page ?? 0,
+            availablePages: link?.page ? [link.page] : [0],
+            currentPage: link?.page ?? 0,
+            rawCite,
+            heading: target.heading,
+            bookName: target.bookName,
+            searchPath: 'library',
+            // [TAIL-LR-2 FIX] Сбросить navigation-affecting fields из prevCursor.
+            // Раньше isBodyShelf:true / isObsidianSearch:true / beyondChapter:true
+            // / kind:'article' утекали → gatherContinue маршрут'ил в неправильный
+            // handler (stepInBodyShelf вместо stepInBook, или early-return для
+            // obsidian-search). Теперь — fresh navigation state для новой главы.
+            isBodyShelf: false,
+            isObsidianSearch: false,
+            beyondChapter: false,
+            hasMoreInBook: false,  // нет transFile → нет more pages
+            navNote: undefined,
+            kind: 'book',
+            articleChunkIndex: 0,
+            cursorId: newCursorId(), cursorVersion: LIBRARY_CURSOR_VERSION,
+        };
+
+        debug?.info?.('useOutlineNoteAsFallback: complete', {
+            book: target.bookName,
+            heading: target.heading,
+            textChars: clippedText.length,
+        });
+
+        return bundle;
+    }
+
+
+    /**
+     * [AUDIT UX-7] Helper для gatherMultipleShelfChapters: добавить fallback-hit
+     * из outline-заметки в bundle, когда PDF/transFile недоступен.
+     *
+     * В отличие от useOutlineNoteAsFallback (который возвращает полный bundle),
+     * этот метод только добавляет hit в существующий bundle — для режима сравнения
+     * нескольких глав, где каждый hit добавляется отдельно.
+     */
+    public async appendOutlineNoteFallback(
+        bundle: LibraryBundle,
+        entry: ShelfEntry,
+        link: { linktext: string; page: number; raw: string } | null,
+        maxChars: number,
+    ): Promise<void> {
+        const debug = DebugLogger.lib;
+        try {
+            const file = this.host.app.vault.getAbstractFileByPath(entry.outlinePath);
+            if (!(file instanceof TFile)) {
+                debug?.warn?.('appendOutlineNoteFallback: outline file not found', { path: entry.outlinePath });
+                return;
+            }
+            const content = await this.host.app.vault.cachedRead(file);
+            const noteText = this.host.chapterMap.extractSectionFromOutline(content, entry.heading, entry.headingRaw || '');
+            if (!noteText || !noteText.trim()) return;
+
+            const clippedText = this.host.clip(noteText, maxChars);
+            const rawCite = link?.raw ?? `[[${entry.outlinePath}]]`;
+            bundle.hits.push({
+                noteName: entry.bookName,
+                filePath: entry.outlinePath,
+                heading: entry.heading,
+                text: `[Заметка без перевода PDF — используется содержимое outline-заметки]\n\n${clippedText}`,
+                source: 'section',
+                pdfName: link?.linktext,
+                pdfPage: link?.page,
+                rawCite,
+            });
+            bundle.source = 'library';
+            if (!bundle.searchPath) bundle.searchPath = 'library';
+        } catch (e) {
+            debug?.warn?.('appendOutlineNoteFallback: failed', { error: e, path: entry.outlinePath });
+        }
+    }
+
+
+    // ── Кластер B: body-контур (ядро модуля) — карта в шапке ────────────────
+
+    /**
+     * [AUDIT P2-7] Единый helper для body fallback.
+     *
+     * Заменяет 8 точек дублирующегося кода:
+     *   const bodyMatches = await this.host.translationIndex.findRareTerms(concepts, {...});
+     *   if (bodyMatches.length > 0) {
+     *       return await this.gatherDeepFromBodyMatches(bodyMatches, opts, bundle);
+     *   }
+     *
+     * Возвращает null, если body fallback ничего не нашёл — caller продолжает
+     * свой обычный path (section fallback / Obsidian search / etc).
+     *
+     * Также устанавливает bundle.searchPath = 'body' при успехе.
+     *
+     * @param concepts    Концепты из ConceptBuilder
+     * @param opts        Опции gather
+     * @param bundle      Текущий bundle (мутируется — добавляется searchPath)
+     * @param scoreTokens Токены для computeMatchedTerms (для подсветки в shelf)
+     */
+    public async tryBodyFallback(
+        concepts: Concept[],
+        opts: LibraryGatherOptions,
+        bundle: LibraryBundle,
+        scoreTokens: string[] = [],
+        qs: QueryState, // [Э3.1] состояние запроса
+        domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
+    ): Promise<LibraryBundle | null> {
+        if (concepts.length === 0) return null;
+        if (opts.forceLibraryMode === true) {
+            DebugLogger.lib?.info?.('tryBodyFallback: skipped (forceLibraryMode)');
+            return null;
+        }
+        const bodyMatches = await this.acquireBodyMatches(concepts, opts, qs, domainScope);
+        if (bodyMatches.length === 0) return null;
+
+        // [W-5 / B-9 / Э1.7] Единое условие для бандла и курсора (пустой
+        // scopeFiles = фактический полный обход → честная метка 'body').
+        bundle.searchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0 ? 'domain' : 'body';
+        // [W-5 / B-9 / Э1.7 — 2026-09-19] Метка режима летит и в КУРСОР
+        // (раньше — только в бандл пост-фактум: cursor.searchPath молча был
+        // 'body' даже в domain-режиме; юнит-инвариант: в domain-режиме
+        // cursor.searchPath === 'domain').
+        const cursorSearchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0
+            ? 'domain' as const : 'body' as const;
+        return await this.gatherDeepFromBodyMatches(
+            bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath);
+    }
+
+    /**
+     * [ВОЛНА 10 / DOMAIN-R2] Получение body-мэтчей — извлечено из
+     * tryBodyFallback ДОСЛОВНО (политика minConcepts + выбор движка BM25-кеш/
+     * линейный + emergency-IDF + domainBoost): теперь тот же конвейер
+     * обслуживает и tryBodyFallback (полный body/domain-фолбэк с курсором),
+     * и searchDomainShelfEntries (фоновый раунд 2 — форс-домен по
+     * оригинальным концептам, полка без курсора). bundle не нужен ни одному
+     * шагу — метод чист от бандла (searchPath-метки остаются в tryBodyFallback).
+     */
+    private async acquireBodyMatches(
+        concepts: Concept[],
+        opts: LibraryGatherOptions,
+        qs: QueryState, // [Э3.1] состояние запроса
+        domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
+    ): Promise<BodyMatch[]> {
+        const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
+        // [DS-2 FIX] Raise minConcepts for multi-concept queries (≥3 concepts).
+        // For 4-concept "алопеция, папулы, зуд, собака": minConcepts=2 → pages
+        // with only 1/4 match are discarded. Pages with 2/4, 3/4, 4/4 pass.
+        // For 1-2 concept queries: minConcepts=1 (unchanged behavior).
+        //
+        // [FIX body-search] Adopted Mentions plugin approach: AND-filtering by
+        // main concepts. Instead of just counting total matches, require that
+        // ALL main concepts (isMain=true) are present on the page. Additional
+        // concepts (species, subsubject) contribute to score but don't filter.
+        // This prevents files with only "собака" matching from dominating.
+        const mainConcepts = concepts.filter(isMainConcept);
+        const additionalConcepts = concepts.filter(c => !isMainConcept(c));
+        // [P0-b / §10.2] План S0.5: minConcepts = |R_hard| — арбитр допуска
+        // вместо mainCount-эвристики (R1: «main задаёт только точку входа»);
+        // full-AND v2 (hardConceptIdx) — в движки. Плана нет (S0.5 не
+        // построен/сбой) — прежняя mainCount-семантика.
+        const plan = qs.plan ?? null;
+        // Индексы плана валидны, только если concepts — ТОТ ЖЕ массив, по
+        // которому строился план (gatherInner: план строится по intake-concepts;
+        // тот же массив течёт в tryBodyFallback→acquireBodyMatches; прочие
+        // вызовы — forceBodySearch mains-only и т.п. — прежняя семантика).
+        // Проверка — по ссылке (plan.R[i].concept === concepts[idx]), R ≤ 10.
+        const planAligned = plan != null && plan.R.length > 0
+            && plan.R.every(p => p.idx < concepts.length && concepts[p.idx] === p.concept);
+        const planHardIdx = planAligned ? plan!.R_hard.map(p => p.idx) : undefined;
+        const planDriverIdx = planAligned && plan!.driver ? plan!.driver.idx : undefined;
+        // [P0-b] |R_hard| = 0 (soft-запрос «терапия…») — допуск не жёстче
+        // прежнего (≥1 концепта на файл/страницу): мягкие слова не фильтр, а
+        // скоринг (§10.5); полнота не пустеет.
+        const minConcepts = planHardIdx
+            ? Math.max(1, plan!.minConcepts)
+            : (mainConcepts.length > 0
+                ? mainConcepts.length  // ALL main concepts must match
+                : (concepts.length >= 3
+                    ? Math.max(1, Math.ceil(concepts.length * 0.5))
+                    : 1));
+        const bodySearchOpts: any = {
+            maxResults: maxHits * 5,
+            minConcepts,
+            // [P0-b / §10.3 стадии 4–5] full-AND v2 + драйверные кандидаты.
+            hardConceptIdx: planHardIdx,
+            driverConceptIdx: planDriverIdx,
+            // [S2-E / Р5-3 — Спринт 2] Политика REFERENCES: 'exclude' (default)
+            // — гейт P0-b; 'badge' — до-P0-b поведение (бейдж без штрафа).
+            // Оба движка (кеш searchInFiles + линейный findRareTerms) читают
+            // поле из этих opts.
+            referencesPolicy: qs.se.bodyReferencesPolicy === 'badge' ? 'badge' : 'exclude',
+        };
+        // [Ф2b / Р3-1] Концентрационный режим: CD-скоринг в searchInFiles +
+        // пер-файловый отбор вместо глобального среза. maxResults здесь —
+        // НЕ глобальный срез кеш-мэтчей (при concentrationMode searchInFiles
+        // его не применяет), а кап P2-12 partial-merge (кеш+линейные) и
+        // лимит линейного движка при полном фолбэке: поднят, чтобы частичный
+        // стем-фолбэк не срезал расширенную (пер-файловую) партию кеша до 30.
+        const concentrationMode = qs.se.deepSearchConcentrationMode === true;
+        if (concentrationMode) {
+            bodySearchOpts.maxResults = 600; // ~20 файлов × 30 страниц/файл
+            bodySearchOpts.concentrationMode = true;
+        }
+        if (domainScope?.scopeFiles && domainScope.scopeFiles.length > 0) {
+            bodySearchOpts.scopeFiles = domainScope.scopeFiles;
+        }
+
+        // [C-1+C-2 FIX] Использовать BodySearchCache если включён и доступен.
+        // Раньше: всегда вызывался translationIndex.findRareTerms — persistent cache
+        // был dead code, UI toggle bodySearchCacheEnabled был no-op.
+        // Теперь: если bodySearchCacheEnabled=true и plugin.bodySearchCache существует —
+        // используем searchInFiles (ускорение 5-10с → 0.1-0.3с).
+        // Fallback на findRareTerms при: cache disabled, cache miss, error.
+        const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false; // [Ф1] типизировано
+        const bodySearchCache = (this.host.plugin as any).bodySearchCache;
+        let bodyMatches: BodyMatch[] = [];
+        if (useCache && bodySearchCache && typeof bodySearchCache.searchInFiles === 'function') {
+            try {
+                // searchInFiles принимает transPaths первым аргументом.
+                // scopeFiles (domain-scoped) или все translation paths.
+                let transPaths = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0
+                    ? domainScope.scopeFiles
+                    : this.host.translationIndex.getAllTransPathsSync?.() ?? [];
+                // [P0-b / §10.3 стадия 3 / шаг 3 §8] FILE PRE-AND: файл-кандидат
+                // обязан содержать ВСЕ концепты R_hard на term-уровне (∩ файлов
+                // по постинг-листам termPages — в памяти, ДО всякого I/O; модель
+                // R3: 48 → 7 файлов). Soft-концепт с пустым files НЕ блокирует
+                // (§10.7: «soft с пустым files — не блокирует» — проверяется в
+                // скоринге). Пересечение пусто → честная пустота (rescue-раунд
+                // вызывателя); телеметрия — файлов отброшено (шаг 10).
+                if (planAligned && planHardIdx && planHardIdx.length > 0
+                    && typeof bodySearchCache.filesWithTerm === 'function') {
+                    try {
+                        const before = transPaths.length;
+                        let preAnd: string[] | null = null;
+                        // [§10.6] unindexed-концепт невидим termPages — его файлы
+                        // НЕ ограничивают пересечение (верифицируется текстом
+                        // стадий 4–5); иначе опечатка обнуляла бы F ложно.
+                        for (const p of plan!.R_hard) {
+                            if (p.unindexed) continue;
+                            const c = p.concept;
+                            let filesOfConcept: Set<string> | null = null;
+                            for (const term of c.terms) {
+                                const tl = term.toLowerCase();
+                                if (tl.length < 3) continue;
+                                for (const f of bodySearchCache.filesWithTerm(tl) as string[]) {
+                                    if (filesOfConcept === null) filesOfConcept = new Set();
+                                    filesOfConcept.add(f);
+                                }
+                            }
+                            if (filesOfConcept === null) { preAnd = []; break; } // files(c) = ∅ — F = ∅
+                            preAnd = preAnd === null
+                                ? [...filesOfConcept]
+                                : preAnd.filter(f => filesOfConcept!.has(f));
+                        }
+                        if (preAnd !== null) {
+                            const allowed = new Set(transPaths);
+                            preAnd = preAnd.filter(f => allowed.has(f));
+                            DebugLogger.lib?.info?.('[P0-b] file pre-AND (R_hard)', {
+                                filesBefore: before,
+                                filesAfter: preAnd.length,
+                                hardConcepts: planHardIdx.length,
+                            });
+                            qs.trace?.funnel?.({ filesDroppedByPreAnd: before - preAnd.length });
+                            transPaths = preAnd;
+                        }
+                    } catch { /* pre-AND не имеет права ломать body-поиск */ }
+                }
+                if (transPaths.length > 0) {
+                    bodyMatches = await bodySearchCache.searchInFiles(transPaths, concepts, bodySearchOpts);
+                    DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
+                        filesScanned: transPaths.length,
+                        matchesFound: bodyMatches.length,
+                    });
+                    // [FIX P2-12 / OVERHAUL] ЧАСТИЧНЫЙ фолбэк при непустом
+                    // результате: termPages-индекс содержит только точные
+                    // словарные токены — страница с «алопецией» (косвенный
+                    // падеж) не попадает в кандидаты, если другой концепт
+                    // запроса в кеше нашёлся (раньше линейный стем-движок
+                    // включался ТОЛЬКО при полном нуле — полнота выдачи
+                    // зависела от распределения точных/склонённых форм по
+                    // книгам). Теперь: маска concept-хитов из searchInFiles
+                    // показывает НЕпокрытые концепты → стем-скан ПО НИМ →
+                    // мердж (дедуп file+page, лучший скор). Гейт
+                    // bodyLinearFallbackEnabled уважается (OFF → поведение
+                    // прежнее, байт-в-байт).
+                    if (bodyMatches.length > 0
+                        && qs.se.bodyLinearFallbackEnabled !== false
+                        && Array.isArray((bodySearchCache as any).lastConceptHitMask)
+                        && (bodySearchCache as any).lastConceptHitMask.length === concepts.length
+                        && (bodySearchCache as any).lastConceptHitMask.some((h: boolean) => !h)) {
+                        const hitMask: boolean[] = (bodySearchCache as any).lastConceptHitMask;
+                        const uncovered = concepts.filter((_, i) => !hitMask[i]);
+                        const tPartial = Date.now();
+                        // [KH-7 / P0-d / Спринт 1 §3.2 — часть 1] Порог
+                        // ЧАСТИЧНОГО набора: min(minConcepts, uncovered.length)
+                        // — прежняя передача порога ПОЛНОГО набора делала
+                        // P2-12 фолбэк no-op'ом при ≥2 main (TX2: Фаза 1
+                        // требовала minConcepts из подмножества длиной меньше
+                        // порога → пусто всегда).
+                        const minConceptsPartial = Math.min(minConcepts, uncovered.length);
+                        const partialMatches = await this.host.translationIndex.findRareTerms(
+                            uncovered, {
+                                ...bodySearchOpts,
+                                minConcepts: minConceptsPartial,
+                                // [KH-7 — часть 2] Полный набор для ре-верификации
+                                // AND на каждой странице Фазы 2 (additional-only
+                                // страницы не проходят, E5 закрыт).
+                                verifyConcepts: concepts,
+                                verifyMinConcepts: minConcepts,
+                            });
+                        if (partialMatches.length > 0) {
+                            const seen = new Set(bodyMatches.map((m: BodyMatch) =>
+                                `${m.transFilePath}:${m.page}`));
+                            let merged = 0;
+                            // [KH-7 — часть 2] Ре-верификация полного AND на
+                            // гейте мерджа: passesBodyConceptFilter по ПОЛНОМУ
+                            // набору (perConcept записи — параллелен полному
+                            // набору, см. findRareTerms/gateConcepts) + запрет
+                            // additional-only (matchedMain ≥ 1 при mainCount ≥ 1
+                            // — следует из фильтра при minConcepts ≥ 1; при
+                            // mainCount = 0 фильтр требует covered ≥ порога
+                            // полного набора — протечка E5 закрыта и там).
+                            let rejectedByMergeGate = 0;
+                            for (const m of partialMatches) {
+                                const key = `${m.transFilePath}:${m.page}`;
+                                if (seen.has(key)) continue;
+                                const fullCoverage = {
+                                    matchedConcepts: m.matchedConcepts,
+                                    perConcept: m.perConcept ?? [],
+                                };
+                                if (!passesBodyConceptFilter(fullCoverage, concepts, minConcepts)) {
+                                    rejectedByMergeGate++;
+                                    continue;
+                                }
+                                seen.add(key);
+                                bodyMatches.push(m);
+                                merged++;
+                            }
+                            if (rejectedByMergeGate > 0) {
+                                qs.trace?.pass?.('partialMergeGateRejected', rejectedByMergeGate);
+                                DebugLogger.lib?.info?.('[KH-7] partial-фолбэк: страницы без полного AND отклонены гейтом мерджа', {
+                                    rejected: rejectedByMergeGate,
+                                    passed: merged,
+                                });
+                            }
+                            if (merged > 0) {
+                                bodyMatches.sort((a, b) => b.score - a.score);
+                                const cap = bodySearchOpts?.maxResults ?? 0;
+                                if (cap > 0 && bodyMatches.length > cap) {
+                                    bodyMatches = bodyMatches.slice(0, cap);
+                                }
+                                DebugLogger.lib?.info?.('[Body] cache partial blind-zone → linear stem-fallback по непокрытым концептам', {
+                                    uncoveredConcepts: uncovered.map(c => c.source?.slice(0, 30)),
+                                    partialMatches: partialMatches.length,
+                                    merged,
+                                    minConceptsPartial,
+                                    durationMs: Date.now() - tPartial,
+                                });
+                                qs.trace?.pass('linearStemPartialFallback');
+                            }
+                        }
+                    }
+                    // [ВОЛНА 20 / ZERO-HIT CASCADE — Layer 0→1] Кеш (словарный
+                    // гейт Phase A) дал 0 попаданий → линейный стем-движок по
+                    // ТЕМ ЖЕ переводам (findRareTerms: exact + стем RU ≥6,
+                    // без словарного гейта). Закрывает слепую зону кеша
+                    // (аудит body|deepsearch F1–F3/F4): терм вне словаря или
+                    // словарный терм в косвенных падежах. Гейт ненадёжного
+                    // якоря — НЕ здесь: upstream-гейты решают, дошёл ли
+                    // конвейер до body вообще (tryDomainThenBodyFallback —
+                    // симметрия с deep-точками); force-семантика
+                    // (forceBodySearch / фон-домен) наследуется вызывающим.
+                    // Флаг OFF → байт-в-байт статус-кво v1.9.8 (кеш без
+                    // фолбэка).
+                    if (bodyMatches.length === 0) {
+                        // [ВОЛНА 20 / F5-диагностика] Снимок k/N алиасов в
+                        // словарном индексе — для тега причины zero-hit записи
+                        // (layer0-blindzone vs not-in-corpus) на терминале.
+                        qs.bodyCacheAliasDiag = (bodySearchCache as any).lastAliasDiag ?? null;
+                        if (qs.se.bodyLinearFallbackEnabled !== false) {
+                            const tLinear = Date.now();
+                            bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+                            // Кеш ВКЛЮЧЁН и searchInFiles отработал — emergency-IDF
+                            // законен (статистика кеша доступна; паритет с веткой
+                            // transPaths-пусто выше).
+                            await this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs);
+                            DebugLogger.lib?.info?.('[Body] cache engine 0 hits → linear stem-fallback', {
+                                concepts: concepts.length,
+                                matched: bodyMatches.length,
+                                durationMs: Date.now() - tLinear,
+                            });
+                            qs.trace?.pass('linearStemFallback'); // [Э0.3] счётчик фолбэк-цепочки
+                        }
+                    }
+                } else {
+                    // transPaths пуст (translation plugin не загружен?) — fallback
+                    bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+                    // [Э5.11 / U-7] Кеш ВКЛЮЧЁН (useCache=true) — emergency-IDF
+                    // законен: статистика кеша доступна.
+                    await this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs);
+                }
+            } catch (e) {
+                DebugLogger.lib?.warn?.('tryBodyFallback: BodySearchCache failed, falling back to TranslationIndex', {
+                    error: e instanceof Error ? e.message : String(e),
+                });
+                bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+                // [Э5.11 / U-7] Кеш ВКЛЮЧЁН, но searchInFiles упал — emergency-IDF
+                // на доступной статистике (get мог сработать для отдельных файлов).
+                await this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs);
+            }
+        } else {
+            // Cache disabled or not available — use TranslationIndex.
+            // [Э5.11 / U-7 — 2026-09-20] Emergency-IDF ЗДЕСЬ БОЛЬШЕ НЕ РАБОТАЕТ:
+            // прежде линейный движок в этой ветке (флаг ВЫКЛ или объекта нет)
+            // всё равно читал bodySearchCache.get — отключённый пользователем
+            // кеш (устаревшая статистика + скрытый I/O). Теперь: флаг выключен →
+            // скоринг линейного движка дословный, без IDF-переоценки.
+            // (Кеш включён, но отказал — emergency-IDF выполняется в catch выше.)
+            bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+        }
+
+        // [ВОЛНА 10 / DOMAIN-R2] Пустой гейт принадлежит вызывающим:
+        // tryBodyFallback возвращает null, searchDomainShelfEntries — []; здесь
+        // метод всегда возвращает массив (возможно, пустой).
+
+        // [Ф4 / III.5.2 — лог-режим → включение] domainBoost для body-находок
+        // ПОЛНОГО обхода: ×(1 + 0.25·domainMatch) на BM25-скор + тег
+        // domainPriority (переносится на ShelfEntry в bodyBuildShelf).
+        // [Ф4-б / domain-boost-among-candidates — 2026-09-11] Состав домена —
+        // collectDomainPdfBasenames (СТРОКОВЫЕ basenames, ноль обращений к
+        // translation plugin), сверка — по basename PDF каждого body-мэтча:
+        // бустуем ТОЛЬКО кандидатов (найденные мэтчи), а не «все файлы на
+        // translations». Заменяет collectDomainTranslationPaths + has(transFilePath):
+        // резолв translation-файлов всех доменных книг (включая 40× slow path
+        // по Veterinary Surgical Oncology без перевода) больше не выполняется.
+        // Применяется ТОЛЬКО при полном обходе (не в fast-path-скоупе —
+        // анти-двойной-счёт III.5.6). Трейс-лог до/после — данные для ворот G4.
+        if (domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
+            const domains = this.host.intake.queryDomains(qs, concepts);
+            if (domains.length > 0) {
+                try {
+                    const domainPdfBasenames = await this.host.extendedPass.collectDomainPdfBasenames(domains);
+                    if (domainPdfBasenames.size > 0) {
+                        let boosted = 0;
+                        let noPdfPath = 0;
+                        const before = bodyMatches.slice(0, 5).map(m => ({
+                            file: this.host.noteName(m.transFilePath), page: m.page, score: Math.round(m.score * 100) / 100,
+                        }));
+                        for (const m of bodyMatches) {
+                            // Basename PDF мэтча (из frontmatter translations-файла);
+                            // пустой pdfPath (нет frontmatter) — буст не назначаем.
+                            const rawBase = (m.pdfPath || '').split('/').pop() ?? '';
+                            const mBase = normalizePdfPath(rawBase);
+                            if (!mBase) { noPdfPath++; continue; }
+                            if (domainPdfBasenames.has(mBase)) {
+                                m.score = m.score * 1.25; // (1 + 0.25 × domainMatch=1)
+                                m.domainPriority = true;
+                                boosted++;
+                            }
+                        }
+                        // Буст монотонен — порядок меняется только домен/недомен.
+                        bodyMatches.sort((a, b) => b.score - a.score);
+                        DebugLogger.lib?.info?.('[Ф4] body-fallback v2: domain-буст применён (полный обход, сверка среди кандидатов)', {
+                            domains,
+                            domainPdfs: domainPdfBasenames.size,
+                            matchesBoosted: boosted,
+                            matchesWithoutPdfPath: noPdfPath,
+                            totalMatches: bodyMatches.length,
+                            top5Before: before,
+                            top5After: bodyMatches.slice(0, 5).map(m => ({
+                                file: this.host.noteName(m.transFilePath), page: m.page, score: Math.round(m.score * 100) / 100,
+                                domainPriority: m.domainPriority === true,
+                            })),
+                        });
+                        qs.trace?.funnel({ domainBoostedMatches: boosted });
+                    }
+                } catch (e) {
+                    DebugLogger.lib?.debug?.('[Ф4] domain-буст error (non-fatal)', {
+                        error: e instanceof Error ? e.message : String(e),
+                    });
+                }
+            }
+        }
+        return bodyMatches;
+    }
+
+    /**
+     * [ВОЛНА 10 / DOMAIN-R2] Доменная полка для ФОНОВОГО раунда 2 — «форс-
+     * переход изначального запроса в domain search» (правка владельца к волне
+     * 9: не parents-термины и не повтор explosion — ОРИГИНАЛЬНЫЕ концепты
+     * запроса). Тот же поиск, что tryBodyFallback со scopeFiles (AND-фильтр
+     * main-концептов, BM25-кеш/линейный движок, emergency-IDF), но БЕЗ
+     * топ-страницы и курсора: фоновой раунд расширяет УЖЕ собранную полку
+     * (мердж — LibraryExtendedPass.mergeDomainShelfEntries), а не строит свой
+     * ответ. Возврат — bodyBuildShelf-полка (outline-резолв, дедуп по главам,
+     * matchedTerms, matchExcerpt-сниппеты, species-штраф): записи той же
+     * формы, что у настоящего domain-поиска. Гейты двойные (здесь и в раунде):
+     * пустые концепты / forceLibraryMode / пустой скоуп → [].
+     */
+    public async searchDomainShelfEntries(
+        concepts: Concept[],
+        opts: LibraryGatherOptions,
+        scoreTokens: string[],
+        qs: QueryState, // [Э3.1] состояние запроса
+        scopeTransPaths: string[],
+    ): Promise<ShelfEntry[]> {
+        if (concepts.length === 0) return [];
+        if (opts.forceLibraryMode === true) return [];
+        if (!scopeTransPaths || scopeTransPaths.length === 0) return [];
+        const bodyMatches = await this.acquireBodyMatches(concepts, opts, qs, { scopeFiles: scopeTransPaths });
+        if (bodyMatches.length === 0) return [];
+        const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
+        const { shelf } = await this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
+            reverseLookupLimit: maxHits * 5,
+            kindWarmup: qs.se.kindAwareCollection === true,
+            // [Ф2b / Р3-1] Фоновой доменный раунд ранжируется той же
+            // концентрацией — записи одной формы при мердже полок.
+            concentrationMode: qs.se.deepSearchConcentrationMode === true,
+            // [KS-4 / P0-d] база капа полки фоновой доменной партии.
+            maxHits,
+        });
+        return shelf;
+    }
+
+
+    /**
+     * [NEW] Построить bundle + cursor из BodyMatches (TranslationIndex fallback).
+     *
+     * Top-1 match → hit (с полной страницей + snippet).
+     * Остальные → shelf entries с уже заполненными pdfLinktext+page (lazy уже резолвнуты).
+     * Пользователь может переключаться через dropdown, как в обычной Library.
+     *
+     * [HOTFIX-16 / С1] Полка body-поиска = ГЛАВЫ, не страницы: bodyBuildShelf
+     * дедупит записи по (outlinePath, chapterFrom) — лучшая страница главы
+     * (max raw score) остаётся, pageHits = число совпавших страниц главы.
+     * Формат выровнен с library search (groupAndSelectByBook) и декларацией
+     * searchInFiles «Caller dedupes by (outlinePath, chapterFrom)».
+     */
+    public async gatherDeepFromBodyMatches(
+        bodyMatches: BodyMatch[],
+        opts: LibraryGatherOptions,
+        bundle: LibraryBundle,
+        scoreTokens: string[] = [],
+        concepts: Concept[] = [],
+        qs: QueryState, // [Э3.1] состояние запроса
+        searchPath: 'body' | 'domain' = 'body', // [W-5 / B-9 / Э1.7] метка режима в курсор
+    ): Promise<LibraryBundle> {
+        // [REFACTOR LR-2] Decomposed into 3 sub-methods.
+        if (bodyMatches.length === 0) return bundle;
+
+        // Sub-step 1: Reverse-lookup outlines + build shelf.
+        // [Э5.11 / B-5] лимит резолва = maxResults движка (maxHits×5);
+        // [Э5.6 / B-3] kind-прогрев (флаг kindAwareCollection);
+        // [Э5.7 / B-10] species-штраф полки (концепты прокинуты).
+        const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
+        const { shelf, top, topOutline, topHeading, topHeadingForExtraction,
+                topBookName, topOutlinePath } =
+            await this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
+                reverseLookupLimit: maxHits * 5,
+                kindWarmup: qs.se.kindAwareCollection === true,
+                trace: qs.trace ?? null, // [W1 / SPECIES-BY-NAME] счётчик speciesPenaltyByName
+                // [Ф2b / Р3-1] Концентрационный режим полки (флаг
+                // deepSearchConcentrationMode): CD/G/L-главы/псевдо-главы.
+                concentrationMode: qs.se.deepSearchConcentrationMode === true,
+                // [KS-4 / P0-d] база капа полки основного body-пути.
+                maxHits,
+            });
+
+        // [Ф2 / III.3.5 — C5-гэп] preResolveShelfTranslations для body-полки:
+        // до Ф2 вызывался ТОЛЬКО из deep-резолва — записи body-полки оставались
+        // с hasTranslation=undefined (UI не показывал секцию «Без перевода»).
+        // Fast-path в preResolve (pageCount>0 → true) делает это дёшево: у body-
+        // записей pageCount=1. Флаг OFF → не вызываем (базовое поведение).
+        if (qs.se.kindAwareCollection === true) {
+            await this.host.shelfAssembly.preResolveShelfTranslations(shelf);
+        }
+
+        // Sub-step 2: Fetch page text (handles pdfHelper unavailable + PDF not found).
+        // [FIX P2-15 = NEW-5 / OVERHAUL] searchPath передаётся в bodyFetchPage
+        // параметром: раньше метод затирал метку бандла хардкодом 'body' — в
+        // domain-режиме бандл-бейдж лгал («body»), а курсор говорил правду
+        // («domain»). Теперь единый источник истины — параметр режима.
+        const pageResult = await this.bodyFetchPage(
+            top, topOutline, topHeading, topHeadingForExtraction,
+            topBookName, topOutlinePath, opts, bundle, qs, searchPath,
+        );
+
+        // Sub-step 3: Build cursor + finalize bundle.
+        return this.bodyBuildCursor(
+            top, topOutline, topHeading, topBookName, topOutlinePath,
+            shelf, pageResult, opts, bundle, concepts, searchPath,
+        );
+    }
+
+    // ── Body sub-step 1: Reverse-lookup outlines + build shelf ────────────
+
+    /**
+     * [Э5.11 / U-7 — 2026-09-20] Emergency-IDF-переоценка линейного движка
+     * (Ф6 / III.7.5 — Изм. D). Вызывается ТОЛЬКО когда кеш ВКЛЮЧЁН, но линейный
+     * движок всё равно использован (searchInFiles упал / transPaths пуст):
+     * формулу I («концепты×10 + термы») сменяет IDF-переоценка на доступной
+     * статистике кеша. При ВЫКЛЮЧЕННОМ кеше НЕ вызывается (аудит U-7:
+     * чтение отключённого кеша = устаревшая статистика + скрытый I/O).
+     * Флаг perConceptEvidence OFF → линейный скоринг дословно.
+     */
+    private async emergencyIdfRerank(
+        bodyMatches: BodyMatch[],
+        concepts: Concept[],
+        bodySearchCache: BodySearchCache | undefined,
+        qs: QueryState,
+    ): Promise<void> {
+        if (qs.se.perConceptEvidence !== true || bodyMatches.length === 0) return;
+        try {
+            let reranked = 0;
+            for (const m of bodyMatches) {
+                const entry = bodySearchCache && typeof (bodySearchCache as any).get === 'function'
+                    ? await (bodySearchCache as any).get(m.transFilePath) : null;
+                const termPages = entry?.termPages as Map<string, number[]> | undefined;
+                const N: number = entry?.pagesCount ?? 0;
+                if (!termPages || N === 0) continue;
+                let idfSum = 0;
+                for (const c of concepts) {
+                    // [FIX P3-29 = M3.5 / OVERHAUL] DF берётся по объединению
+                    // страниц ВСЕХ алиасов ≥3 симв. (той же семантикой живёт
+                    // computeBM25), а не по первому алиасу концепта: первый
+                    // алиас может быть EN-вариантом/фразой/ё-формой — лукап
+                    // молча возвращал 0 и концепт пропускался. Плюс foldYo
+                    // ключа (P1-8-паритет) и фразовое пересечение (P1-7-паритет).
+                    const dfPages = new Set<number>();
+                    let dfObserved = false;
+                    for (const alias of c.terms) {
+                        const aliasLower = foldYo(alias.toLowerCase());
+                        if (aliasLower.length < 3) continue;
+                        const words = aliasLower.split(/\s+/).filter(w => w.length >= 3);
+                        const pages = words.length <= 1
+                            ? termPages.get(aliasLower)
+                            : phraseIntersectPages(termPages, words, 1, Infinity);
+                        if (pages && pages.length > 0) {
+                            dfObserved = true;
+                            for (const p of pages) dfPages.add(p);
+                        }
+                    }
+                    if (!dfObserved) continue;
+                    idfSum += idfFile(dfPages.size, N);
+                }
+                if (idfSum > 0) {
+                    m.score = m.score * (1 + idfSum * 0.25); // умеренный перевод в шкалу
+                    reranked++;
+                }
+            }
+            if (reranked > 0) {
+                bodyMatches.sort((a, b) => b.score - a.score);
+                DebugLogger.lib?.info?.('[Ф6/Э5.11] emergency: линейный движок IDF-переоценён', {
+                    matches: bodyMatches.length, reranked,
+                });
+            }
+        } catch (e) {
+            DebugLogger.lib?.debug?.('[Ф6] emergency IDF-rerank failed (non-fatal)', {
+                error: e instanceof Error ? e.message : String(e),
+            });
+        }
+    }
+
+    /**
+     * [TASK 16 / F4 — AUDIT H-2] Какие файлы без outline-резолва могут быть
+     * псевдо-главами (только статьи). Приоритет сигналов:
+     *   1. kindCache (прогрев kindWarmup): kind === 'article' | 'book';
+     *   2. availPagesCount из той же записи kindCache (прогрев сохранил
+     *      размер файла) ≤ PSEUDO_CHAPTER_MAX_PAGES;
+     *   3. запись кеша body-поиска: termPages.size (страницы с пилюлями —
+     *      нижняя граница страниц файла) ≤ порога;
+     *   4. нет сигналов (кеш выключен, прогрев не бежал) → false:
+     *      постраничные записи (легаси-поведение — безопасное направление,
+     *      «книга без outline» не станет whole-file «главой»).
+     */
+    private async resolvePseudoChapterFiles(
+        pairs: Array<{ m: BodyMatch; outline: OutlineMatch | null }>,
+    ): Promise<Map<string, boolean>> {
+        const result = new Map<string, boolean>();
+        const paths = [...new Set(
+            pairs.filter(p => !p.outline).map(p => p.m.transFilePath),
+        )];
+        if (paths.length === 0) return result;
+        const bsc = (this.host.plugin as any).bodySearchCache;
+        for (const path of paths) {
+            const cached = this.host.kindCache.get(path);
+            if (cached?.kind === 'article') { result.set(path, true); continue; }
+            if (cached?.kind === 'book') { result.set(path, false); continue; }
+            if (typeof cached?.availPagesCount === 'number' && cached.availPagesCount > 0) {
+                result.set(path, cached.availPagesCount <= PSEUDO_CHAPTER_MAX_PAGES);
+                continue;
+            }
+            try {
+                const entry = bsc && typeof bsc.get === 'function' ? await bsc.get(path) : null;
+                const pageCount = (entry as any)?.termPages?.size ?? 0;
+                result.set(path, pageCount > 0 && pageCount <= PSEUDO_CHAPTER_MAX_PAGES);
+            } catch { result.set(path, false); }
+        }
+        return result;
+    }
+
+    private async bodyBuildShelf(
+        bodyMatches: BodyMatch[],
+        scoreTokens: string[],
+        concepts: Concept[] = [],
+        opts: {
+            reverseLookupLimit?: number;
+            kindWarmup?: boolean;
+            /** [W1 / SPECIES-BY-NAME] Трейс вызывающего (qs.trace) — счётчик
+             *  speciesPenaltyByName; отсутствует = без телеметрии. */
+            trace?: { pass: (name: string, n?: number) => void } | null;
+            /** [Ф2b / Р3-1] Концентрационный режим (deepSearchConcentrationMode):
+             *  L-резолв глав + CD-сортировка + G-агрегат + дедуп по L-главам +
+             *  псевдо-главы. OFF → байт-в-байт прежнее поведение. */
+            concentrationMode?: boolean;
+            /** [KS-4 / P0-d / Спринт 1 §3.8] maxHits запроса — база капа полки
+             *  max(maxHits × 3, 24); undefined → DEFAULT_MAX_HITS хоста. */
+            maxHits?: number;
+        } = {},
+    ): Promise<{
+        shelf: ShelfEntry[];
+        top: BodyMatch;
+        topOutline: OutlineMatch | null;
+        topHeading: string;
+        topHeadingForExtraction: string | undefined;
+        topBookName: string;
+        topOutlinePath: string;
+    }> {
+        // [Э5.11 / B-5 — 2026-09-20] Лимит outline-резолва — из maxResults
+        // движка (maxHits×5), а не хардкод 50: при maxHits>10 записи за 50-й
+        // оставались постраничными (без глав). Минимум 50 — не сужать
+        // историческое покрытие при малых maxHits.
+        // [Ф2b] За флагом — ВСЕ мэтчи: партия уже ограничена движком
+        // (пер-файловый отбор 30), а G-группировка требует L-резолв каждой
+        // кандидатной страницы (coPages, max CD).
+        const concentrationMode = opts.concentrationMode === true;
+        const REVERSE_LOOKUP_LIMIT = concentrationMode
+            ? bodyMatches.length
+            : Math.max(50, opts.reverseLookupLimit ?? 50);
+        const outlines: (OutlineMatch | null)[] = new Array(bodyMatches.length).fill(null);
+        await Promise.all(
+            bodyMatches.slice(0, REVERSE_LOOKUP_LIMIT).map(async (m, i) => {
+                try {
+                    // [Ф2b / Р4-2] Концентрационный резолв: границы L-секции +
+                    // заголовок окна [L, L+2] (resolvedTopic) + chapterTitle.
+                    // Легаси-резолв — ближайшая пилюля любого уровня.
+                    outlines[i] = concentrationMode
+                        ? await this.host.chapterMap.resolveConcentrationChapterForPdfPage(m.pdfPath, m.page)
+                        : await this.host.chapterMap.resolveOutlineChapterForPdfPage(m.pdfPath, m.page);
+                } catch { /* outlines[i] stays null */ }
+            })
+        );
+
+        // Пары (мэтч × outline × heading) — единая точка для Э5.7/Э5.6.
+        // [Ф2b] chapterTitle — подзаголовок записи (объемлющая L-пилюля);
+        // за флагом heading = outline.heading = resolvedTopic (заголовок
+        // записи — пилюля окна [L, L+2], Р4-2).
+        interface BodyShelfPair { m: BodyMatch; outline: OutlineMatch | null; heading: string; score: number; chapterTitle?: string; }
+        const pairs: BodyShelfPair[] = bodyMatches.map((m, i) => ({
+            m,
+            outline: outlines[i],
+            heading: this.host.chapterMap.bodyMatchHeading(m.page, outlines[i]),
+            score: m.score,
+            chapterTitle: concentrationMode
+                ? (outlines[i] as ConcentrationOutlineMatch | null)?.chapterTitle : undefined,
+        }));
+
+        // [Э5.7 / B-10 / D-П1-гибрид — 2026-09-20] Species-штраф body-полки
+        // (тот же computeSpeciesMismatchPenalty, что в каскаде — HOTFIX 5.1):
+        // «мастоцитома КОШЕК прогноз» больше не поднимает body-главу «…У СОБАК».
+        // Штраф — к score ДО дедупа по главам (все страницы одной главы получают
+        // одинаковый штраф: внутренний порядок главы стабилен, межглавный
+        // порядок честно меняется → пересортировка пар). Без species-концепта
+        // в запросе — ноль работы, порядок bodyMatches сохранён дословно.
+        // Priority-теги — СКОУПЛЕНО до отдельного решения (C-10, запись §11 (12)).
+        // [Ф2b / Р6-3] За флагом концентрации штраф НЕ применяется: видовой
+        // сигнал — только ε-вес класса species в additional-gmean (0.3;
+        // отсутствующий вид оставляет слагаемое ε — лёгкий штраф, присутствующий
+        // — полную плотность). Решение пользователя Р6-3: ни species-штрафа,
+        // ни буста в body-канале; точка контроля — Q3 (спека §7).
+        if (!concentrationMode && concepts.some(c => c.class === 'species')) {
+            let speciesPenalized = 0;
+            // [W1 / SPECIES-BY-NAME] Каскад источников тот же, что в каскаде
+            // кандидатов: заголовок → имя pdf (basename — имя книги несёт вид,
+            // «Diseases of Companion Rats.pdf») → mapText (W2). Путь к pdf у
+            // BodyMatch есть всегда (frontmatter translations-файла).
+            let byName = 0;
+            for (const p of pairs) {
+                const pdfBase = String(p.m.pdfPath ?? '').split('/').pop() ?? '';
+                const r = computeSpeciesMismatchPenalty(p.heading, concepts, {
+                    noteName: pdfBase,
+                });
+                if (r.mismatch) {
+                    p.score = p.score * r.penalty; speciesPenalized++;
+                    if (r.source === 'noteName') byName++;
+                }
+            }
+            if (speciesPenalized > 0) {
+                pairs.sort((a, b) => b.score - a.score);
+                if (byName > 0) opts.trace?.pass?.('speciesPenaltyByName', byName);
+                DebugLogger.lib?.info?.('[Э5.7] bodyBuildShelf: species-штраф', {
+                    penalized: speciesPenalized, of: pairs.length,
+                    byNoteName: byName,
+                });
+            }
+        }
+
+        // [Э5.6 / B-3 / D-П1-гибрид — 2026-09-20] Kind-прогрев: точка чтения
+        // kind у body-полки была ([Ф2 / III.3.3]), но кеш никто не заполнял —
+        // body-путь идёт мимо collectCandidates. Batch resolveFileKindCached
+        // по уникальным путям (паттерн Ф2 из каскада); флаг OFF → без прогрева
+        // (базовое поведение: kind детектируется пост-поиском в deep-резолвах).
+        if (opts.kindWarmup === true && pairs.length > 0) {
+            const uniquePaths = [...new Set(pairs.map(p => p.outline?.outlinePath ?? p.m.transFilePath))];
+            await Promise.all(uniquePaths.map(async p => {
+                try { await this.host.resolveFileKindCached(p, null, 0); }
+                catch { /* kind не имеет права ломать body-полку */ }
+            }));
+        }
+
+        const topPair = pairs[0];
+        // [Ф2b] topOutline объявлен НИЖЕ (после G-блока): за флагом топ-глава
+        // определяется G-пересортировкой, а не pairs[0].
+
+        // [Ф2b / Р3-1] CD-сортировка пар: дедуп ниже оставляет ПЕРВУЮ запись
+        // главы — за флагом это должна быть страница с max CD (якорь главы,
+        // §4-5). Фолбэк на score — записи линейного фолбэка без cdScore
+        // (деградация при выключенном кеше).
+        // [KM-14 / P0-d] ДВУХПОЛОСНЫЙ компаратор: каскадные записи сортируются
+        // по CD/G, линейные — по своей сырой шкале МЕЖДУ СОБОЙ; полосы не
+        // смешиваются — раньше «cdScore ?? score» позволял линейной странице
+        // с raw 70 встать выше CD-якоря 0,8 → дедуп выбирал её якорем главы
+        // → глава теряла G-агрегат (D-3, сглаженный сигнал всей главы
+        // переигрывался скором одной страницы).
+        if (concentrationMode) {
+            pairs.sort((a, b) => {
+                const aLin = a.m.isLinear === true;
+                const bLin = b.m.isLinear === true;
+                if (aLin !== bLin) return aLin ? 1 : -1;   // каскадная полоса выше
+                if (aLin) return b.score - a.score;        // линейная — своя шкала
+                return (b.m.cdScore ?? b.score) - (a.m.cdScore ?? a.score); // каскадная — CD
+            });
+        }
+
+        // [Ф2b / §4-4] ПСЕВДО-ГЛАВЫ: мэтчи без L-секции (файл-статья без
+        // outline / якорь до первого L-заголовка) группируются по файлу —
+        // G по всему файлу (эмулятор V7: статьи = псевдо-главы). Диапазон —
+        // [min, max] страниц файла среди мэтчей; дедуп-ключ pageFrom = min
+        // сворачивает файл в ОДНУ запись (pageHits = coPages файла).
+        const pseudoRanges = new Map<string, { min: number; max: number }>();
+        if (concentrationMode) {
+            // [TASK 16 / F4 — AUDIT H-2] ГЕЙТ псевдо-глав: файл-КНИГА без
+            // outline (Ocular 442 стр., Hematopathology 517 стр.) больше НЕ
+            // сворачивается в одну whole-file запись — это раздувало G до
+            // ×3.40 (coPages-кап против ×2.39 истинной главы) и глотало полку
+            // одной записью. Псевдо-глава — только для СТАТЕЙ: kind из
+            // kindCache (прогрев kindWarmup выше, флаг kindAwareCollection
+            // default ON) либо число страниц ≤ PSEUDO_CHAPTER_MAX_PAGES
+            // (availPagesCount из kindCache / termPages кеша body-поиска).
+            const pseudoAllowed = await this.resolvePseudoChapterFiles(pairs);
+            for (const p of pairs) {
+                if (p.outline) continue;
+                if (pseudoAllowed.get(p.m.transFilePath) !== true) continue;
+                const cur = pseudoRanges.get(p.m.transFilePath);
+                if (!cur) pseudoRanges.set(p.m.transFilePath, { min: p.m.page, max: p.m.page });
+                else {
+                    if (p.m.page < cur.min) cur.min = p.m.page;
+                    if (p.m.page > cur.max) cur.max = p.m.page;
+                }
+            }
+        }
+
+        // [Ф2b] Связка запись→пара: топ-глава после G-пересортировки может
+        // отличаться от pairs[0] (G = maxCD × (1+ln(1+coPages)) — множитель
+        // coPages поднимает многостраничную главу над одностраничной с чуть
+        // большим CD, как в эмуляторе V7).
+        const pairOf = new Map<ShelfEntry, BodyShelfPair>();
+
+        const shelf: ShelfEntry[] = pairs.map((p, idx) => {
+            const pseudo = concentrationMode ? pseudoRanges.get(p.m.transFilePath) : undefined;
+            const entry: ShelfEntry = {
+                outlinePath: p.outline?.outlinePath ?? p.m.transFilePath,
+                bookName: p.outline?.bookName ?? this.host.noteName(p.m.transFilePath),
+                heading: p.heading,
+                headingRaw: p.outline?.headingRaw ?? '',
+                score: p.score,
+                // [Ф2 / III.3.3] kind записи body-полки — из kind-кэша (флаг ON).
+                // Если outline-резолв удался — это глава книги; без outline —
+                // переводной файл напрямую (статья или частичный перевод —
+                // решает каскад, не эвристика «есть outline»).
+                // [Э5.6] кеш прогревается выше (kindWarmup) — kind заполнен
+                // и для body-пути, а не только для каскадных кандидатов.
+                kind: this.host.kindCache.get(p.outline?.outlinePath ?? p.m.transFilePath)?.kind,
+                // [Ф4 / III.5.3] Тег domainPriority с body-находки (буст уже в score).
+                domainPriority: p.m.domainPriority === true ? true : undefined,
+                pdfLinktext: p.m.pdfPath,
+                page: p.m.page,
+                // [ВОЛНА 11 / SHELF-CTX-BODY] Путь translation-файла, который
+                // body-движок РЕАЛЬНО читал (источник сниппета matchExcerpt).
+                // Источник истины для gatherBodyChapterSwitch при клике по
+                // записи в НЕ-body курсоре: загрузка главы идёт по этому пути
+                // напрямую, а не по повторному выводу PDF/границ из
+                // outline-заметки + frontmatter pdf-source (у которых page
+                // записи = страница МЭТЧА, середина главы — ломает
+                // chapterPageRange приоритеты 0–3).
+                transFilePath: p.m.transFilePath,
+                rawCite: this.host.makeCiteWithAlias(p.m.pdfPath, p.m.page),
+                // [Ф2b] За флагом: топ-глава определяется ПОСЛЕ G-пересортировки
+                // (см. ниже) — visited/currentPage ставит G-блок; здесь все false.
+                visited: concentrationMode ? false : p === topPair,
+                pageCount: 1,
+                // [Ф2b] За флагом: pageFrom/pageTo — границы L-секции (wholeChapter
+                // Mode §4-7); псевдо-глава — диапазон совпавших страниц файла.
+                pageFrom: p.outline?.chapterFrom ?? (pseudo ? pseudo.min : p.m.page),
+                pageTo: p.outline?.chapterTo ?? (pseudo ? pseudo.max : p.m.page),
+                currentPage: concentrationMode ? undefined : (p === topPair ? p.m.page : undefined),
+                isTopMatch: idx < 3,
+                // [Ф2b / Р4-2] Подзаголовок записи — объемлющая L-пилюля
+                // («CHAPTER 117 · Гематология лагоморфов» рядом с «LEUKON»);
+                // CD якоря — payload-диагностика (§4-контракт: cdScore).
+                // Оба поля — ТОЛЬКО за флагом (OFF → байт-в-байт, даже если
+                // мэтчи случайно несут cdScore).
+                chapterTitle: p.chapterTitle,
+                cdScore: concentrationMode ? p.m.cdScore : undefined,
+                // [KM-14 / P0-d] Маркер линейного происхождения — на полку
+                // (телеметрия доли линейных в топе + защита от смешения шкал
+                // в финальной сортировке ниже).
+                isLinear: p.m.isLinear === true ? true : undefined,
+                // [Phase 1 / v24] Use cleaned heading for matchedTerms scoring.
+                // [WIKILINK-CLEAN] PDF-wikilinks вычищены — без фантомных
+                // matchedTerms из имени файла книги.
+                matchedTerms: this.host.computeMatchedTerms(
+                    scoreTokens, stripPdfWikilinks(cleanHeadingForScoring(p.heading))),
+                // [Волна 8 / SHELF-CONTEXT] Сниппет страницы, где body-движок
+                // нашёл совпадение (BodyMatch.snippet — окно ~800 симв. вокруг
+                // лучшего кластера концептов), свёрнутый в tooltip-блок ±10 слов.
+                // Дедуп по главам (dedupeBodyShelfByChapter) мутирует те же
+                // записи — сниппет лучшей страницы остаётся у выжившей записи.
+                matchExcerpt: buildMatchContextExcerpt(p.m.snippet, scoreTokens) || undefined,
+            };
+            pairOf.set(entry, p);
+            return entry;
+        });
+
+        // [HOTFIX-16 / С1] Дедуп полки по ГЛАВАМ. До фикса полка была = страницы
+        // (1:1 из BodyMatch): одна глава занимала много слотов, дубликаты
+        // заголовков в dropdown, а заявленный в доке searchInFiles «Caller
+        // dedupes by (outlinePath, chapterFrom)» не исполнялся. Канонический
+        // pure-helper в TextUtils: ключ (outlinePath, pageFrom ?? page);
+        // bodyMatches отсортированы по raw score desc → первая запись главы =
+        // её ЛУЧШАЯ страница; pageHits = сколько страниц главы совпало;
+        // visited/currentPage/isTopMatch пересчитываются по новым индексам.
+        // Записи без outline-резолва (за REVERSE_LOOKUP_LIMIT) остаются
+        // постраничными — поведение не хуже исходного.
+        const pagesIn = shelf.length;
+        const dedupedShelf = dedupeBodyShelfByChapter(shelf);
+        if (dedupedShelf.length !== pagesIn) {
+            DebugLogger.lib?.info?.('bodyBuildShelf: chapter dedup', {
+                pagesIn,
+                chaptersOut: dedupedShelf.length,
+                pagesCollapsed: pagesIn - dedupedShelf.length,
+                topChapters: dedupedShelf.slice(0, 3).map(s => ({
+                    heading: s.heading.slice(0, 50),
+                    page: s.page, pageHits: s.pageHits,
+                })),
+            });
+        }
+        const finalShelf = dedupedShelf;
+
+        // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
+        // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
+        // память страниц росла с полкой — KL-11-эвикция была мёртвой).
+        // Кап = max(maxHits × 3, 24): коэффициент 3 — запас для «расширить
+        // поиск» и курсорной навигации, 24 — нижняя планка для малых maxHits.
+        // Срез СНАЧАЛА, в текущем порядке пар (концентрация: двухполосная
+        // CD-сортировка :899 уже применена — усекается линейный хвост;
+        // не-концентрация: score-desc движка). Позиционные флаги
+        // (visited/currentPage/isTopMatch) относятся к голове полки (топ-3,
+        // pairs[0]) — усечение хвоста их не задевает.
+        // Счётчик «усечено N» — полпрозрачность (debug-лог + trace; инвариант 7:
+        // полка ≤ cap). Усечение ДО финализации — нормализуется итоговая партия.
+        const shelfCap = Math.max((opts.maxHits ?? this.host.DEFAULT_MAX_HITS) * 3, 24);
+        if (finalShelf.length > shelfCap) {
+            const truncatedCount = finalShelf.length - shelfCap;
+            // [KS-4] Срез хвоста: топ по двухполосной сортировке остаётся.
+            finalShelf.length = shelfCap;
+            opts.trace?.pass?.('shelfTruncated', truncatedCount);
+            DebugLogger.lib?.info?.('[KS-4] bodyBuildShelf: полка усечена до капа', {
+                cap: shelfCap,
+                truncated: truncatedCount,
+                maxHits: opts.maxHits ?? this.host.DEFAULT_MAX_HITS,
+            });
+            // [KS-4 / KL-11] Оживление LRU-эвикции: страницы файлов, чьи записи
+            // усечены (за пределами окна полки/курсора), вытесняются из
+            // pages-LRU первыми — память кеша отслеживает видимую полку.
+            try {
+                const bsc = (this.host.plugin as any).bodySearchCache;
+                if (bsc && typeof bsc.trimPagesLru === 'function') {
+                    const keep = new Set<string>();
+                    for (const e of finalShelf) {
+                        if (e.transFilePath) keep.add(e.transFilePath);
+                    }
+                    const evicted = bsc.trimPagesLru(keep);
+                    if (evicted > 0) {
+                        opts.trace?.pass?.('pagesLruTrimmed', evicted);
+                    }
+                }
+            } catch { /* телеметрический вызов — не имеет права ломать полку */ }
+        }
+
+        // ── [Ф2b / §4-8] G-АГРЕГАТ И ТОП-ГЛАВА КОНЦЕНТРАЦИОННОГО РЕЖИМА ────
+        // score записи = G = maxCD × (1 + ln(1 + coPages)) (coPages = pageHits
+        // дедупа, кап 10 — эмулятор V7); финальный порядок полки — по G;
+        // нормализация finalizeShelfScores ниже переводит шкалу в [0.01, 100]
+        // (finalScore = normalize(G), §4-8). isReferences — из pageFlags v6
+        // по ЯКОРНОЙ странице (Р5-3: пометка, скор не меняется). Записи без
+        // cdScore (линейный фолбэк при выключенном кеше) — прежний скор.
+        let concentrationTopPair: BodyShelfPair | null = null;
+        if (concentrationMode) {
+            // pageFlags по transFilePath выживших записей (кеш — дёшево;
+            // записи дедуплены, не страницы).
+            const refsByFile = new Map<string, Set<number>>();
+            const bsc = (this.host.plugin as any).bodySearchCache;
+            for (const e of finalShelf) {
+                if (!e.transFilePath || refsByFile.has(e.transFilePath)) continue;
+                try {
+                    const entry = bsc && typeof bsc.get === 'function'
+                        ? await bsc.get(e.transFilePath) : null;
+                    const refs = (entry as any)?.pageFlags?.references;
+                    refsByFile.set(e.transFilePath,
+                        Array.isArray(refs) ? new Set(refs) : new Set<number>());
+                } catch { refsByFile.set(e.transFilePath, new Set<number>()); }
+            }
+            for (const e of finalShelf) {
+                if (e.cdScore !== undefined) {
+                    e.score = chapterAggregateG(e.cdScore, e.pageHits ?? 1);
+                    e.chapterScore = e.score; // payload-диагностика (§4-контракт)
+                }
+                const refs = e.transFilePath ? refsByFile.get(e.transFilePath) : undefined;
+                if (refs && refs.has(e.page)) e.isReferences = true;
+            }
+            finalShelf.sort((a, b) => {
+                // [KM-14 / P0-d] Двухполосный финальный порядок: каскадные
+                // G-записи выше линейных (якорь не вытесняется); внутри
+                // полосы — по своей шкале (G / raw-score соответственно).
+                const aLin = a.isLinear === true;
+                const bLin = b.isLinear === true;
+                if (aLin !== bLin) return aLin ? 1 : -1;
+                return b.score - a.score;
+            });
+            // Позиционные флаги — по НОВЫМ индексам (паритет дедупа).
+            for (let i = 0; i < finalShelf.length; i++) {
+                finalShelf[i].visited = i === 0;
+                finalShelf[i].currentPage = i === 0 ? finalShelf[i].page : undefined;
+                finalShelf[i].isTopMatch = i < 3;
+            }
+            concentrationTopPair = finalShelf.length > 0
+                ? (pairOf.get(finalShelf[0]) ?? null) : null;
+            DebugLogger.lib?.info?.('[Ф2b] bodyBuildShelf: концентрационная полка', {
+                chapters: finalShelf.length,
+                top: finalShelf[0] ? {
+                    heading: finalShelf[0].heading.slice(0, 40),
+                    chapterTitle: finalShelf[0].chapterTitle?.slice(0, 40),
+                    page: finalShelf[0].page,
+                    pageHits: finalShelf[0].pageHits,
+                    cdScore: finalShelf[0].cdScore?.toFixed(3),
+                    G: finalShelf[0].score.toFixed(3),
+                } : null,
+            });
+        }
+
+        // [Э5.7] top — из пар (после возможной species-пересортировки): hit и
+        // первая запись полки согласованы, рассинхрона «hit ≠ shelf[0]» нет.
+        // [Ф2b] За флагом — пара топ-ГЛАВЫ (после G-пересортировки), а не
+        // глобально лучшей CD-страницы: G-множитель coPages может поднять
+        // многостраничную главу над одностраничной (поведение V7).
+        const effTopPair = concentrationTopPair ?? topPair;
+        const top = effTopPair.m;
+        const topHeading = effTopPair.heading; // = bodyMatchHeading(top.page, topOutline)
+        const topOutline = effTopPair.outline;
+        const topHeadingForExtraction = topOutline?.heading ?? undefined;
+        const topBookName = topOutline?.bookName ?? this.host.noteName(top.transFilePath);
+        const topOutlinePath = topOutline?.outlinePath ?? top.transFilePath;
+
+        // [Э2.3 / U-4 — 2026-09-19] Нормализация body-полки СТАЛА БЕЗУСЛОВНОЙ
+        // (раньше гейтилась matchKindChannels — посторонняя обязанность флага
+        // каналов, аудит U-4: пользователь, отключающий КАНАЛЫ, молча терял
+        // единую шкалу — полка оставалась в сырых баллах BM25, C-1). Математика
+        // не изменилась: лучший = 100 (max по rawScore ?? score), порядок
+        // стабилен (преобразование монотонно), floor 0.01, rawScore сохраняется
+        // для дебага (R11).
+        // [HOTFIX-16 / С1] Нормализация ПОСЛЕ дедупа: maxRaw всегда выживает
+        // (лучшая страница главы №1 = лучшая запись полки), значения выживших
+        // записей не меняются — порядок и шкала стабильны.
+        // [KM-14 / P0-d] Предмасштабирование ЛИНЕЙНОЙ полосы в смешанной
+        // партии (каскадная + линейная): линейная сырая шкала (10–70)
+        // несоизмерима с G (0–3,4) — без выравнивания глобальный max
+        // нормализации брала бы линейная запись, G-якоря схлопывались в
+        // ~1–5% шкалы, а скоры переставали согласовываться с двухполосным
+        // порядком. Полоса масштабируется так, чтобы её max оказался
+        // ЧУТЬ ниже max каскадной полосы (резерв ≤ основная): относительные
+        // различия внутри полосы сохраняются (мультипликативно).
+        const linEntries = finalShelf.filter(e => e.isLinear === true);
+        const casEntries = finalShelf.filter(e => e.isLinear !== true);
+        if (linEntries.length > 0 && casEntries.length > 0) {
+            const linMax = Math.max(...linEntries.map(e => e.score));
+            const casMax = Math.max(...casEntries.map(e => e.score));
+            if (linMax > 0 && casMax > 0 && linMax > casMax * 0.99) {
+                const scale = (casMax * 0.99) / linMax;
+                for (const e of linEntries) e.score = e.score * scale;
+            }
+        }
+        // [KM-14 / P0-d] Телеметрия: доля линейных записей в топ-полке —
+        // наблюдаемое понижение (debug-лог/GoldenRunner; план наблюдаемости
+        // §11 release-plan: «Полка: доля линейных записей в топе (KM-14)»).
+        if (linEntries.length > 0) {
+            const topN = Math.min(10, finalShelf.length);
+            const linearInTop = finalShelf.slice(0, topN)
+                .filter(e => e.isLinear === true).length;
+            DebugLogger.lib?.info?.('[KM-14] bodyBuildShelf: двухполосная полка (линейная полоса масштабирована)', {
+                linearEntries: linEntries.length,
+                cascadeEntries: casEntries.length,
+                linearInTop,
+                topN,
+            });
+            opts.trace?.pass?.('linearShelfEntries', linEntries.length);
+        }
+        finalizeShelfScores(finalShelf, 'body', { stashRawScore: true });
+
+        return { shelf: finalShelf, top, topOutline, topHeading, topHeadingForExtraction, topBookName, topOutlinePath };
+    }
+
+    // ── Body sub-step 2: Fetch page text ──────────────────────────────────
+
+    private async bodyFetchPage(
+        top: BodyMatch,
+        topOutline: OutlineMatch | null,
+        topHeading: string,
+        topHeadingForExtraction: string | undefined,
+        topBookName: string,
+        topOutlinePath: string,
+        opts: LibraryGatherOptions,
+        bundle: LibraryBundle,
+        qs: QueryState, // [Э3.1] состояние запроса
+        searchPath: 'body' | 'domain' = 'body', // [FIX P2-15 / OVERHAUL] метка режима — больше не хардкод
+    ): Promise<{ pageText: string | null; pdfFile: TFile | null; transFile: TFile | null; allPages: number[] }> {
+        const debug = DebugLogger.lib;
+        const maxChars = opts.deep?.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+
+        if (!this.host.pdfHelper.isAvailable()) this.host.pdfHelper.reconnect();
+        if (!this.host.pdfHelper.isAvailable()) {
+            debug.warn('bodyFetchPage: pdfHelper not available');
+            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
+                bookName: topBookName, outlinePath: topOutlinePath,
+                heading: topHeading, text: top.snippet, page: top.page,
+                pdfPath: top.pdfPath,
+            }, qs);
+            // [BUGFIX TLR-6] Fixed missing await.
+            const allPages = await (async () => {
+                const pdfF = this.host.resolvePdfFileCached(top.pdfPath, top.transFilePath);
+                if (!(pdfF instanceof TFile)) return [top.page];
+                const transF = await this.host.pdfHelper.findTranslationFile(pdfF);
+                if (!transF) return [top.page];
+                // [FIX-0.4] getAvailablePages is now async (content fallback awaits cachedRead).
+                const ap = await this.host.pdfHelper.getAvailablePages(transF);
+                return ap.length > 0 ? ap : [top.page];
+            })();
+            return { pageText: null, pdfFile: null, transFile: null, allPages };
+        }
+
+        const pdfFile = this.host.resolvePdfFile(top.pdfPath, top.transFilePath);
+        if (!(pdfFile instanceof TFile)) {
+            debug.warn('bodyFetchPage: pdfFile not found', { pdfPath: top.pdfPath });
+            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
+                bookName: topBookName, outlinePath: topOutlinePath,
+                heading: topHeading, text: top.snippet, page: top.page,
+                pdfPath: top.pdfPath,
+            }, qs);
+            return { pageText: null, pdfFile: null, transFile: null, allPages: [top.page] };
+        }
+
+        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        if (!transFile) {
+            debug.warn('bodyFetchPage: transFile not found');
+            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
+                bookName: topBookName, outlinePath: topOutlinePath,
+                heading: topHeading, text: top.snippet, page: top.page,
+                pdfPath: top.pdfPath,
+            }, qs);
+            return { pageText: null, pdfFile, transFile: null, allPages: [top.page] };
+        }
+
+        const pageText = await this.host.pdfHelper.getTranslationForPage(transFile, top.page, pdfFile, topHeadingForExtraction);
+        if (!pageText) {
+            debug.warn('bodyFetchPage: pageText empty', { page: top.page });
+            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
+                bookName: topBookName, outlinePath: topOutlinePath,
+                heading: topHeading, text: top.snippet, page: top.page,
+                pdfPath: top.pdfPath,
+            }, qs);
+            return { pageText: null, pdfFile, transFile, allPages: [top.page] };
+        }
+
+        // [FIX-0.4] getAvailablePages is now async; convert IIFE to async.
+        const allPages = await (async () => {
+            const ap = await this.host.pdfHelper.getAvailablePages(transFile);
+            return ap.length > 0 ? ap : [top.page];
+        })();
+
+        const clippedText = this.host.clip(pageText, maxChars);
+        const finalText = `${top.snippet}\n\n[Полная страница стр. ${top.page}]\n${clippedText}`;
+        bundle.hits.push({
+            noteName: topBookName, filePath: topOutlinePath, heading: topHeading,
+            text: finalText, source: 'pdf', pdfName: top.pdfPath, pdfPage: top.page,
+            rawCite: this.host.makeCiteWithAlias(top.pdfPath, top.page),
+            tags: this.host.readTagsByPath(topOutlinePath),
+        });
+        bundle.source = 'library';
+        // [FIX P2-15 = NEW-5 / OVERHAUL] Было: хардкод 'body' — затирал
+        // 'domain'-метку, поставленную tryBodyFallback:298. Телеметрия
+        // режима выдачи теперь сходится с бейджем продолжения (курсор).
+        bundle.searchPath = searchPath;
+
+        return { pageText: finalText, pdfFile, transFile, allPages };
+    }
+
+    // ── Body sub-step 3: Build cursor + finalize ──────────────────────────
+
+    /**
+     * [TASK 16 / F2 — AUDIT C-2] Страницы главы для availablePages body-курсора.
+     *
+     * Правила (паритет gatherBodyChapterSwitch / deep-пути):
+     *   1. Глава резолвнута (from < to): [from..to] ∩ avail — окно главы;
+     *      пустое пересечение (стюранный outline) — якорная страница.
+     *   2. Без outline, но файл — СТАТЬЯ (kindCache, прогрев kindWarmup):
+     *      весь файл — статья и есть «глава» (глубокий путь даёт article-chunk
+     *      того же масштаба, ARTICLE_CHUNK_SIZE = 15).
+     *   3. Без outline и kind неизвестен/книга — только якорная страница:
+     *      книга без outline больше НЕ разворачивается в «главу-на-всю-книгу»
+     *      (F4 делает её записи постраничными — то же решение на уровне полки).
+     *      Continue не ломается: hasMoreInBook/bookPages ведут за пределы.
+     */
+    private clampCursorPagesToChapter(
+        availPages: number[],
+        from: number,
+        to: number,
+        anchorPage: number,
+        outlinePath: string,
+    ): number[] {
+        const hasChapter = Number.isFinite(from) && Number.isFinite(to) && to > from;
+        if (hasChapter) {
+            const inRange = availPages.filter(p => p >= from && p <= to);
+            if (inRange.length > 0) return inRange;
+            return [anchorPage];
+        }
+        const kind = this.host.kindCache.get(outlinePath)?.kind;
+        if (kind === 'article') return availPages; // файл-статья = единица чтения
+        return [anchorPage];
+    }
+
+    private bodyBuildCursor(
+        top: BodyMatch,
+        topOutline: OutlineMatch | null,
+        topHeading: string,
+        topBookName: string,
+        topOutlinePath: string,
+        shelf: ShelfEntry[],
+        pageResult: { pageText: string | null; pdfFile: TFile | null; transFile: TFile | null; allPages: number[] },
+        opts: LibraryGatherOptions,
+        bundle: LibraryBundle,
+        concepts: Concept[] = [],
+        searchPath: 'body' | 'domain' = 'body', // [W-5 / B-9 / Э1.7] domain-метка из executeDomainScopedBodySearch
+    ): LibraryBundle {
+        const debug = DebugLogger.lib;
+
+        // [Phase 3.2 / B8 FIX] Populate mainConcept / additionalConcepts / secondaryWords
+        // from current concepts — same as deepExtractPage cursor. Previously these
+        // fields were missing → PR-29 cross-book references silently didn't work
+        // for body-search hits.
+        const mainConcept = concepts
+            .filter(isMainConcept)
+            .map(c => ({
+                terms: c.terms, source: c.source, class: c.class,
+                weight: c.weight, synonyms: c.synonyms, isPrevious: (c as any).isPrevious,
+            }));
+        const additionalConcepts = concepts
+            .filter(c => !isMainConcept(c))
+            .map(c => ({
+                terms: c.terms, source: c.source, class: c.class,
+                weight: c.weight, synonyms: c.synonyms, isPrevious: (c as any).isPrevious,
+            }));
+
+        // [TASK 16 / F2 — AUDIT C-2] availablePages body-курсора = страницы
+        // ГЛАВЫ, а не всей книги (паритет gatherBodyChapterSwitch/deep-пути):
+        // eager/фоновая карта, футер «стр. X из N», список страниц в промпте
+        // LLM и searchWithinChapter читают ИМЕННО availablePages — вся книга
+        // здесь давала «eager-карту сразу на всю книгу» (главный симптом
+        // владельца). hasMoreInBook считается по СТРАНИЦАМ КНИГИ (allPages) —
+        // Continue за пределами главы идёт через bookPages (stepLoadPage),
+        // навигация не ломается; beyond-переходы поддерживает
+        // originalChapterPages (шот на первом выходе за главу).
+        const chapterFrom = topOutline?.chapterFrom ?? top.page;
+        const chapterTo = topOutline?.chapterTo ?? top.page;
+        const chapterAvailPages = this.clampCursorPagesToChapter(
+            pageResult.allPages, chapterFrom, chapterTo, top.page, topOutlinePath,
+        );
+
+        bundle.cursor = {
+            outlinePath: topOutlinePath,
+            pdfLinktext: top.pdfPath,
+            pdfPath: pageResult.pdfFile?.path ?? top.pdfPath,
+            chapterFrom,
+            chapterTo,
+            availablePages: chapterAvailPages,
+            currentPage: top.page,
+            rawCite: this.host.makeCiteWithAlias(top.pdfPath, top.page),
+            heading: topHeading,
+            bookName: topBookName,
+            shelf, currentIndex: 0,
+            kind: topOutline ? 'book' : 'article',
+            articleChunkIndex: 0,
+            cursorId: newCursorId(), cursorVersion: LIBRARY_CURSOR_VERSION,
+            beyondChapter: false,
+            // [FIX P3-31 / OVERHAUL] Было: allPages.length > 1 — счётчик
+            // учитывал страницы ДО текущей: матч на последней странице книги
+            // давал один «пустой» Continue перед end-of-book. Теперь честный
+            // вопрос: есть ли страницы ПОСЛЕ текущей.
+            hasMoreInBook: pageResult.allPages.some(p => p > top.page),
+            isBodyShelf: true,
+            searchPath, // [W-5 / B-9 / Э1.7] было: хардкод 'body' (в domain-режиме — ложная метка)
+            outlineTags: this.host.readTagsByPath(topOutlinePath),
+            // [Phase 3.2 / B8 FIX] Concept context — was missing.
+            mainConcept: mainConcept.length > 0 ? mainConcept : undefined,
+            additionalConcepts: additionalConcepts.length > 0 ? additionalConcepts : undefined,
+            secondaryWords: [],
+        };
+
+        debug.info('gatherDeepFromBodyMatches: complete', {
+            matchesCount: shelf.length, topPage: top.page,
+            shelfSize: shelf.length, textChars: pageResult.pageText?.length ?? 0,
+            outlineResolved: !!topOutline, outlineHeading: topOutline?.heading,
+        });
+
+        return bundle;
+    }
+
+
+    // ── Кластер C: UI-вход переключения на body-shelf entry ─────────────────
+
+    /**
+     * [NEW] Переключение на body-shelf entry (из TranslationIndex).
+     *
+     * Shelf entries уже имеют pdfLinktext+page (lazy уже резолвнуты на этапе
+     * gatherDeepFromBodyMatches). Просто fetch'им страницу и обновляем cursor.
+     */
+    public async gatherBodySwitchToIndex(
+        cursor: LibraryCursor,
+        targetIndex: number,
+        opts: LibraryDeepOptions = {},
+        qs: QueryState = this.host.newQueryState(), // [Э3.1] отдельный вход из UI: свежее состояние
+    ): Promise<LibraryBundle> {
+        const debug = DebugLogger.lib;
+        const bundle: LibraryBundle = { note: null, hits: [], source: 'none', cursor };
+
+        if (!cursor.shelf || targetIndex < 0 || targetIndex >= cursor.shelf.length) {
+            debug.warn('gatherBodySwitchToIndex: invalid targetIndex', { targetIndex });
+            // [C-19 FIX] Set navStatus + Notice вместо silent return.
+            bundle.navStatus = 'cursor-pdf-unavailable';
+            return bundle;
+        }
+
+        const shelf = cursor.shelf.map(s => ({ ...s }));
+        const target = shelf[targetIndex];
+
+        if (!target.pdfLinktext || target.page === undefined) {
+            debug.warn('gatherBodySwitchToIndex: missing pdfLinktext/page', { target });
+            // [C-19 FIX] Set navStatus вместо silent return.
+            bundle.navStatus = 'cursor-pdf-unavailable';
+            return bundle;
+        }
+
+        if (!this.host.pdfHelper.isAvailable()) this.host.pdfHelper.reconnect();
+        if (!this.host.pdfHelper.isAvailable()) {
+            debug.warn('gatherBodySwitchToIndex: pdfHelper not available');
+            // [C-19 FIX] Set navStatus для UI badge.
+            bundle.navStatus = 'cursor-pdf-unavailable';
+            return bundle;
+        }
+
+        // [STREAMLINE-6] Раньше getFirstLinkpathDest fail'ил для basename-овых
+        // pdfLinktext. Теперь — используем resolvePdfFile с 4 стратегиями.
+        // [FIX performance] Use resolvePdfFileCached (was: this.host.resolvePdfFile — uncached,
+        // O(n) scan of all vault files on every body-shelf switch, 5-15 sec for large vaults).
+        const pdfFile = this.host.resolvePdfFileCached(target.pdfLinktext, target.outlinePath);
+        if (!(pdfFile instanceof TFile)) {
+            debug.warn('gatherBodySwitchToIndex: pdfFile not found (all strategies failed)', { pdfPath: target.pdfLinktext });
+            const fallbackText = target.matchedTerms?.length
+                ? `[Body match · совпало терминов: ${target.matchedTerms.length}]\n\nСтраница ${target.page} из ${target.bookName}. PDF не резолвится.`
+                : `Страница ${target.page} из ${target.bookName}. PDF не резолвится.`;
+            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
+                bookName: target.bookName, outlinePath: target.outlinePath,
+                heading: target.heading, text: fallbackText, page: target.page,
+                pdfPath: target.pdfLinktext,
+                existingRawCite: target.rawCite,
+            }, qs);
+            target.visited = true;
+            bundle.cursor = { ...cursor, shelf, currentIndex: targetIndex };
+            return bundle;
+        }
+
+        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        if (!transFile) {
+            debug.warn('gatherBodySwitchToIndex: transFile not found');
+            // [C-19 FIX] Set navStatus для UI badge.
+            bundle.navStatus = 'cursor-translation-missing';
+            return bundle;
+        }
+
+        // [PDF-FIX-6] Передаём target.heading для semantic extraction.
+        // [PHASE 2.4] headingForExtraction отбрасывает fake body-match heading.
+        const pageText = await this.host.pdfHelper.getTranslationForPage(
+            transFile, target.page, pdfFile, this.host.headingForExtraction(target.heading),
+        );
+        if (!pageText) {
+            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page });
+            // [C-19 FIX] Set navStatus + fallback hit (как bodyFetchPage).
+            bundle.navStatus = 'cursor-translation-missing';
+            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
+                bookName: target.bookName, outlinePath: target.outlinePath,
+                heading: target.heading,
+                text: `Страница ${target.page} из ${target.bookName}. Перевод страницы пуст или повреждён.`,
+                page: target.page,
+                pdfPath: target.pdfLinktext,
+                existingRawCite: target.rawCite,
+            }, qs);
+            bundle.cursor = { ...cursor, shelf, currentIndex: targetIndex };
+            return bundle;
+        }
+
+        const maxChars = opts.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+        const clippedText = this.host.clip(pageText, maxChars);
+
+        bundle.hits.push({
+            noteName: target.bookName,
+            filePath: target.outlinePath,
+            heading: target.heading,
+            text: clippedText,
+            source: 'pdf',
+            pdfName: target.pdfLinktext,
+            pdfPage: target.page,
+            rawCite: target.rawCite || this.host.makeCiteWithAlias(target.pdfLinktext, target.page),
+            // [PHASE 1 / prompt-system] Теги источника для multi-source prompt routing.
+            tags: this.host.readTagsByPath(target.outlinePath),
+        });
+        bundle.source = 'library';
+
+        // Mark visited
+        target.visited = true;
+        target.currentPage = target.page;
+        const oldCurrent = shelf[cursor.currentIndex];
+        if (oldCurrent) oldCurrent.visited = true;
+
+        // [TASK 16 / F2] Границы главы записи — до литерала курсора (окно
+        // availablePages ниже фильтруется по ним).
+        const switchChapterFrom = target.pageFrom ?? target.page;
+        const switchChapterTo = target.pageTo ?? target.page;
+
+        bundle.cursor = {
+            ...cursor,
+            // [FIX P2-16 / OVERHAUL] Ротация cursorId + сброс beyondChapter:
+            // спред наследовал старый id и флаг beyondChapter со всеми его
+            // последствиями (осиротевшая полка у подписчиков expansionReady,
+            // «пустой» Continue из-за унаследованного willBeyond-ветки).
+            // Родственные пути ротируют (gatherBodyChapterSwitch:1328,
+            // switchBuildResult: CursorNavigator:388, bodyBuildCursor:967) —
+            // этот метод был единственным исключением. Работает в паре с
+            // P1-3 (anti-staleness по ссылке — id-гейты подписчиков
+            // дополнительно различают свитчи).
+            cursorId: newCursorId(), cursorVersion: LIBRARY_CURSOR_VERSION,
+            beyondChapter: false,
+            originalChapterPages: undefined,
+            shelf,
+            currentIndex: targetIndex,
+            outlinePath: target.outlinePath,
+            pdfLinktext: target.pdfLinktext,
+            pdfPath: pdfFile.path,
+            currentPage: target.page,
+            // [Phase 3.1 / BS-24+25 FIX] Compute getAvailablePages once, reuse for
+            // both availablePages and hasMoreInBook (was 2 separate calls).
+            // [FIX-0.4] getAvailablePages is now async; convert spread IIFE to async.
+            // [TASK 16 / F2 — AUDIT C-2] Прежде здесь клались ВСЕ доступные
+            // страницы книги (комментарий «[AUDIT P1-3] Брать все
+            // availablePages PDF») — единственный switch-путь с whole-book
+            // availablePages. Потребители (eager/фоновая карта, футер, промпт
+            // LLM, searchWithinChapter, фолбэк «Вся глава») читают
+            // availablePages → карта разворачивалась на всю книгу. Теперь —
+            // окно главы записи ([pageFrom..pageTo] ∩ avail, паритет
+            // gatherBodyChapterSwitch); hasMoreInBook остаётся по страницам
+            // КНИГИ — Continue за главу работает (bookPages в stepLoadPage).
+            ...(await (async () => {
+                const ap = await this.host.pdfHelper.getAvailablePages(transFile);
+                const pages = ap.length > 0 ? ap : [target.page];
+                const inChapter = pages.filter(
+                    p => p >= switchChapterFrom && p <= switchChapterTo,
+                );
+                return {
+                    availablePages: inChapter.length > 0 ? inChapter : [target.page],
+                    hasMoreInBook: ap.some(p => p > (target.pageTo ?? target.page)),
+                };
+            })()),
+            chapterFrom: switchChapterFrom,
+            chapterTo: switchChapterTo,
+            heading: target.heading,
+            bookName: target.bookName,
+            rawCite: target.rawCite || this.host.makeCiteWithAlias(target.pdfLinktext, target.page),
+            isBodyShelf: false,  // [FIX body-shelf-switch] After switching to a specific shelf entry,
+                                 // treat as regular chapter — continuation goes through stepInBook, not stepInBodyShelf.
+            searchPath: 'body',  // Keep 'body' for badge display.
+            mainConcept: cursor.mainConcept,
+            additionalConcepts: cursor.additionalConcepts,
+            // [A5 FIX] secondaryWords — накапливаются (PR-21), ограничиваем last 5.
+            secondaryWords: cursor.secondaryWords
+                ? cursor.secondaryWords.slice(-5)
+                : undefined,
+        };
+
+        debug.info('gatherBodySwitchToIndex: complete', {
+            book: target.bookName,
+            page: target.page,
+            textChars: clippedText.length,
+        });
+
+        return bundle;
+    }
+
+    // ── Кластер C: C2 gatherBodyChapterSwitch (волна 11) ───────────────────
+
+    /**
+     * [ВОЛНА 11 / SHELF-CTX-BODY] Переключение на body-качественную запись
+     * НЕ-body курсора (deep-полка: доменный раунд 2 расширенного пасса и
+     * будущие body-каналы): контекст ГЛАВЫ по СОБСТВЕННЫМ данным записи.
+     *
+     * Зачем: прежний путь (CursorNavigator.gatherSwitchBook) выводит PDF-ссылку
+     * и границы главы заново из outline-заметки, а `page` body-записи — страница
+     * МЭТЧА (середина главы): приоритеты 0–3 chapterPageRange (page ===) не
+     * матчатся → priority 4 (linktext) ведёт в ПЕРВУЮ главу PDF; при неудаче
+     * резолва — useOutlineNoteAsFallback («ответ только по outline-заметке»).
+     * Источник истины записи: transFilePath (translation-файл, который
+     * body-движок уже читал — источник сниппета в tooltip) + pageFrom/pageTo
+     * (глава из outline-резолва). Маршрутизацию выполняет делегат
+     * LibraryRetriever.gatherSwitchToShelfIndex (LR-1).
+     *
+     * Форма результата — switchBuildResult: hit из перевода ГЛАВЫ + курсор с
+     * availablePages = chapterPages (follow-up поиск searchWithinChapter идёт
+     * по переводу этой главы). Отказ (нет transFile / все страницы пусты) —
+     * прежний последний рубеж useOutlineNoteAsFallback (A-4/A-5).
+     */
+    public async gatherBodyChapterSwitch(
+        cursor: LibraryCursor,
+        targetIndex: number,
+        opts: LibraryDeepOptions = {},
+    ): Promise<LibraryBundle> {
+        const debug = DebugLogger.lib;
+        const bundle: LibraryBundle = { note: null, hits: [], source: 'none', cursor };
+
+        if (!cursor.shelf || targetIndex < 0 || targetIndex >= cursor.shelf.length) {
+            debug?.warn?.('gatherBodyChapterSwitch: invalid targetIndex', { targetIndex });
+            return bundle;
+        }
+
+        const shelf = cursor.shelf.map(s => ({ ...s }));
+        const target = shelf[targetIndex];
+
+        // Источник истины — путь translation-файла из САМОЙ записи (RT-2/BC-3).
+        if (!target.transFilePath) {
+            debug?.warn?.('gatherBodyChapterSwitch: entry without transFilePath', {
+                heading: target.heading.slice(0, 50),
+            });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+
+        let transFile: TFile | null = null;
+        try {
+            const f = this.host.app.vault.getAbstractFileByPath(target.transFilePath);
+            if (f instanceof TFile) transFile = f;
+        } catch { /* non-fatal: невалидный путь записи → фолбэк ниже (A-10) */ }
+        if (!transFile) {
+            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+
+        // PDF — для цитат/курсора/айди; при неудаче загрузка НЕ гейтится (A-6):
+        // getTranslationForPage резолвит PDF сам из frontmatter перевода.
+        let pdfFile: TFile | null = null;
+        try {
+            if (target.pdfLinktext) {
+                pdfFile = this.host.resolvePdfFileCached(target.pdfLinktext, target.outlinePath);
+            }
+        } catch { /* non-fatal */ }
+        if (!(pdfFile instanceof TFile)) pdfFile = null;
+
+        // Диапазон главы — из записи (outline-резолв body-канала), кламп
+        // MAX_CHAPTER_SPAN — тот же предел, что у outline-пути (A-7).
+        const from = Math.max(1, target.pageFrom ?? target.page ?? 1);
+        const rawTo = Math.max(target.pageTo ?? target.page ?? from, from);
+        const to = Math.min(rawTo, from + this.host.MAX_CHAPTER_SPAN);
+        const chapterPages: number[] = [];
+        for (let p = from; p <= to; p++) chapterPages.push(p);
+
+        // Первая непустая страница главы (семантика switchResolveChapter).
+        // Ошибка чтения (A-10) — non-fatal: честный outline-фолбэк, движок жив.
+        let firstPage = chapterPages[0];
+        let pageText: string | null = null;
+        try {
+            for (const p of chapterPages) {
+                const txt = await this.host.pdfHelper.getTranslationForPage(
+                    transFile, p, pdfFile ?? undefined, this.host.headingForExtraction(target.heading),
+                );
+                if (txt && txt.trim()) { firstPage = p; pageText = txt; break; }
+            }
+        } catch (e) {
+            debug?.warn?.('gatherBodyChapterSwitch: page fetch failed (non-fatal)', {
+                error: e instanceof Error ? e.message : String(e),
+            });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+        if (!pageText) {
+            debug?.warn?.('gatherBodyChapterSwitch: all chapter pages empty', { from, to });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+
+        // [Паритет switchResolveChapter] additionalConcepts → лучшие страницы
+        // внутри главы (до 3 дополнительных страниц с additional-термами, A-9).
+        if (pdfFile && cursor.additionalConcepts && cursor.additionalConcepts.length > 0 && chapterPages.length > 1) {
+            try {
+                const additionalTerms = cursor.additionalConcepts.flatMap(c => c.terms);
+                if (additionalTerms.length > 0) {
+                    const bestPages = await this.host.deep.findBestPagesForTerms(
+                        transFile, chapterPages, additionalTerms, pdfFile, target.heading,
+                    );
+                    const additionalPages = bestPages.filter(p => p !== firstPage);
+                    if (additionalPages.length > 0) {
+                        const pageTextMap = await this.host.pdfHelper.getTranslationForPages(
+                            transFile, [firstPage, ...additionalPages].sort((a, b) => a - b), pdfFile, target.heading,
+                        );
+                        const parts: string[] = [];
+                        for (const p of [firstPage, ...additionalPages].sort((a, b) => a - b)) {
+                            const txt = pageTextMap.get(p);
+                            if (!txt || !txt.trim()) continue;
+                            parts.push(`--- стр. ${p} ---\n${txt}`);
+                        }
+                        if (parts.length > 0) {
+                            pageText = parts.join('\n\n');
+                            debug?.info?.('gatherBodyChapterSwitch: additional pages loaded', {
+                                firstPage, additionalPages,
+                            });
+                        }
+                    }
+                }
+            } catch { /* non-fatal: additional-дозагрузка не валит главу (A-10) */ }
+        }
+
+        const maxChars = opts.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+        const clippedText = this.host.clip(pageText, maxChars);
+        const rawCite = target.rawCite
+            || this.host.makeCiteWithAlias(target.pdfLinktext ?? target.transFilePath, firstPage);
+
+        bundle.hits.push({
+            noteName: target.bookName,
+            filePath: target.outlinePath,
+            heading: target.heading,
+            text: clippedText,
+            source: 'pdf',
+            pdfName: target.pdfLinktext,
+            pdfPage: firstPage,
+            rawCite,
+            // [PHASE 1 / prompt-system] Теги источника для multi-source routing.
+            tags: this.host.readTagsByPath(target.outlinePath),
+        });
+        bundle.source = 'library';
+        if (!bundle.searchPath) bundle.searchPath = 'body';
+
+        // Пометки записи — как у switchBuildResult (глава загружена целиком).
+        target.visited = true;
+        target.currentPage = firstPage;
+        target.pageFrom = from;
+        target.pageTo = to;
+        target.pageCount = chapterPages.length;
+
+        const oldCurrent = shelf[cursor.currentIndex];
+        if (oldCurrent) oldCurrent.visited = true;
+
+        let hasMoreInBook = false;
+        try {
+            const ap = await this.host.pdfHelper.getAvailablePages(transFile);
+            hasMoreInBook = ap.some(p => p > to);
+        } catch { /* non-fatal */ }
+
+        bundle.cursor = {
+            ...cursor,
+            shelf,
+            currentIndex: targetIndex,
+            outlinePath: target.outlinePath,
+            pdfLinktext: target.pdfLinktext ?? '',
+            pdfPath: pdfFile?.path ?? target.pdfLinktext ?? target.transFilePath,
+            chapterFrom: from,
+            chapterTo: to,
+            availablePages: chapterPages,
+            currentPage: firstPage,
+            rawCite,
+            heading: target.heading,
+            bookName: target.bookName,
+            kind: (target.kind === 'article' ? 'article' : 'book') as 'book' | 'article',
+            articleChunkIndex: 0,
+            cursorId: newCursorId(),
+            cursorVersion: LIBRARY_CURSOR_VERSION,
+            beyondChapter: false,
+            hasMoreInBook,
+            // [TAIL-LR-2 паритет] Свежее navigation-состояние для новой главы:
+            // метки предыдущего cursor-режима не утекают в gatherContinue.
+            isBodyShelf: false,
+            isObsidianSearch: false,
+            navNote: undefined,
+            outlineTags: this.host.readTagsByPath(target.outlinePath),
+            mainConcept: cursor.mainConcept,
+            additionalConcepts: cursor.additionalConcepts,
+            secondaryWords: cursor.secondaryWords,
+            // [C-16 паритет] searchPath — 'body': глава пришла из body-канала
+            // (раунд 2 расширенного пасса) — бейдж пути выдачи честный.
+            searchPath: 'body',
+        };
+
+        debug?.info?.('gatherBodyChapterSwitch: complete', {
+            book: target.bookName,
+            heading: target.heading.slice(0, 50),
+            from, to, firstPage,
+            textChars: clippedText.length,
+        });
+
+        return bundle;
+    }
+
+}
