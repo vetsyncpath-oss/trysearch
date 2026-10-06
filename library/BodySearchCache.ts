@@ -1,3 +1,4 @@
+import { snapshotConceptDf, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  BodySearchCache.ts
 //
@@ -61,7 +62,7 @@
 
 import { App, TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, cutRuInflection, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
+import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
 import {
     scorePage,
     isLikelyIndexPage,
@@ -101,7 +102,7 @@ import { concentrationPageScore, type CdDfCorpusSnapshot } from './LibraryBodySe
 // Размер: ~+20-35% к termPages-части (стем-ключи) + ~+15-20% к topicPages
 // (pillStems). Сквозной ребилд при первом запуске — все три поля нужны
 // каждой записи (деградация без них — только легаси-семантика).
-export const BODY_SEARCH_CACHE_VERSION = 7;  // v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
+export const BODY_SEARCH_CACHE_VERSION = 8;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
 
 /** [S2-E / Р5-3 — Спринт 2] Кап журнала заголовков исключённых REFERENCES-страниц
  * (ручная проверка владельцем на ложные срабатывания — первые за сессию). */
@@ -311,6 +312,13 @@ export interface SearchOptions {
  *
  * Mirrors BodySearch.BodyMatch interface (BodySearch.ts:64-88) for backward compat.
  */
+export interface BodySearchBatch {
+    matches: BodyMatch[];
+    conceptHitMask: boolean[];
+    aliasDiagnostics: { indexed: number; total: number };
+    cacheGeneration: number;
+}
+
 export interface BodyMatch {
     transFilePath: string;
     pdfPath: string;
@@ -395,6 +403,7 @@ export class BodySearchCache {
     // Потребители: topics-pass df-префильтр (Р2-1), антишум additional и
     // страховка BM25 (Ф2b).
     private dfCorpus: Map<string, number> | null = null;
+    private corpusSnapshot: CorpusStatistics | null = null;
     private corpusPages: number = 0;
 
     private buildInProgress: boolean = false;
@@ -484,23 +493,6 @@ export class BodySearchCache {
 
     /** Cache generation — bumped on invalidateFile/clear. In-flight searches capture gen at start. */
     private cacheGen: number = 0;
-
-    /** [ВОЛНА 20 / ZERO-HIT CASCADE — F5-диагностика] Снимок ПОСЛЕДНЕГО
-     * searchInFiles: сколько алиасов запроса (N) присутствуют в словарном
-     * termPages-индексе хотя бы одного файла (k). k=0 при пустом результате
-     * = слепая зона словарного индекса (терм невидим кешу — рецепт для
-     * словаря), k>0 при пустом = терм индексирован, но совпадений нет.
-     * Читается LibraryBodyContour-ом при 0 hits → qs.bodyCacheAliasDiag →
-     * тег причины zero-hit записи miss-report. Перезаписывается на каждом
-     * поиске — читатель обязан читать СРАЗУ после вызова (не хранит историю). */
-    public lastAliasDiag: { indexed: number; total: number } | null = null;
-
-    // [FIX P2-12 / OVERHAUL] Глобальная маска concept-хитов последнего
-    // searchInFiles (параллельна массиву входных концептов): true — у
-    // концепта есть ≥1 хит в termPages-индексе хотя бы одного файла.
-    // Потребитель — BodyContour.acquireBodyMatches: детектор СЛЕПОЙ ЗОНЫ
-    // кеша при НЕПУСТОМ результате (склонённые формы не в индексе).
-    public lastConceptHitMask: boolean[] | null = null;
 
     // [S2-E / Р5-3 — Спринт 2] Сессионная наблюдаемость REFERENCES-политики
     // 'exclude' (жёсткий гейт P0-b): сколько страниц-литературы исключено
@@ -775,6 +767,7 @@ export class BodySearchCache {
             // лениво при первом getDfCorpus (агрегат от предыдущего load
             // недействителен).
             this.dfCorpus = null;
+            this.corpusSnapshot = null;
             this.corpusPages = 0;
 
             DebugLogger.cache?.info?.('load: cache loaded', {
@@ -991,7 +984,7 @@ export class BodySearchCache {
         // ключ «желчный» и термин молча терялся на уровне Layer 0.
         const termLower = foldYo(term.toLowerCase());
         if (termLower.length < 3) return [];
-        const pages = entry.termPages.get(termLower);
+        const pages = termPagesGet(entry.termPages, termLower);
         return pages ? [...pages] : [];
     }
 
@@ -1003,14 +996,15 @@ export class BodySearchCache {
      * Лениво строит агрегат при первом вызове после load/clear (~10^6
      * операций на 233 файла — миллисекунды); далее поддерживается
      * инкрементально rebuildFile/точками удаления. Возвращает прямые
-     * ссылки — вызывающий НЕ мутирует Map.
+     * ссылки снимка — вызывающий НЕ мутирует Map. Снимок переиспользуется
+     * до изменения индекса; счётчики концептов мемоизированы.
      *
      * @returns null, если кеш ещё не загружен (потребители — fail-open).
      */
-    public getDfCorpus(): { df: ReadonlyMap<string, number>; corpusPages: number } | null {
+    public getDfCorpus(): CorpusStatistics | null {
         if (!this.cache) return null;
         if (!this.dfCorpus) this.rebuildDfCorpus();
-        return { df: this.dfCorpus!, corpusPages: this.corpusPages };
+        return this.corpusSnapshot ??= { df: new Map(this.dfCorpus!), corpusPages: this.corpusPages, conceptDf: snapshotConceptDf(this.cache.files.values()) };
     }
 
     /** Полный пересчёт dfCorpus по текущему this.cache (load/clear/инициализация). */
@@ -1032,6 +1026,7 @@ export class BodySearchCache {
                 pages += entry.pagesCount;
             }
         }
+        this.corpusSnapshot = null;
         this.dfCorpus = df;
         this.corpusPages = pages;
         DebugLogger.cache?.debug?.('dfCorpus: rebuilt', {
@@ -1046,6 +1041,7 @@ export class BodySearchCache {
      * пересчёт при первом getDfCorpus).
      */
     private applyDfDelta(entry: FileCacheEntry, sign: 1 | -1): void {
+        this.corpusSnapshot = null;
         if (!this.dfCorpus) return;
         // [KH-2 / P0-a / R4] симметрично rebuildDfCorpus: вклад страницы-литературы
         // не учитывается (иначе remove/add-дельта рассинхронизировалась бы с полным
@@ -1551,7 +1547,7 @@ export class BodySearchCache {
                         if (this.dictionarySet.has(token)) {
                             pushUnique(token, pageNum);
                         }
-                        const stemKey = cutRuInflection(token);
+                        const stemKey = searchTermKey(token);
                         if (stemKey.length >= 4 && this.stemDictSet?.has(stemKey)) {
                             pushUnique(stemKey, pageNum);
                         }
@@ -1587,6 +1583,7 @@ export class BodySearchCache {
             // [Ф2a / Р2-1] termPages всех записей перестроены — dfCorpus
             // недействителен, ленивая перестройка при следующем getDfCorpus.
             this.dfCorpus = null;
+            this.corpusSnapshot = null;
         }
 
         DebugLogger.cache?.info?.('rebuildTermPages: complete', {
@@ -1762,11 +1759,16 @@ export class BodySearchCache {
      *                    = mainCount → строгий AND «все главные на странице».
      * @returns           BodyMatch[] sorted by score desc, max maxResults.
      */
-    async searchInFiles(
+    /** Compatibility API; orchestration uses the query-local batch metadata. */
+    async searchInFiles(transPaths: string[], concepts: any[], opts: SearchOptions = {}): Promise<BodyMatch[]> {
+        return (await this.searchBatch(transPaths, concepts, opts)).matches;
+    }
+
+    async searchBatch(
         transPaths: string[],
         concepts: any[],
-        opts?: SearchOptions,
-    ): Promise<BodyMatch[]> {
+        opts: SearchOptions = {},
+    ): Promise<BodySearchBatch> {
         if (!this.cache) await this.load();
 
         const maxResults = opts?.maxResults ?? 40;
@@ -1796,7 +1798,7 @@ export class BodySearchCache {
                 transPaths: transPaths.length,
                 concepts: concepts.length,
             });
-            return [];
+            return { matches: [], conceptHitMask: concepts.map(() => false), aliasDiagnostics: { indexed: 0, total: 0 }, cacheGeneration: this.cacheGen };
         }
 
         // Capture cacheGen at start — if cache invalidated during search,
@@ -1864,11 +1866,11 @@ export class BodySearchCache {
             // [ВОЛНА 20 / F5-диагностика] k/N алиасов запроса в словарном
             // termPages-индексе: DISTINCT-алиасы (len ≥3) — N проверенных,
             // k — давших pages хотя бы в одном файле (нулевая цена — цикл по
-            // алиасам уже идёт; сташится в lastAliasDiag для терминала).
+            // алиасам уже идёт; сташится в aliasDiagnostics для терминала).
             const aliasesSeen = new Set<string>();
             const aliasesIndexed = new Set<string>();
             // [FIX P2-12 / OVERHAUL] OR-маска concept-хитов по всем файлам
-            // (параллельна concepts) — см. lastConceptHitMask.
+            // (параллельна concepts) — см. BodySearchBatch.conceptHitMask.
             const conceptHitGlobal: boolean[] = new Array(concepts.length).fill(false);
             for (const { path, entry } of entries) {
                 if (!entry) { filesNoEntry++; continue; }
@@ -1961,10 +1963,10 @@ export class BodySearchCache {
             // [ВОЛНА 20 / F5-диагностика] k/N алиасов в словарном индексе —
             // сташ сразу после Phase A (полный обход записей закончен) и в
             // complete-лог (R3 аудита: «нет в индексе» vs «нет в корпусе»).
-            this.lastAliasDiag = { indexed: aliasesIndexed.size, total: aliasesSeen.size };
+            const aliasDiagnostics = { indexed: aliasesIndexed.size, total: aliasesSeen.size };
             // [FIX P2-12 / OVERHAUL] Маска concept-хитов для частичного
             // фолбэка BodyContour (слепая зона при непустом результате).
-            this.lastConceptHitMask = conceptHitGlobal;
+
             // ── конец PHASE A ──────────────────────────────────────────────
 
             const matches: BodyMatch[] = [];
@@ -1983,7 +1985,7 @@ export class BodySearchCache {
             let dfcSnapshot: CdDfCorpusSnapshot | null = null;
             if (concentrationMode) {
                 const snap = this.getDfCorpus();
-                dfcSnapshot = snap && snap.corpusPages > 0 ? { df: snap.df, corpusPages: snap.corpusPages } : null;
+                dfcSnapshot = snap && snap.corpusPages > 0 ? snap : null;
             }
             // [Ф2b] Пер-файловый буфер: страницы одного файла перед отбором.
             let fileMatches: BodyMatch[] = [];
@@ -2016,7 +2018,8 @@ export class BodySearchCache {
                 };
                 let candidatePages: Set<number>;
                 if (typeof driverIdxOpt === 'number' && driverIdxOpt >= 0
-                    && driverIdxOpt < scoringConcepts.length && Array.isArray(hardIdxOpt)) {
+                    && driverIdxOpt < scoringConcepts.length && Array.isArray(hardIdxOpt)
+                    && hardIdxOpt.includes(driverIdxOpt)) {
                     candidatePages = aliasPagesOf(driverIdxOpt);
                     for (const hi of hardIdxOpt) {
                         if (hi === driverIdxOpt) continue;
@@ -2263,7 +2266,7 @@ export class BodySearchCache {
                     ? top[0].cdScore.toFixed(3) : undefined,
             });
 
-            return top;
+            return { matches: top, conceptHitMask: conceptHitGlobal, aliasDiagnostics, cacheGeneration: startGen };
         } finally {
             endGroup?.();
         }
@@ -2312,6 +2315,7 @@ export class BodySearchCache {
                     // статистику удалённых записей до первого ленивого rebuild
                     // (он происходит только при следующем getDfCorpus).
                     this.dfCorpus = null;
+                    this.corpusSnapshot = null;
                     this.corpusPages = 0;
                     this.markDirty();
                 }
@@ -3022,6 +3026,7 @@ export class BodySearchCache {
         // [Ф2a / Р2-1] Пустой кеш — dfCorpus тоже пуст (ленивая перестройка
         // при первом getDfCorpus после загрузки реальных данных).
         this.dfCorpus = null;
+        this.corpusSnapshot = null;
         this.corpusPages = 0;
         return {
             version: BODY_SEARCH_CACHE_VERSION,
@@ -3253,7 +3258,7 @@ export class BodySearchCache {
         this.stemDictSet = new Set<string>();
         for (const dt of this.dictionarySet) {
             if (dt.includes(' ')) continue;
-            const stem = cutRuInflection(dt);
+            const stem = searchTermKey(dt);
             if (stem.length >= 4) this.stemDictSet.add(stem);
         }
 
@@ -3440,7 +3445,7 @@ export class BodySearchCache {
                 // 25-52% (аудит). Точный ключ при этом остаётся точным для
                 // словарного токена (легаси-инвариант потребителей .get()).
                 // Основы <4 («кож» от «кожи») — граница П1, ручной словарь.
-                const stemKey = cutRuInflection(token);
+                const stemKey = searchTermKey(token);
                 if (stemKey.length >= 4 && this.stemDictSet?.has(stemKey)) {
                     pushUnique(termPages, stemKey, pageNum);
                 }

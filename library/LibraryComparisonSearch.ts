@@ -189,6 +189,7 @@ export class LibraryComparisonSearch {
         // исключены — глава этого участника не штрафуется за отсутствие
         // соседа (ядро фикса смешанного раунда).
         const scoreTokens = this.scopeRoundTokens(ctx.scoreTokens, round.other);
+        this.host.prepareSearchPlan(round.concepts, qs);
 
         // [S2] Multi-pass поиск с концептами ТОЛЬКО этого участника:
         // Phase-1 OR идёт по термам участника (+ shared-фильтры).

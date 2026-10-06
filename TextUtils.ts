@@ -545,172 +545,49 @@ export function wbContainsPrefix(haystack: string, prefix: string): boolean {
     }
 }
 
-/**
- * Стем-осведомлённый word-boundary матч: сначала точное вхождение (wbContains),
- * затем — для слов ≥6 символов — лёгкая морфология.
- *
- * Русский (кириллица ≥6): основа = needle без последних 2 символов; основа
- * должна начинать слово, а хвост-суффикс быть ≤3 букв и НЕ прилагательным
- * окончанием («опухоль» не должен матчить «опухолевый» — другой концепт).
- * Английский (латиница ≥6): снятие конечного -s (не -ss) покрывает
- * множественное число в обе стороны ("reticulocytes" ↔ "reticulocyte");
- * допустимые суффиксы после основы: '', 's', 'es', 'ed', 'ing', 'er',
- * 'ers' — но НЕ 'ly'/'ness'/'ment'/'tion' (это уже другие слова).
- *
- * КОРОТКИЕ русские слова (4–5 симв.) стемятся ТОЛЬКО точным вхождением:
- * порог ≥6 — осознанный компромисс (короткие основы «ко»/«кос» дают шум
- * «корова»/«косилка»). Не снижать без пересмотра false positive rate на
- * реальном контенте; точечные исключения — явной таблицей, не общим
- * механизмом.
- *
- * Примеры: ('Мастоцитома собак', 'мастоцитоме') → true (основа
- * «мастоцитом»); (…, 'мастоцитома') → true (точное); ('Strongylides',
- * 'мастоцитоме') → false.
- *
- * [ВОЛНА 21b / R3 — F6] МНОГОСЛОВНАЯ игла (≥2 слов после сплита): пословный
- * фразовый стем текст-сайда — смежные окна стем-равных слов с согласованием
- * порядка (wbContainsStemPhrase). «костный мозг» → «ПАТОЛОГИЯ КОСТНОГО
- * МОЗГА» ✓ (прежде whole-phrase slice(-2) давал основу «костный мо» — слепота
- * F6); двунаправленно — игла-род. ↔ текст-им. тоже матчится; над-набор
- * прежней фразовой ветки (её contiguous-stem — частный случай окна), поэтому
- * после провала фразовой ветки код ниже для фраз недостижим по смыслу и
- * завершается сразу. Одиночные иглы — байт-в-байт прежняя семантика.
- */
+/** Canonical posting key for supported RU inflections and regular EN plurals.
+ * Versioned with BodySearchCache: do not apply this to an already-derived key. */
+export function searchTermKey(term: string): string {
+    const word = foldYo(String(term ?? '').toLowerCase().trim());
+    if (/^[а-я]+$/.test(word)) return cutRuInflection(word);
+    if (/^[a-z]{6,}$/.test(word)) {
+        if (word.endsWith('es')) {
+            const base = word.slice(0, -2);
+            if (base.length >= 5 && /(ss|us|x|z|ch|sh)$/.test(base)) return base;
+        }
+        if (word.endsWith('s') && !/(ss|us|is)$/.test(word)) return word.slice(0, -1);
+    }
+    return word;
+}
+
+/** One matching rule for single-word presence and TF; exact matches counted once. */
+function countInflectionMatches(haystack: string, needle: string, maxCount: number): number {
+    if (!haystack || !needle || maxCount <= 0) return 0;
+    const word = foldYo(needle.toLowerCase());
+    let count = wbCountOccurrences(haystack, needle, maxCount);
+    if (count >= maxCount) return count;
+    const key = searchTermKey(word);
+    if (key.length < 4 || !/^[а-яa-z]+$/.test(key)) return count;
+    const text = foldYo(haystack.toLowerCase());
+    let from = 0;
+    while (count < maxCount) {
+        const start = text.indexOf(key, from);
+        if (start < 0) break;
+        from = start + key.length;
+        if (start > 0 && isLetterChar(text[start - 1])) continue;
+        let end = from;
+        while (end < text.length && isLetterChar(text[end])) end++;
+        const surface = text.slice(start, end);
+        if (surface !== word && searchTermKey(surface) === key) count++;
+    }
+    return count;
+}
+
 export function wbContainsStem(haystack: string, needle: string): boolean {
     if (!needle || !haystack) return false;
-    // 1. Точное вхождение (word-boundary)
-    if (wbContains(haystack, needle)) return true;
-    // 1b. [ВОЛНА 21b / R3 — F6] Фразовая игла (≥2 слов): пословный стем
-    //     смежными окнами. Для не-фраз (<2 слов) возвращает false —
-    //     продолжаем одиночным путём ниже (байт-в-байт прежнее поведение).
-    if (wbContainsStemPhrase(haystack, needle)) return true;
-    if (splitPhraseWords(needle).length >= 2) return false;
-    // 2. [N3 FIX / ВОЛНА 4] Stem-матч для русских слов ≥6: основа иглы —
-    //    срез ИЗВЕСТНОЙ флексии (cutRuInflection, не слепой -2), хвост слова
-    //    текста после основы — ТОЛЬКО известная флексия (Set-лукап), не
-    //    «любые ≤3 символа». Прогон V2: слепой -2 давал 10/10 ложных
-    //    срабатываний (нефрит→нефроз/нефрон, артрит→артроз, лимфома→лимфоцит)
-    //    и (зеркально) ложный пропуск «нефритом» (хвост «итом» 4>3). Теперь:
-    //    нефроз не содержит основу «нефрит» → честное no; «нефритом» =
-    //    нефрит+«ом», «ом» ∈ таблица → MATCH. Прилагательные — структурная
-    //    защита: «опухоль»→«опухолевый» — хвост «евый» ∉ флексии → no.
-    //    [N7 FIX] foldYo обоих операндов (основа и хвост — свёрнутые).
-    if (needle.length >= 6 && /[а-яё]/i.test(needle)) {
-        const nLow = foldYo(needle.toLowerCase());            // [N7]
-        const stem = cutRuInflection(nLow);                   // [N3] ≥4 всегда
-        if (stem.length >= 4) {
-            const low = foldYo(haystack.toLowerCase());       // [N7]
-            let from = 0;
-            while (true) {
-                const idx = low.indexOf(stem, from);
-                if (idx === -1) break;
-                // Граница слова перед основой.
-                if (idx > 0 && isLetterChar(low[idx - 1])) {
-                    from = idx + 1;
-                    continue;
-                }
-                // Полное слово после основы.
-                let wordEnd = idx + stem.length;
-                while (wordEnd < low.length && isLetterChar(low[wordEnd])) wordEnd++;
-                const suffix = low.slice(idx + stem.length, wordEnd);
-
-                // Хвост — ТОЛЬКО известная флексия ('' ∈ set — точное слово;
-                // «ие»/«ий» после -ние-основ — существительные, прошли общим
-                // путём: 'ие'/'ий' ∈ RU_LIGHT_ENDINGS).
-                if (RU_INFLECTIONS_SET.has(suffix)) {
-                    return true;  // инфлексия того же слова — допустимо
-                }
-                from = idx + 1;
-            }
-            return false;
-        }
-    }
-    // 3. Английские слова ≥6 символов: единственное/множественное число в обе
-    //    стороны ("reticulocytes" ↔ "reticulocyte"). Суффиксы после основы —
-    //    только формы ТОГО ЖЕ слова (перечень в docblock выше).
-    if (needle.length >= 6 && /[a-z]/i.test(needle) && !/[а-яё]/i.test(needle)) {
-        const low = haystack.toLowerCase();
-        const needleLow = needle.toLowerCase();
-
-        // 3a. needle во множественном → пробуем основу без конечного -s.
-        let stem: string | null = null;
-        // [FIX M5.7 / OVERHAUL] -es-ветка больше не перезаписывается -s-веткой
-        // (прежде присваивание здесь же затиралось ниже — ⚠-комментарий это
-        // признавал). Снимаем -es только когда основа кончается на s/x/z/ch/sh
-        // (морфология англ. множественного: box→boxes, watch→watches,
-        // esophagus→esophaguses); регулярные +s-множественные (diseases→
-        // disease) остаются на -s-ветке ниже — срез -es давал бы мусор
-        // «diseas».
-        if (needleLow.endsWith('es') && needleLow.length > 8) {
-            const tryEs = needleLow.slice(0, -2);
-            if (/[sxz]$|ch$|sh$/.test(tryEs)) {
-                stem = tryEs;
-            }
-        }
-        if (stem === null && needleLow.endsWith('s') && !needleLow.endsWith('ss')) {
-            stem = needleLow.slice(0, -1);  // reticulocytes → reticulocyte
-        }
-
-        if (stem && stem.length >= 5) {
-            // Ищем основу как целое слово в тексте.
-            let from = 0;
-            while (true) {
-                const idx = low.indexOf(stem, from);
-                if (idx === -1) break;
-                // Граница слова перед основой.
-                if (idx > 0 && isLetterChar(low[idx - 1])) {
-                    from = idx + 1;
-                    continue;
-                }
-                // Полное слово после основы.
-                let wordEnd = idx + stem.length;
-                while (wordEnd < low.length && isLetterChar(low[wordEnd])) wordEnd++;
-                const suffix = low.slice(idx + stem.length, wordEnd);
-
-                // Суффикс — форма того же слова (перечень в docblock выше).
-                if (suffix.length === 0 ||
-                    suffix === 's' || suffix === 'es' ||
-                    suffix === 'ed' || suffix === 'ing' ||
-                    suffix === 'er' || suffix === 'ers') {
-                    return true;
-                }
-                from = idx + 1;
-            }
-        }
-
-        // 3b. needle в единственном → ищем в тексте форму с -s/-es.
-        if (!stem) {
-            // не кончается на -s → единственное число: проверяем needle+'s'/'es'
-            const pluralS = needleLow + 's';
-            if (wbContains(low, pluralS)) return true;
-            const pluralEs = needleLow + 'es';
-            if (wbContains(low, pluralEs)) return true;
-        }
-    }
-    return false;
+    if (splitPhraseWords(needle).length >= 2) return wbContainsStemPhrase(haystack, needle);
+    return countInflectionMatches(haystack, needle, 1) > 0;
 }
-
-/**
- * Суффикс — прилагательное окончание? Тогда стем-матч отвергается:
- * производное прилагательное — другой концепт, не форма того же слова.
- * ВНИМАНИЕ: вызывается только для суффиксов ≤3 букв; длинные префиксы во
- * втором регэкспе ('видн', 'ельн', 'альн', 'ическ'…) при этом недостижимы.
- */
-function isAdjectiveEnding(suffix: string): boolean {
-    // Короткие прилагательные окончания — точный признак.
-    if (/^(ый|ий|ой|ое|ая|яя|ые|ие|ого|его|ому|ему|ыми|ими|ов|ев|ин|н)$/.test(suffix)) return true;
-    // Длинные производные суффиксы — недостижимы при суффиксе ≤3 букв (балласт).
-    if (/^(видн|ельн|альн|ическ|очн|арн|ирн|ист|ическ)/.test(suffix)) return true;
-    return false;
-}
-
-// [FIX P2 / -ние 2026-09-25] Needle «-ние/-ния/-нию/-ний» — отглагольное
-// существительное (лечение, воспаление, давление…). Его текстовые формы
-// «основа + ие/ий» — падежная инфлексия ТОГО ЖЕ слова (род. запроса
-// «воспаления» → им. текст «воспаление»; «лечение» → «лечений»), а НЕ
-// прилагательное согласование: adjective-отсечение для них не применяется
-// в wbContainsStem / wbCountStem.
-const NOMINAL_NIE_RE = /н(ие|ия|ию|ий)$/;
 
 /**
  * «Рыхлый» стем-матчер для rescue: спасение additional-only глав, чьи токены
@@ -784,83 +661,11 @@ export function wbContainsStemLoose(haystack: string, needle: string): boolean {
     return false;
 }
 
-/**
- * Число вхождений: точные + стем-совпадения поверх (без двойного счёта).
- *
- * Асимметрия с wbContainsStem (осознанная): матчер принимает суффикс по
- * одному условию RU_INFLECTIONS_SET (защита от прилагательных у него
- * СТРУКТУРНАЯ — «евый» ∉ флексии), счётчик ДОПОЛНИТЕЛЬНО отвергает
- * прилагательные окончания (isAdjectiveEnding) — кроме двух исключений:
- *   - «ие»/«ий» для -ние-семейства (FIX P2 — падеж существительного);
- *   - «ов»/«ев» [Ф1а] — родительный падеж мн.ч. существительного
- *     («кроликов», «лейкоцитов», «ретикулоцитов»): матчер их УЖЕ видит
- *     (слепой зоны кандидатогенерации нет), а счётчик занижал TF —
- *     эмуляция Q5: p1062 TF=11 при 23 реальных формах «кролик*».
- *
- * [ВОЛНА 21b / R3] Многословная игла: счёт смежных фразовых окон
- * (wbCountStemPhrase) — каждое точное контигуальное вхождение фразы — окно,
- * над-набор прежнего «exact + whole-phrase-stem» без двойного счёта
- * (счётчик ЗАМЕЩАЕТ exactCount). Одиночные иглы — байт-в-байт прежняя
- * семантика.
- */
+/** TF uses the same inflection predicate as coverage, including EN plurals. */
 export function wbCountStem(haystack: string, needle: string, maxCount: number = 25): number {
-    if (!needle || !haystack) return 0;
-    // [ВОЛНА 21b / R3] Фразовая игла — счёт окон; не-фраза (<2 слов) → 0
-    // (вызывающий продолжит одиночным путём ниже).
-    if (splitPhraseWords(needle).length >= 2) {
-        return wbCountStemPhrase(haystack, needle, maxCount);
-    }
-    let count = 0;
-    // 1. Точные вхождения
-    const exactCount = wbCountOccurrences(haystack, needle, maxCount);
-    count += exactCount;
-    if (count >= maxCount) return count;
-    // 2. Стем-совпадения (дополнительно к точным).
-    // [FIX P2-3 / OVERHAUL] Зеркало wbContainsStem (N3/N7), а не слепой -2:
-    // основа иглы — cutRuInflection (срез ИЗВЕСТНОЙ флексии), хвост слова
-    // текста после основы — ТОЛЬКО известная флексия (RU_INFLECTIONS_SET),
-    // foldYo ОБОИХ операндов. Прежний слепой срез считал «терапевт» формой
-    // «терапии» (шум), пропускал «нефритом» (хвост «итом» длиннее 3) и
-    // «поражение лёгких» при игле «легких» (нет свёртки «ё») — все четыре
-    // кейса реверифицированы прогоном (см. probes/suite.mjs P2-3a..d).
-    if (needle.length >= 6 && /[а-яё]/i.test(needle)) {
-        const nLow = foldYo(needle.toLowerCase());
-        const stem = cutRuInflection(nLow);
-        if (stem.length >= 4) {
-            const low = foldYo(haystack.toLowerCase());
-            let from = 0;
-            while (count < maxCount) {
-                const idx = low.indexOf(stem, from);
-                if (idx === -1) break;
-                if (idx > 0 && isLetterChar(low[idx - 1])) {
-                    from = idx + 1;
-                    continue;
-                }
-                // Извлекаем полное слово и проверяем, что это не exact match
-                let wordEnd = idx + stem.length;
-                while (wordEnd < low.length && isLetterChar(low[wordEnd])) wordEnd++;
-                const word = low.slice(idx, wordEnd);
-                // Хвост — ТОЛЬКО известная флексия (структурная защита от
-                // прилагательных — общая с wbContainsStem: «опухолевый» не
-                // считается вхождением «опухоли», «евый» ∉ set).
-                // [FIX P2 / -ние] «ие»/«ий» для needle «-ние»-семейства —
-                // падеж существительного, не прилагательное (NOMINAL_NIE_RE).
-                // [Ф1а] «ов»/«ев» — род. падеж мн.ч. существительного
-                // (кролик→кроликов, лейкоцит→лейкоцитов): не отвергается
-                // adjective-чеком — иначе TF занижался вдвое против
-                // реальной частотности (см. docblock функции).
-                const suffix = low.slice(idx + stem.length, wordEnd);
-                if (word !== nLow && RU_INFLECTIONS_SET.has(suffix)
-                    && (!isAdjectiveEnding(suffix)
-                        || suffix === 'ов' || suffix === 'ев'
-                        || (NOMINAL_NIE_RE.test(nLow) && (suffix === 'ие' || suffix === 'ий')))) {
-                    count++;
-                }
-                from = idx + stem.length;
-            }
-        }
-    }
-    return count;
+    if (!needle || !haystack || maxCount <= 0) return 0;
+    if (splitPhraseWords(needle).length >= 2) return wbCountStemPhrase(haystack, needle, maxCount);
+    return countInflectionMatches(haystack, needle, maxCount);
 }
 
 // ==================================================================================
@@ -1351,7 +1156,7 @@ export function phraseIntersectPages(
     words: string[],
     rangeStart: number,
     rangeEnd: number,
-    stemFallback?: boolean,
+    stemFallback: boolean = true,
 ): number[] {
     // Только индексируемые слова (короткие termPages не хранит).
     // [FIX P1-8 / OVERHAUL] foldYo-паритет лукапов: ключи termPages свёрнуты
@@ -1369,8 +1174,8 @@ export function phraseIntersectPages(
     for (const word of validWords) {
         // [Ф2a / v6] Стем-фолбэк лукапа слова: страницы с косвенными формами
         // («молочной железы» под словом «молочная») — union точного ключа и
-        // стем-ключа (см. termPagesGet). Опционально: по умолчанию (все
-        // легаси-вызовы) — прежний точный лукап, поведение байт-в-байт.
+        // стем-ключа (см. termPagesGet). Это поведение по умолчанию;
+        // stemFallback=false явно запрашивает точные ключи.
         const pages = stemFallback === true
             ? termPagesGet(termPages, word)
             : termPages.get(word);
@@ -1413,35 +1218,40 @@ export function termPagesGet(
     termPages: Map<string, number[]>,
     termLower: string,
 ): number[] | undefined {
-    const direct = termPages.get(termLower);
-    // Стем-фолбэк: только однословный терм с основой ≥4, отличной от слова
-    // (равенство — тот же ключ, точный лукап уже всё покрыл). Основы <4
-    // («кож» от «кожа») v6 не индексирует — граница П1, ручной словарь.
-    if (termLower.length >= 5) {
-        const stem = cutRuInflection(termLower);
-        if (stem !== termLower && stem.length >= 4) {
-            const stemPages = termPages.get(stem);
-            if (stemPages && stemPages.length > 0) {
-                // Стем-ветка ВСЕГДА возвращает копию (контракт: точный одиночный
-                // хит — ссылка, стем/union — свежий массив; мутация результата
-                // стем-ветки не должна задевать список индекса).
-                if (!direct || direct.length === 0) return stemPages.slice();
-                // Union двух отсортированных списков без дублей.
-                const out: number[] = [];
-                let i = 0, j = 0;
-                while (i < direct.length && j < stemPages.length) {
-                    const a = direct[i], b = stemPages[j];
-                    if (a === b) { out.push(a); i++; j++; }
-                    else if (a < b) { out.push(a); i++; }
-                    else { out.push(b); j++; }
-                }
-                while (i < direct.length) { out.push(direct[i++]); }
-                while (j < stemPages.length) { out.push(stemPages[j++]); }
-                return out;
-            }
-        }
+    const term = foldYo(termLower.toLowerCase().trim());
+    const direct = termPages.get(term);
+    const key = searchTermKey(term);
+    if (key === term) return direct;
+    const inflected = termPages.get(key);
+    if (!inflected?.length) return direct;
+    if (!direct?.length || direct === inflected) return inflected;
+    const merged: number[] = [];
+    let i = 0, j = 0;
+    while (i < direct.length || j < inflected.length) {
+        const a = direct[i] ?? Infinity, b = inflected[j] ?? Infinity;
+        const next = Math.min(a, b);
+        if (merged[merged.length - 1] !== next) merged.push(next);
+        if (a <= b) i++;
+        if (b <= a) j++;
     }
-    return direct;
+    return merged;
+}
+
+/** Union of aliases; phrase postings are candidates and still need text verification. */
+export function conceptPages(
+    termPages: Map<string, number[]>, terms: readonly string[],
+    from = 1, to = Infinity,
+): number[] {
+    const pages = new Set<number>();
+    for (const term of terms) {
+        const words = splitPhraseWords(term).filter(w => w.length >= 3);
+        if (words.length === 0) continue;
+        const found = words.length === 1
+            ? termPagesGet(termPages, words[0])
+            : phraseIntersectPages(termPages, words, from, to, true);
+        for (const page of found ?? []) if (page >= from && page <= to) pages.add(page);
+    }
+    return [...pages].sort((a, b) => a - b);
 }
 
 // ==================================================================================
@@ -1948,27 +1758,17 @@ export const TOPICS_PASS_MAX_HITS_PER_KEY = 16;
  *  ключ вне индекса → ключ остаётся (гейт только сужает, не расширяет). */
 export const TOPICS_PASS_DF_MAX_RATIO = 0.25;
 
-/**
- * [Ф2a / Р2-1] Эффективный корпусный df терма: точный ключ + стем-ключ
- * (формы живут в v6 под основой: df['собака'] — только точные вхождения,
- * df['собак'] — словоформы). stem === term (без-срезный словарный терм
- * «кролик») — одно слагаемое, двойного счёта нет; страница с точной И
- * косвенной формой может учитываться дважды — для антишум-порога запас
- * в сторону среза частых, что и требуется. Pure-хелпер над снимком dfCorpus.
+/** Aggregate-only fallback: max(exact, canonical), never a sum of overlapping pages.
+ * Use CorpusStatistics.conceptDf when postings are available for an exact alias union.
  */
 export function dfCorpusEffective(
     df: ReadonlyMap<string, number> | null | undefined,
     term: string,
 ): number {
     if (!df || !term) return 0;
-    let sum = df.get(term) ?? 0;
-    if (term.length >= 5) {
-        const stem = cutRuInflection(term);
-        if (stem !== term && stem.length >= 4) {
-            sum += df.get(stem) ?? 0;
-        }
-    }
-    return sum;
+    const normalized = foldYo(term.toLowerCase().trim());
+    // Canonical postings already contain exact occurrences; summing double-counts pages.
+    return Math.max(df.get(normalized) ?? 0, df.get(searchTermKey(normalized)) ?? 0);
 }
 
 /**

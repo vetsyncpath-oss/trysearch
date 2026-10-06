@@ -1148,7 +1148,10 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      * [C-2] Invalidate chapter text cache.
      * Called when a .translations.md file is modified (vault modify listener).
      */
+    public chapterCacheGeneration = 0;
+
     public invalidateChapterCache(): void {
+        this.chapterCacheGeneration++;
         this._cachedChapterText.clear();
         DebugLogger.lib?.debug?.('invalidateChapterCache: cleared all chapter text cache entries');
     }
@@ -1444,7 +1447,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         }
 
         const api = this.libraryApi();
-        if (!api) {
+        if (!api && opts.forceBodySearch !== true) {
             // [Э0.1 / R-7b] optional-chaining: единственный нечейн'нутый вызов
             // канала на фоне сотен lib?.warn?. — при неинициализированном
             // [Lib] кидал исключение прямо в предусловии.
@@ -1715,6 +1718,22 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     //  при <N результатов на полке, БЕЗ блокировки ответа.
     // ══════════════════════════════════════════════════════════════════════
 
+    public prepareSearchPlan(concepts: Concept[], qs: QueryState): void {
+        let statistics = null;
+        try {
+            statistics = (this.plugin as any).bodySearchCache?.getDfCorpus?.() ?? null;
+        } catch (error) {
+            DebugLogger.lib?.debug?.('Search statistics unavailable; using cold-start plan', { error: String(error) });
+        }
+        qs.plan = buildSearchPlan(concepts, statistics);
+        qs.trace?.funnel?.({
+            planDriver: qs.plan.driver ? `${qs.plan.driver.concept.source}@${qs.plan.driver.r.toFixed(4)}` : 'none',
+            planHard: qs.plan.R_hard.length,
+            planSoft: qs.plan.R_soft.length,
+            planColdStart: qs.plan.coldStart ? 1 : 0,
+        });
+    }
+
     private async gatherInner(input: TFile | string, opts: LibraryGatherOptions, qs: QueryState): Promise<LibraryBundle> {
         const endGroup = DebugLogger.lib.group(`gather() — input="${(typeof input === 'string' ? input : input?.basename || '').slice(0, 60)}"`, true);
         const t0 = Date.now();
@@ -1737,102 +1756,6 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             }
 
             const bundle: LibraryBundle = { note: null, hits: [], source: 'none', alternatives: [] };
-
-            // [Stage 6A / FORCE-DEEP-SEARCH] Skip Phase 1 (library search) —
-            // go directly to tryBodyFallback (TranslationIndex.findRareTerms).
-            // Используется кнопкой «🔍 Force Deep Search» в footer actionbar,
-            // когда обычный library search вернул нерелевантные результаты
-            // (или ничего) и пользователь явно просит глубокий поиск по
-            // содержимому PDF.
-            //
-            // Логика:
-            //   1. resolveGatherInput — нужны concepts + scoreTokens для body
-            //      search (tryBodyFallback их использует).
-            //   2. executeLibrarySearch ПРОПУСКАЕТСЯ — экономит 200-500ms
-            //      поиска по outline notes.
-            //   3. tryBodyFallback как обычно — findRareTerms по translation
-            //      files, build shelf из BodyMatch'ей.
-            //   4. Если body fallback что-то нашёл — return bodyBundle (с
-            //      searchPath='body', курсором из body matches). Если null —
-            //      return пустой bundle (source='none').
-            //
-            // Взаимодействие с forceLibraryMode: если оба true — forceBodySearch
-            // побеждает (пользователь явно запросил body path). tryBodyFallback
-            // внутри проверяет forceLibraryMode и возвращает null, поэтому если
-            // forceLibraryMode=true и forceBodySearch=true, мы получим null от
-            // tryBodyFallback и вернём пустой bundle. Чтобы этого не было,
-            // очищаем forceLibraryMode при вызове tryBodyFallback.
-            if (opts.forceBodySearch === true) {
-                qs.trace?.pass('forceBodySearch'); // [PHASE 0 / G0] счётчик пассов
-                const tStForceResolve = qs.trace?.mark(); // [PHASE 0 / G0]
-                const { note, concepts, scoreTokens } = await this.intake.resolveGatherInput(input, opts, qs);
-                bundle.note = note;
-                qs.trace?.measure('resolveInput', tStForceResolve); // [PHASE 0 / G0]
-                DebugLogger.lib.info('gather: forceBodySearch — skipping Phase 1, calling tryBodyFallback directly', {
-                    conceptsCount: concepts.length,
-                    hasCursor: !!opts.cursor,
-                });
-                // [FIX 1] Body search должен искать по MAIN concepts в первую очередь.
-                // tryBodyFallback передаёт concepts в findRareTerms, который ищет
-                // по ALL concept terms. Фильтруем: сначала main, если нет — all.
-                const mainConcepts = concepts.filter(c => c.isMain);
-                const searchConcepts = mainConcepts.length > 0 ? mainConcepts : concepts;
-                // Очищаем forceLibraryMode — иначе tryBodyFallback сразу вернёт null.
-                const bodyOpts: LibraryGatherOptions = { ...opts, forceLibraryMode: false };
-                // [DS-1 FIX] Use tryDomainThenBodyFallback instead of direct tryBodyFallback —
-                // enables domain exploding for Force Deep Search. Domain scoping narrows
-                // search from "all .translations.md" to "dermatology files only" (etc.),
-                // falling through to full vault-wide if domain returns nothing.
-                const tStForceBody = qs.trace?.mark(); // [PHASE 0 / G0]
-                // [Ф3 / III.4.3] forceBodySearch — runBodyFallback с force-семантикой
-                // (после Ф4: всегда полный обход — superset-гарантия и для ручного
-                // глубокого поиска; до Ф4 — прежний domain→body порядок DS-1).
-                const bodyBundle = await this.extendedPass.runBodyFallback(searchConcepts, bodyOpts, bundle, scoreTokens, 'forceBodySearch-main-concepts', qs);
-                qs.trace?.measure('forceBodyFallback', tStForceBody); // [PHASE 0 / G0]
-                if (bodyBundle) {
-                    // [FIX 1] Если есть additionalConcepts — re-rank body matches by additional
-                    // [Ф4 / III.5.7 — F5-ревизия] Шестая мини-формула (shelf re-sort по
-                    // additional-в-heading) УДАЛЯЕТСЯ за domainPriorityMode: её сигнал
-                    // покрывается L1 presence additional-концептов (Ф5) — иначе
-                    // «унификация» оставила бы мини-формулу живой. Флаг OFF → базовый
-                    // re-sort дословно.
-                    if (qs.se.domainPriorityMode !== true) {
-                        const additionalConcepts = concepts.filter(c => !c.isMain);
-                        if (additionalConcepts.length > 0 && bodyBundle.cursor?.shelf) {
-                            const addTerms = additionalConcepts.flatMap(c => c.terms).map(t => t.toLowerCase());
-                            // Re-sort shelf: entries with additional word in heading first
-                            bodyBundle.cursor.shelf.sort((a, b) => {
-                                const aMatch = addTerms.some(t => (a.heading || '').toLowerCase().includes(t)) ? 1 : 0;
-                                const bMatch = addTerms.some(t => (b.heading || '').toLowerCase().includes(t)) ? 1 : 0;
-                                return bMatch - aMatch;
-                            });
-                        }
-                    } else {
-                        DebugLogger.lib?.debug?.('[Ф4] forceBodySearch: shelf re-sort снят (сигнал → L1 в Ф5)');
-                    }
-                    return bodyBundle;
-                }
-                // [FIX 1] Если main не нашёл — попробовать ALL concepts.
-                // [HOTFIX-16 / В3] Семантика второго прохода ПОСЛЕ фикса:
-                // additional-концепты больше НЕ замещают отсутствующие главные
-                // (passesBodyConceptFilter считает только main). Проход остаётся
-                // полезным как RE-RANK: расширенный список концептов меняет
-                // BM25-признаки (candidate pages, coverage, TF) — страницы,
-                // где есть и главные, и дополнительные термины, ранжируются
-                // выше. Если ни одна страница не содержит ВСЕ главные концепты —
-                // оба прохода честно пусты (AND-семантика декларации), мусор
-                // «алопеция+зуд+собака» при mains={...,эозинофилы} не вернётся.
-                if (mainConcepts.length > 0 && mainConcepts.length < concepts.length) {
-                    DebugLogger.lib.info('gather: forceBodySearch — main concepts no results, trying all concepts (AND-on-main preserved)', {});
-                    const tStForceBody2 = qs.trace?.mark(); // [PHASE 0 / G0]
-                    // [Ф3 / III.4.3] force-семантика — runBodyFallback (см. комментарий выше).
-                    const bodyBundle2 = await this.extendedPass.runBodyFallback(concepts, bodyOpts, bundle, scoreTokens, 'forceBodySearch-all-concepts', qs);
-                    qs.trace?.measure('forceBodyFallbackAllConcepts', tStForceBody2); // [PHASE 0 / G0]
-                    if (bodyBundle2) return bodyBundle2;
-                }
-                DebugLogger.lib.info('gather: forceBodySearch — body fallback returned null (no matches)', {});
-                return bundle;
-            }
 
             // [STREAMLINE-2.2] Resolve input
             const tStResolveInput = qs.trace?.mark(); // [PHASE 0 / G0] тайминг стадии
@@ -1870,43 +1793,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // трейс — JSON-снимок для golden/дебага, только при collectTrace).
             qs.trace?.setRoles(qs.roleTelemetry ?? undefined);
 
-            // ── [P0-b / Спринт 1 §10.2 / шаг 2 архитектуры §8] S0.5 Планировщик ──
-            // rare-first перепланирование: драйвер = argmin r по dfCorpus (KH-2
-            // P0-a — пререквизит честной статистики), R/R_hard/R_soft,
-            // minConcepts = |R_hard| (арбитр допуска вместо mainCount — R1:
-            // «main задаёт только точку входа»); coldStart → class-эвристика.
-            // Потребители: каскад (phase1SearchTerms — species не выбрасывается),
-            // body-контур (pre-AND файлов + full-AND v2), трейс (шаг 10:
-            // драйвер/r/источник выбора/файлов отброшено pre-AND).
-            try {
-                const bsc = (this.plugin as any).bodySearchCache;
-                const dfc = typeof bsc?.getDfCorpus === 'function' ? bsc.getDfCorpus() : null;
-                qs.plan = buildSearchPlan(concepts, dfc);
-                qs.trace?.funnel?.({
-                    planDriver: qs.plan.driver
-                        ? `${qs.plan.driver.concept.source}@${qs.plan.driver.r.toFixed(4)}` : 'none',
-                    planHard: qs.plan.R_hard.length,
-                    planSoft: qs.plan.R_soft.length,
-                    planColdStart: qs.plan.coldStart ? 1 : 0,
-                });
-                DebugLogger.lib?.info?.('[P0-b] S0.5 план rare-first', {
-                    driver: qs.plan.driver ? {
-                        source: qs.plan.driver.concept.source,
-                        class: qs.plan.driver.concept.class,
-                        r: Number(qs.plan.driver.r.toFixed(4)),
-                        unindexed: qs.plan.driver.unindexed,
-                    } : null,
-                    hard: qs.plan.R_hard.map(p => `${p.concept.source}(${p.concept.class})`),
-                    soft: qs.plan.R_soft.map(p => `${p.concept.source}(r=${p.r.toFixed(3)})`),
-                    minConcepts: qs.plan.minConcepts,
-                    anchorHint: qs.plan.anchorHint?.concept.source ?? null,
-                    coldStart: qs.plan.coldStart,
-                });
-            } catch (e) {
-                DebugLogger.lib?.debug?.('[P0-b] S0.5 план не построен (non-fatal — прежний конвейер)', {
-                    error: e instanceof Error ? e.message : String(e),
-                });
-            }
+            this.prepareSearchPlan(concepts, qs);
             // [Ф7 / III.8.1 — S0] Сигналы якорной заметки (A2: теги; A3: [[Book.pdf]]
             // outlinks). Активная заметка чаще всего нерелевантна запросу — бусты
             // мягкие, с потолком anchorBoostCap и трейсом источника (R1-митигация).
@@ -1928,6 +1815,18 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         error: e instanceof Error ? e.message : String(e),
                     });
                 }
+            }
+
+            // Force Deep shares the full query plan and bypasses only the outline pass.
+            if (opts.forceBodySearch === true) {
+                qs.trace?.pass('forceBodySearch');
+                const started = qs.trace?.mark();
+                const result = await this.extendedPass.runBodyFallback(
+                    concepts, { ...opts, forceLibraryMode: false }, bundle,
+                    scoreTokens, 'forceBodySearch', qs,
+                );
+                qs.trace?.measure('forceBodyFallback', started);
+                return result ?? bundle;
             }
 
             // [ВОЛНА 18-d / COMPARISON-ROUNDS] Сравнение — особое состояние +

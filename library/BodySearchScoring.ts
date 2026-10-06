@@ -1,3 +1,4 @@
+import { conceptPages } from '../TextUtils';
 // ============================================================================
 //  BodySearchScoring.ts
 //
@@ -31,11 +32,9 @@
 //    Стр. B: 3/3, разбросаны, span=3000 → низкий;
 //    Стр. C: 2/3, в заголовке, span=50 → средний.
 //
-//  ⚠ Рассинхрон матчинга: coverage (совпал/не совпал концепт) вызывающий
-//  считает через TextUtils.checkConceptsCoverage — word-boundary + СТЕМ;
-//  здесь же TF/позиции/headingBonus считаются ТОЧНЫМ substring (indexOf).
-//  Концепт может быть «покрыт» по стему, но не иметь точных вхождений на
-//  странице — тогда его вклад в BM25 пропускается (TF=0).
+//  Coverage and TF use the same inflection matcher. DF unions canonical
+//  postings; phrase DF is a co-occurrence estimate. Proximity still uses
+//  surface positions and is not a positional phrase index.
 //
 //  Потребители: scorePage — BodySearchCache (searchInFiles — выбор страниц
 //  body-поиска) и LibraryInChapterSearch (BM25-ветка searchWithinChapter);
@@ -86,6 +85,23 @@ export interface ScoringFileEntry {
      *  иначе IDF клампится к N_главы и редкость сжимается (E4: ×41).
      *  Не передан → N = pages.length (прежняя семантика). */
     docCount?: number;
+}
+
+// Scoring entries are query-local immutable views. Reuse file statistics for
+// every candidate page instead of rescanning all loaded pages on each score.
+const fileStatistics = new WeakMap<ScoringFileEntry, { avgLength: number; df: Map<string, number> }>();
+function statisticsFor(entry: ScoringFileEntry) {
+    let stats = fileStatistics.get(entry);
+    if (!stats) {
+        stats = {
+            avgLength: entry.pages.length ? entry.pages.reduce(
+                (sum, p) => sum + (p.ru?.length ?? 0) + (p.en?.length ?? 0), 0,
+            ) / entry.pages.length : 0,
+            df: new Map<string, number>(),
+        };
+        fileStatistics.set(entry, stats);
+    }
+    return stats;
 }
 
 /** Результат checkConceptsCoverage (TextUtils): кто совпал на странице. */
@@ -330,13 +346,8 @@ function computeBM25(
     const N = entry.docCount ?? entry.pages.length;
     if (N === 0) return 0;
 
-    // Средняя длина страницы (символы).
-    // [FIX P1-1 / OVERHAUL] Опциональный гвард: страницы без полей ru/en
-    // (синтетические записи — например, in-chapter до фикса P1-1) больше не
-    // роняют весь канал TypeError'ом на первом же reduce.
-    const avgLen = entry.pages.reduce(
-        (sum, p) => sum + (p.ru?.length ?? 0) + (p.en?.length ?? 0), 0
-    ) / N;
+    const statistics = statisticsFor(entry);
+    const avgLen = statistics.avgLength;
     if (avgLen === 0) return 0;
 
     const pageLength = text.length;
@@ -377,23 +388,14 @@ function computeBM25(
         // страниц её слов (семантика phraseIntersectPages сборщика
         // кандидатов), ё — свёрнута. Неиндексируемый алиас — концепт
         // пропускается в IDF-вкладе (без раздувания редкости).
-        const dfPages = new Set<number>();
-        let dfObserved = false;
-        for (const alias of concept.terms) {
-            const aliasLower = foldYo(alias.toLowerCase()); // [FIX P1-8]
-            if (aliasLower.length < 3) continue;
-            const words = aliasLower.split(/\s+/).filter(w => w.length >= 3);
-            if (words.length === 0) continue;
-            const pages = words.length <= 1
-                ? entry.termPages.get(aliasLower)
-                : phraseDfIntersect(entry.termPages, words); // [FIX P1-7]
-            if (pages && pages.length > 0) {
-                dfObserved = true;
-                for (const p of pages) dfPages.add(p);
-            }
+        const key = JSON.stringify(concept.terms);
+        let observedDf = statistics.df.get(key);
+        if (observedDf === undefined) {
+            observedDf = conceptPages(entry.termPages, concept.terms).length;
+            statistics.df.set(key, observedDf);
         }
-        if (!dfObserved) continue;
-        const df = Math.min(Math.max(1, dfPages.size), N);
+        if (observedDf === 0) continue;
+        const df = Math.min(observedDf, N);
 
         // IDF (BM25-вариант со сглаживанием)
         const idf = Math.log((N - df + 0.5) / (df + 0.5) + 1);
@@ -406,23 +408,6 @@ function computeBM25(
     }
 
     return totalScore;
-}
-
-/**
- * [FIX P1-7 / OVERHAUL] DF-страницы фразы: пересечение списков страниц её
- * слов (strict AND — та же семантика, что у phraseIntersectPages сборщика
- * кандидатов BodySearchCache). Слово не индексировано → [] (df неизвестен,
- * вызывающий пропустит концепт в IDF-вкладе — без df=1-раздувалки).
- */
-function phraseDfIntersect(termPages: Map<string, number[]>, words: string[]): number[] {
-    let result: number[] | null = null;
-    for (const w of words) {
-        const pages = termPages.get(w);
-        if (!pages || pages.length === 0) return [];
-        result = result === null ? pages.slice() : result.filter(p => pages.indexOf(p) !== -1);
-        if (result.length === 0) return [];
-    }
-    return result ?? [];
 }
 
 /**

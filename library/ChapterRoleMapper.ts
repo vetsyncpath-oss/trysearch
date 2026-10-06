@@ -1,3 +1,4 @@
+import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  ChapterRoleMapper.ts — [Спринт 1 §11 / §6.6] Собственная градация
 //  концептов ДЛЯ ГЛАВ (in-chapter), НЕ наследуемая от body search.
@@ -25,7 +26,7 @@
 //  (GoldenRunner, протокол наследования §11.5).
 // ============================================================================
 
-import { wbContainsStem, dfCorpusEffective } from '../TextUtils';
+import { wbContainsStem } from '../TextUtils';
 import type { Concept } from '../concepts/ConceptBuilder';
 
 /** Роль концепта внутри главы. */
@@ -80,32 +81,19 @@ const SOFT_R_THRESHOLD = 0.5;
 export function mapChapterRoles(
     concepts: ReadonlyArray<Concept>,
     chapterTitle: string | null | undefined,
-    dfCorpus?: { df: ReadonlyMap<string, number>; corpusPages: number } | null,
+    dfCorpus?: CorpusStatistics | null,
     classWeights?: Partial<Record<string, number>> | null,
 ): ChapterConceptRole[] {
     const headingLow = String(chapterTitle ?? '').toLowerCase();
     const out: ChapterConceptRole[] = [];
-    let minR: number | undefined;
-    let minRIndex = -1;
 
     for (let i = 0; i < concepts.length; i++) {
         const c = concepts[i];
         const cls = String(c.class ?? 'generic');
 
-        // r концепта: min по алиасам (редчайшее наблюдение — §10.6);
-        // терм вне индекса → r неизвестен (unindexed, драйвером не бывает).
-        let r: number | undefined;
-        if (dfCorpus && dfCorpus.corpusPages > 0) {
-            for (const term of c.terms) {
-                const tl = term.toLowerCase();
-                if (tl.length < 3) continue;
-                const df = dfCorpusEffective(dfCorpus.df, tl);
-                if (df > 0) {
-                    const rr = df / dfCorpus.corpusPages;
-                    if (r === undefined || rr < r) r = rr;
-                }
-            }
-        }
+        const df = dfCorpus ? conceptFrequency(c.terms, dfCorpus) : 0;
+        const r = dfCorpus && dfCorpus.corpusPages > 0 && df > 0
+            ? Math.min(1, df / dfCorpus.corpusPages) : undefined;
 
         // anchor: алиас концепта стем-мэтчит заголовок главы.
         const anchor = headingLow.length > 0 && c.terms.some(t =>
@@ -136,18 +124,8 @@ export function mapChapterRoles(
 
         out.push({ concept: c, anchor, weightMultiplier, required, r });
 
-        // Драйвер: argmin r среди словарных (unindexed r=undefined не
-        // допускается — опечатка не должна стать точкой входа, §10.6).
-        if (r !== undefined && (minR === undefined || r < minR)) {
-            minR = r;
-            minRIndex = out.length - 1;
-        }
     }
 
-    // Драйвер — редчайший словарный концепт; нет ни одного словарного —
-    // драйвер не назначается (все required-правила таблицы уже стоят).
-    if (minRIndex >= 0) {
-        out[minRIndex].required = true;
-    }
+    // Rarity orders retrieval; it must not turn an anchored/soft concept into a filter.
     return out;
 }

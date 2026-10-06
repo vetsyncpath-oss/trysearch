@@ -1,3 +1,4 @@
+import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  LibraryBodySearchScoring.ts — [Ф2b / REWORK] Концентрационный скоринг
 //  body-конвейера за флагом deepSearchConcentrationMode.
@@ -31,7 +32,7 @@
 //  LibraryOutlineIndex.resolveConcentrationChapterForPdfPage (окно).
 // ============================================================================
 
-import { wbCountStem, dfCorpusEffective } from '../TextUtils';
+import { wbCountStem } from '../TextUtils';
 
 // ============================================================================
 //  Константы
@@ -70,10 +71,7 @@ export interface CdConceptLike {
 }
 
 /** Снапшот корпусного df (BodySearchCache.getDfCorpus); fail-open: null. */
-export interface CdDfCorpusSnapshot {
-    df: ReadonlyMap<string, number>;
-    corpusPages: number;
-}
+export interface CdDfCorpusSnapshot extends CorpusStatistics {}
 
 /** Результат CD-оценки страницы (диагностика + скор). */
 export interface CdPageScore {
@@ -164,13 +162,7 @@ export function concentrationPageScore(
             // из ε-gmean исключается (n_add уменьшается — множитель честно
             // пересчитывается по оставшимся).
             if (dfc && dfc.corpusPages > 0) {
-                let maxRatio = 0;
-                for (const alias of c.terms ?? []) {
-                    const a = String(alias ?? '').toLowerCase();
-                    if (!a || a.length < 3) continue;
-                    const r = dfCorpusEffective(dfc.df, a) / dfc.corpusPages;
-                    if (r > maxRatio) maxRatio = r;
-                }
+                const maxRatio = conceptFrequency(c.terms ?? [], dfc) / dfc.corpusPages;
                 if (maxRatio > CD_ANTI_NOISE_DF_RATIO) {
                     addNoiseExcluded++;
                     continue;

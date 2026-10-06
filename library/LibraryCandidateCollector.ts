@@ -1,3 +1,4 @@
+import { termPagesGet } from '../TextUtils';
 // ============================================================================
 //  LibraryCandidateCollector.ts — сборка кандидатов библиотечного поиска
 //  (этап S2 конвейера gather).
@@ -1143,7 +1144,7 @@ export class LibraryCandidateCollector {
                     for (const alias of concept.terms) {
                         const aliasLower = alias.toLowerCase();
                         if (aliasLower.length < 3) continue;
-                        let pages: number[] | undefined = entry.termPages.get(aliasLower);
+                        let pages: number[] | undefined = termPagesGet(entry.termPages, aliasLower);
                         if (!pages && aliasLower.includes(' ')) {
                             pages = phraseIntersectPages(entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
                         }
@@ -1167,7 +1168,7 @@ export class LibraryCandidateCollector {
                         for (const alias of concept.terms) {
                             const aliasLower = alias.toLowerCase();
                             if (aliasLower.length < 3) continue;
-                            const pages = entry.termPages.get(aliasLower)
+                            const pages = termPagesGet(entry.termPages, aliasLower)
                                 ?? (aliasLower.includes(' ')
                                     ? phraseIntersectPages(entry.termPages, aliasLower.split(/\s+/), 1, Number.MAX_SAFE_INTEGER)
                                     : undefined);
@@ -1411,7 +1412,7 @@ export class LibraryCandidateCollector {
                     for (const alias of concept.terms) {
                         const aliasLower = alias.toLowerCase();
                         if (aliasLower.length < 3) continue;
-                        let pages = entry.termPages.get(aliasLower);
+                        let pages = termPagesGet(entry.termPages, aliasLower);
                         // Многословный алиас в однословном индексе не бывает —
                         // пересечение пословных множеств страниц (строгий AND
                         // в пределах окна главы).
@@ -1598,7 +1599,7 @@ export class LibraryCandidateCollector {
                     for (const alias of concept.terms) {
                         const aliasLower = alias.toLowerCase();
                         if (aliasLower.length < 3) continue;
-                        let pages = entry.termPages.get(aliasLower);
+                        let pages = termPagesGet(entry.termPages, aliasLower);
                         if (!pages && aliasLower.includes(' ')) {
                             pages = phraseIntersectPages(
                                 entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);

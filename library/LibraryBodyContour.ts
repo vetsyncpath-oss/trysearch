@@ -1,3 +1,4 @@
+import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryBodyContour.ts — [Э3.3 / модуль 12 карты §5.1] Body-контур:
 //  полный обход тела PDF (BM25 кеш-движок / линейный findRareTerms),
@@ -344,18 +345,12 @@ export class LibraryBodyContour {
         // This prevents files with only "собака" matching from dominating.
         const mainConcepts = concepts.filter(isMainConcept);
         const additionalConcepts = concepts.filter(c => !isMainConcept(c));
-        // [P0-b / §10.2] План S0.5: minConcepts = |R_hard| — арбитр допуска
-        // вместо mainCount-эвристики (R1: «main задаёт только точку входа»);
-        // full-AND v2 (hardConceptIdx) — в движки. Плана нет (S0.5 не
-        // построен/сбой) — прежняя mainCount-семантика.
-        const plan = qs.plan ?? null;
-        // Индексы плана валидны, только если concepts — ТОТ ЖЕ массив, по
-        // которому строился план (gatherInner: план строится по intake-concepts;
-        // тот же массив течёт в tryBodyFallback→acquireBodyMatches; прочие
-        // вызовы — forceBodySearch mains-only и т.п. — прежняя семантика).
-        // Проверка — по ссылке (plan.R[i].concept === concepts[idx]), R ≤ 10.
-        const planAligned = plan != null && plan.R.length > 0
-            && plan.R.every(p => p.idx < concepts.length && concepts[p.idx] === p.concept);
+        // A narrowed fallback needs its own plan; semantic identity survives clones.
+        const originalPlan = qs.plan;
+        const plan = originalPlan && planMatchesConcepts(originalPlan, concepts)
+            ? originalPlan
+            : buildSearchPlan(concepts, this.host.plugin.bodySearchCache?.getDfCorpus() ?? null);
+        const planAligned = planMatchesConcepts(plan, concepts);
         const planHardIdx = planAligned ? plan!.R_hard.map(p => p.idx) : undefined;
         const planDriverIdx = planAligned && plan!.driver ? plan!.driver.idx : undefined;
         // [P0-b] |R_hard| = 0 (soft-запрос «терапия…») — допуск не жёстче
@@ -404,7 +399,7 @@ export class LibraryBodyContour {
         const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false; // [Ф1] типизировано
         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
         let bodyMatches: BodyMatch[] = [];
-        if (useCache && bodySearchCache && typeof bodySearchCache.searchInFiles === 'function') {
+        if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
             try {
                 // searchInFiles принимает transPaths первым аргументом.
                 // scopeFiles (domain-scoped) или все translation paths.
@@ -457,7 +452,8 @@ export class LibraryBodyContour {
                     } catch { /* pre-AND не имеет права ломать body-поиск */ }
                 }
                 if (transPaths.length > 0) {
-                    bodyMatches = await bodySearchCache.searchInFiles(transPaths, concepts, bodySearchOpts);
+                    const batch = await bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts);
+                    bodyMatches = batch.matches;
                     DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
                         filesScanned: transPaths.length,
                         matchesFound: bodyMatches.length,
@@ -476,10 +472,10 @@ export class LibraryBodyContour {
                     // прежнее, байт-в-байт).
                     if (bodyMatches.length > 0
                         && qs.se.bodyLinearFallbackEnabled !== false
-                        && Array.isArray((bodySearchCache as any).lastConceptHitMask)
-                        && (bodySearchCache as any).lastConceptHitMask.length === concepts.length
-                        && (bodySearchCache as any).lastConceptHitMask.some((h: boolean) => !h)) {
-                        const hitMask: boolean[] = (bodySearchCache as any).lastConceptHitMask;
+                        && Array.isArray(batch.conceptHitMask)
+                        && batch.conceptHitMask.length === concepts.length
+                        && batch.conceptHitMask.some((h: boolean) => !h)) {
+                        const hitMask: boolean[] = batch.conceptHitMask;
                         const uncovered = concepts.filter((_, i) => !hitMask[i]);
                         const tPartial = Date.now();
                         // [KH-7 / P0-d / Спринт 1 §3.2 — часть 1] Порог
@@ -567,7 +563,7 @@ export class LibraryBodyContour {
                         // [ВОЛНА 20 / F5-диагностика] Снимок k/N алиасов в
                         // словарном индексе — для тега причины zero-hit записи
                         // (layer0-blindzone vs not-in-corpus) на терминале.
-                        qs.bodyCacheAliasDiag = (bodySearchCache as any).lastAliasDiag ?? null;
+                        qs.bodyCacheAliasDiag = batch.aliasDiagnostics;
                         if (qs.se.bodyLinearFallbackEnabled !== false) {
                             const tLinear = Date.now();
                             bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);

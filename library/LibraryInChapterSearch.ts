@@ -50,6 +50,7 @@ export class LibraryInChapterSearch {
     public async gatherWithinCursorMultiPage(
         cursor: LibraryCursor, query: string, opts: LibraryDeepOptions = {},
     ): Promise<LibraryBundle> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         const bundle: LibraryBundle = { note: null, hits: [], source: 'none', alternatives: [] };
         const q = (query || '').trim();
@@ -94,7 +95,7 @@ export class LibraryInChapterSearch {
                 transFile, cursor.availablePages, pdfFile,
                 this.host.headingForExtraction(cursor.heading),
             );
-            this.populateChapterCache(cursor, textMap);
+            this.populateChapterCache(cursor, textMap, cacheGeneration);
         }
 
         // 3. Первая страница — всегда (текущая или первая доступная).
@@ -118,6 +119,16 @@ export class LibraryInChapterSearch {
                 additionalPages: bestPages,
                 pagesToLoad,
             });
+        }
+
+        // A cache hit may contain only one previously opened page.
+        const missingPages = pagesToLoad.filter(page => !textMap.has(page));
+        if (missingPages.length > 0) {
+            const loaded = await this.host.pdfHelper.getTranslationForPages(
+                transFile, missingPages, pdfFile, this.host.headingForExtraction(cursor.heading),
+            );
+            textMap = new Map([...textMap, ...loaded]);
+            this.populateChapterCache(cursor, textMap, cacheGeneration);
         }
 
         // 5. Конкатенация страниц (по возрастанию — естественный порядок чтения).
@@ -191,7 +202,8 @@ export class LibraryInChapterSearch {
      * обновляется (touch), при переполнении выселяется старейший по порядку
      * вставки (Map хранит порядок вставки).
      */
-    public populateChapterCache(cursor: LibraryCursor, textMap: Map<number, string>): void {
+    public populateChapterCache(cursor: LibraryCursor, textMap: Map<number, string>, generation: number): void {
+        if (generation !== this.host.chapterCacheGeneration) return;
         if (!textMap || textMap.size === 0) return;
         const newKey = this.chapterCacheKey(cursor);
         // [H-4 FIX / ВОЛНА 3] Существующая запись читается ДО LRU-delete и
@@ -238,6 +250,7 @@ export class LibraryInChapterSearch {
      * на pill. null — любая неудача.
      */
     async loadSinglePage(cursor: LibraryCursor, page: number): Promise<string | null> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
 
         // 1. Кеш текста главы.
@@ -270,7 +283,7 @@ export class LibraryInChapterSearch {
         // cursor-scoped-поиск / buildChapterMapInBackground для той же
         // страницы получат cache hit вместо повторной загрузки.
         if (text && text.trim()) {
-            this.populateChapterCache(cursor, new Map([[page, text]]));
+            this.populateChapterCache(cursor, new Map([[page, text]]), cacheGeneration);
         }
 
         return text || null;
@@ -316,6 +329,7 @@ export class LibraryInChapterSearch {
         query: string,
         qs: QueryState, // состояние запроса (создано в searchWithinChapter)
     ): Promise<{ found: boolean; page?: number; pageText?: string; allMatchingPages?: number[] }> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) {
             return { found: false };
@@ -428,7 +442,7 @@ export class LibraryInChapterSearch {
                     transFile, cursor.availablePages, pdfFile,
                     this.host.headingForExtraction(cursor.heading),
                 );
-                this.populateChapterCache(cursor, pageTextMap);
+                this.populateChapterCache(cursor, pageTextMap, cacheGeneration);
             }
 
             // Скорим ВСЕ подходящие страницы (не только лучшую): возвращаем
@@ -805,6 +819,7 @@ export class LibraryInChapterSearch {
         cursor: LibraryCursor,
         pages: number[],
     ): Promise<Map<number, string>> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const out = new Map<number, string>();
         if (!cursor || !pages || pages.length === 0) return out;
         if (!this.host.ensurePdfHelper()) return out;
@@ -822,7 +837,7 @@ export class LibraryInChapterSearch {
             }
             // Пополняем кеш текста главы.
             if (out.size > 0) {
-                this.populateChapterCache(cursor, out);
+                this.populateChapterCache(cursor, out, cacheGeneration);
             }
         } catch (e) {
             DebugLogger.lib?.debug?.('loadMultiplePages failed', {

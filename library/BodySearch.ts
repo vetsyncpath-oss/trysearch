@@ -1282,31 +1282,16 @@ export class TranslationIndex {
      * полного поиска с теми же концептами — молчаливая потеря полноты/скоупа.
      */
     private hashConcepts(concepts: Concept[], opts: SearchOptions = {}): string {
-        const sorted = concepts
-            .map(c => [...c.terms].sort().join('|'))
-            .sort()
-            .join('||');
-        // [KH-7 / P0-d] verifyConcepts/verifyMinConcepts влияют на результат
-        // (гейт полного AND) — обязаны входить в ключ запросного кеша, иначе
-        // вызовы с/без верификации коллизировали бы при разном поведении.
-        const verifyKey = (opts.verifyConcepts ?? [])
-            .map(c => [...c.terms].sort().join('|'))
-            .sort()
-            .join('||');
-        const optsKey = [
-            opts.maxResults ?? 40,
-            opts.minConcepts ?? '',
-            opts.maxFilesToScan ?? Infinity,
-            (opts.scopeFiles ?? []).slice().sort().join(','),
-            verifyKey,
-            opts.verifyMinConcepts ?? '',
-        ].join('|');
-        // Поколение fileTermsGen тоже в ключе: invalidateFile поднимает gen и
-        // чистит queryCache, но in-flight findRareTerms со старым ключом мог
-        // бы пере-вставить устаревшую запись (безопасно, но бесполезно) и не
-        // увидеть новых данных. Ген в хэше даёт свежий ключ после каждой
-        // инвалидации — будущие поиски реально находят запись.
-        return cyrb53(sorted + '||' + optsKey + '||' + this.fileTermsGen).toString(36);
+        // Concept order matters: coverage vectors and driver indices are positional.
+        const describe = (items: Concept[]) => items.map(c => ({
+            ...c, terms: [...c.terms].sort(),
+        }));
+        return cyrb53(JSON.stringify({
+            concepts: describe(concepts),
+            options: { ...opts, scopeFiles: opts.scopeFiles?.slice().sort(),
+                verifyConcepts: describe(opts.verifyConcepts ?? []) },
+            generation: this.fileTermsGen,
+        })).toString(36);
     }
 }
 

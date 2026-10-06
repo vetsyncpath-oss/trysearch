@@ -10,7 +10,7 @@
 //               множество (все слова запроса, R1: main задаёт точку входа
 //               только для скоринга, не для допуска)
 //    r(c)     = df(c) / N_corpus — доля страниц корпуса с концептом
-//    driver   = argmin_{c ∈ R} r(c); тай-брейк: class-приоритет
+//    driver   = argmin_{c ∈ R_hard} r(c); тай-брейк: class-приоритет
 //               species > nosology > drug > entity > laboratory > anatomy >
 //               subsubject > procedure; затем длиннейший алиас; затем
 //               лексикографически
@@ -25,17 +25,13 @@
 //               class-приоритету (как сегодня); источник выбора — в трейс
 //               (шаг 10: наблюдаемость).
 //
-//  Несловарный терм (§10.6): df неизвестен → r̂(c) = min r среди
-//  индексированных термов с тем же стем-префиксом; окрестности нет →
-//  r̂ = 0, концепт помечается unindexed — кандидат в драйверы ТОЛЬКО после
-//  исчерпания словарных (опечатка не должна стать точкой входа).
-//
-//  ЧИСТАЯ функция (только арифметика над концептами и снимком dfCorpus) —
-//  тестируется отдельно (GoldenRunner, приёмка §12.2 «deep без main» /
-//  «unindexed-драйвер»).
+//  DF unions aliases and inflection postings per file; references are excluded.
+//  Unindexed terms stay unknown and rank after indexed drivers. Phrase DF uses
+//  co-occurrence candidates; exact phrase verification remains a separate stage.
 // ============================================================================
 
-import { dfCorpusEffective } from '../TextUtils';
+import { foldYo } from '../TextUtils';
+import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 import type { Concept } from '../concepts/ConceptBuilder';
 
 /** Приоритет классов для тай-брейка драйвера и anchorHint (§10.2). */
@@ -52,13 +48,14 @@ const SOFT_R_THRESHOLD = 0.5;
 
 /** Роль концепта в плане. */
 export interface PlannedConcept {
+    id: string;
     /** Исходный концепт S0. */
     concept: Concept;
     /** Индекс в исходном массиве concepts (прокидывается в движки). */
     idx: number;
-    /** r(c) (оценка r̂ для unindexed — см. unindexed). */
+    /** r(c); unindexed concepts have r=0, not evidence of rarity. */
     r: number;
-    /** Терм вне индекса: df неизвестен (r̂ по стем-окрестности или 0). */
+    /** Терм вне индекса: df неизвестен. */
     unindexed: boolean;
     /** Soft-концепт: class ∈ {subsubject, intent} ∧ r > 0,5. */
     soft: boolean;
@@ -85,44 +82,24 @@ export interface SearchPlan {
     phase1SearchTerms: string[];
 }
 
-/** Доля страниц корпуса с концептом: df = |∪ постинг-листов алиасов| (min по
- *  наблюдениям алиасов — редчайшее; стем-окрестность для unindexed §10.6). */
-function conceptR(
-    concept: Concept,
-    df: ReadonlyMap<string, number>,
-    corpusPages: number,
-): { r: number; unindexed: boolean } {
-    if (corpusPages <= 0 || df.size === 0) return { r: 0, unindexed: true };
-    let best: number | undefined;
-    for (const term of concept.terms) {
-        const tl = term.toLowerCase();
-        if (tl.length < 3) continue;
-        const d = dfCorpusEffective(df, tl);
-        if (d > 0) {
-            const rr = d / corpusPages;
-            if (best === undefined || rr < best) best = rr;
-        }
-    }
-    if (best !== undefined) return { r: best, unindexed: false };
-    // [§10.6] Стем-окрестность: минимальный r среди индексированных термов с
-    // тем же стем-префиксом (панкреатэктомия → панкреат*). Окрестности нет →
-    // r̂ = 0 + unindexed-флаг (не драйвер).
-    let neighborhood: number | undefined;
-    for (const term of concept.terms) {
-        const tl = term.toLowerCase();
-        if (tl.length < 6) continue;
-        const stem = tl.slice(0, -2);
-        if (stem.length < 4) continue;
-        for (const [key, d] of df) {
-            if (d <= 0) continue;
-            if (key.startsWith(stem)) {
-                const rr = d / corpusPages;
-                if (neighborhood === undefined || rr < neighborhood) neighborhood = rr;
-            }
-        }
-    }
-    return neighborhood !== undefined
-        ? { r: neighborhood, unindexed: false }
+/** Stable semantic identity; plans do not depend on object identity. */
+export function searchConceptId(concept: Concept): string {
+    return JSON.stringify([
+        foldYo(concept.source.toLowerCase()), concept.class, concept.isMain === true,
+        [...new Set(concept.terms.map(t => foldYo(t.toLowerCase().trim())))].sort(),
+    ]);
+}
+
+export function planMatchesConcepts(plan: SearchPlan, concepts: readonly Concept[]): boolean {
+    return plan.R.length === concepts.filter(c => c.terms.some(t => t.length >= 3)).length
+        && plan.R.every(p => concepts[p.idx] && p.id === searchConceptId(concepts[p.idx]));
+}
+
+function conceptR(concept: Concept, stats: CorpusStatistics | null): { r: number; unindexed: boolean } {
+    if (!stats || stats.corpusPages <= 0) return { r: 0, unindexed: true };
+    const df = conceptFrequency(concept.terms, stats);
+    return df > 0
+        ? { r: Math.min(1, df / stats.corpusPages), unindexed: false }
         : { r: 0, unindexed: true };
 }
 
@@ -141,19 +118,18 @@ function classPriority(cls: string): number {
  */
 export function buildSearchPlan(
     concepts: ReadonlyArray<Concept>,
-    dfCorpus: { df: ReadonlyMap<string, number>; corpusPages: number } | null,
+    dfCorpus: CorpusStatistics | null,
 ): SearchPlan {
     const corpusPages = dfCorpus?.corpusPages ?? 0;
-    const df = dfCorpus?.df;
 
     // R = концепты с термами ≥ 3 символов (§10.2).
     const R: PlannedConcept[] = [];
     for (let i = 0; i < concepts.length; i++) {
         const c = concepts[i];
         if (!c.terms.some(t => t.length >= 3)) continue;
-        const { r, unindexed } = df ? conceptR(c, df, corpusPages) : { r: 0, unindexed: true };
+        const { r, unindexed } = conceptR(c, dfCorpus);
         const soft = SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD;
-        R.push({ concept: c, idx: i, r, unindexed, soft });
+        R.push({ concept: c, id: searchConceptId(c), idx: i, r, unindexed, soft });
     }
 
     const R_hard = R.filter(p => !p.soft);
@@ -168,7 +144,7 @@ export function buildSearchPlan(
     // драйверству ТОЛЬКО после исчерпания словарных (§10.6); тай-брейк —
     // class-приоритет, затем длиннейший алиас, затем лексикографически.
     let driver: PlannedConcept | null = null;
-    const candidates = R.slice();
+    const candidates = R_hard.slice();
     candidates.sort((a, b) => {
         // 1) словарные выше unindexed-без-окрестности (r̂=0 фиктивен)
         if (a.unindexed !== b.unindexed) return a.unindexed ? 1 : -1;
@@ -189,7 +165,7 @@ export function buildSearchPlan(
     if (coldStart && driver) {
         // coldStart: class-эвристика ВМЕСТО argmin (r лжёт — статистики нет);
         // сортировка выше уже даёт class-приоритет при равных r=0.
-        const byPriority = R.slice().sort((a, b) => {
+        const byPriority = R_hard.slice().sort((a, b) => {
             const pa = classPriority(String(a.concept.class));
             const pb = classPriority(String(b.concept.class));
             if (pa !== pb) return pa - pb;
