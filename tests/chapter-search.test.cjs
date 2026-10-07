@@ -84,7 +84,7 @@ test('collector does not upgrade a candidate based only on phrase postings or a 
  }
 });
 test('evidence verification rejects a file invalidated during the text read',async()=>{
- const C=methodClass('library/BodySearchCache.ts','BodySearchCache',['getConceptPageEvidence'],{...chapter,TFile});const p=new C(),file=new TFile('book');let epoch=0;
+ const C=methodClass('library/BodySearchCache.ts','BodySearchCache',['getConceptPageEvidence'],{...u,...chapter,TFile});const p=new C(),file=new TFile('book');let epoch=0;
  Object.assign(p,{cacheGen:0,app:{vault:{getAbstractFileByPath:()=>file}},getFileEpoch:()=>epoch,get:async()=>({mtime:1,termPages:new Map([['кролик',[1]]])}),getPagesMapCached:async()=>{epoch++;return new Map([page(1,'кролики')]);}});
  assert.equal((await p.getConceptPageEvidence('book',[concept('кролики')],1,1)).verified,false);
 });

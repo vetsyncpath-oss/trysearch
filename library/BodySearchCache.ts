@@ -64,7 +64,7 @@ import { snapshotConceptDf, type CorpusStatistics } from './SearchStatistics';
 
 import { App, TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
+import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, conceptPages, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
 import {
     scorePage,
     isLikelyIndexPage,
@@ -977,7 +977,12 @@ export class BodySearchCache {
         const generation = this.cacheGen;
         const epoch = this.getFileEpoch(path);
         const entry = await this.get(path);
-        const pages = entry ? await this.getPagesMapCached(path) : null;
+        // Empty postings do not prove absence in a dictionary-limited index.
+        // Avoid parsing a whole book when there are no indexed candidates.
+        if (!entry || !concepts.some(c => conceptPages(entry.termPages, c.terms, from, to).length > 0)) {
+            return { verified: false, perConceptPages: concepts.map(() => []) };
+        }
+        const pages = await this.getPagesMapCached(path);
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!entry || !pages || generation !== this.cacheGen || epoch !== this.getFileEpoch(path)
             || !(file instanceof TFile) || entry.mtime !== file.stat.mtime) {

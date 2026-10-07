@@ -39,7 +39,7 @@ test('provider evidence distinguishes a topic, incidental mention and acronym',(
 test('parent retrieval repairs a stale plan even when noisy provider returns 18 entries',async()=>{
  const C=methodClass('library/LibraryCascadeSearch.ts','LibraryCascadeSearch',['executeLibrarySearch','executeMultiPassSearch'],{DebugLogger,isMainConcept:c=>c.isMain===true,ANATOMY_INDICATORS:new Set(),...planner});
  const p=new C();p.host={DEFAULT_MAX_HITS:10};const original=planner.buildSearchPlan([main],null);let sent=[];
- await p.executeMultiPassSearch({searchByTerms:async terms=>{sent=terms;return Array.from({length:18},()=>({}));}},null,[],[],[],{},[...parents,main],main.parents.join(' '),{plan:original});
+ await p.executeMultiPassSearch({searchByTerms:async terms=>{sent=terms;return Array.from({length:18},()=>({}));}},null,[],[],[],{},[...parents,main],main.parents.join(' '),{plan:original,parentRoundConcepts:parents});
  for(const name of main.parents)assert.ok(sent.includes(name),name);
  assert.equal(original.R.length,1);
 });

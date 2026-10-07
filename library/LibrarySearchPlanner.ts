@@ -77,8 +77,7 @@ export interface SearchPlan {
     anchorHint: PlannedConcept | null;
     /** true — статистики нет, драйвер по class-эвристике (источник — трейс). */
     coldStart: boolean;
-    /** Термы поиска каскада Pass 1: { термы driver } ∪ { термы R_hard } (§10.3
-     *  стадия 2; species больше не выбрасывается — R1). */
+    /** Flat OR-provider seed: aliases of one driver, not a union of query constraints. */
     phase1SearchTerms: string[];
 }
 
@@ -167,6 +166,10 @@ export function buildSearchPlan(
         // coldStart: class-эвристика ВМЕСТО argmin (r лжёт — статистики нет);
         // сортировка выше уже даёт class-приоритет при равных r=0.
         const byPriority = R_hard.slice().sort((a, b) => {
+            // With no measured rarity, a broad context word must not displace
+            // an explicit main nosology merely because of class priority.
+            const mainOrder = Number(b.concept.isMain === true) - Number(a.concept.isMain === true);
+            if (mainOrder) return mainOrder;
             const pa = classPriority(String(a.concept.class));
             const pb = classPriority(String(b.concept.class));
             if (pa !== pb) return pa - pb;
@@ -181,19 +184,10 @@ export function buildSearchPlan(
             classPriority(String(a.concept.class)) - classPriority(String(b.concept.class)))[0]
         : null;
 
-    // phase1SearchTerms (§10.3 стадия 2): термы driver ∪ термы R_hard —
-    // species НЕ выбрасывается (R1: вид-драйвер сам возглавляет поиск).
-    const terms = new Set<string>();
-    if (driver) {
-        for (const t of driver.concept.terms) {
-            if (t.length >= 3) terms.add(t.toLowerCase());
-        }
-    }
-    for (const p of R_hard) {
-        for (const t of p.concept.terms) {
-            if (t.length >= 3) terms.add(t.toLowerCase());
-        }
-    }
+    // A flat term list is an OR query. Additional concepts remain in R/R_hard
+    // for verification; their aliases must not independently broaden retrieval.
+    const seed = driver ?? anchorHint ?? R[0] ?? null;
+    const terms = new Set((seed?.concept.terms ?? []).filter(t => t.length >= 3).map(t => t.toLowerCase()));
 
     return {
         R,

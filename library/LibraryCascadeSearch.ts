@@ -24,7 +24,6 @@ import { DebugLogger } from '../DebugLogger';
 import { TraceCollector } from './SearchTrace';
 import { isMainConcept } from '../concepts/ConceptBuilder';
 import type { Concept } from '../concepts/ConceptBuilder';
-import type { ConceptClass } from './LibraryAliasDictionary';
 import type { LibraryGatherOptions, LibraryPluginLike } from './LibraryRetrieverTypes';
 import { ANATOMY_INDICATORS } from './LibraryAliasDictionary';
 import type { QueryState } from './LibraryQueryState';
@@ -36,16 +35,11 @@ export class LibraryCascadeSearch {
     /**
      * Один пасс поиска по Library Search API.
      *
-     * Состав поисковых терминов:
-     *   - термы main-концептов (isMain=true: drug/nosology/entity/laboratory)
-     *     — первичный смысловой якорь запроса, обязаны попасть в результаты;
-     *   - discriminative-термы (anatomy) — сужают поиск к релевантным главам;
-     *   - forceSearchTerms (opts) — фраза «тема: X» целиком, минуя классификацию.
-     * additional-термы (subsubject/species/generic/procedure) в поиск НЕ идут:
-     * species слишком общие («собак» матчит 100+ глав), subsubject встречается
-     * везде; их вклад учитывается позже — в L1 body-верификации коллектора.
-     *
-     * Если main-термов нет вовсе — fallback на additionalTerms (все классы).
+     * Обычный запрос: aliases одного driver для плоского OR API; полный
+     * набор концептов сохраняется для последующей проверки. Родительский
+     * раунд явно использует parent-union, затем подтверждает исходное тело.
+     * forceSearchTerms — явное расширение; термы anchor-note не добавляются
+     * автоматически к концептному запросу.
      * Возвращает сырые результаты + searchPath (для трейса/лога) + флаг
      * shouldReturn (полное отсутствие поискового пути — caller завершает
      * поиск пустым бандлом).
@@ -59,9 +53,10 @@ export class LibraryCascadeSearch {
         opts: LibraryGatherOptions,
         concepts: Concept[],
         plan?: import('./LibrarySearchPlanner').SearchPlan | null,
+        retrievalMode: 'driver' | 'parent-union' = 'driver',
     ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
         // Every caller (including parent and localisation rounds) owns a concept scope.
-        if (plan && !planMatchesConcepts(plan, concepts)) {
+        if (!plan || !planMatchesConcepts(plan, concepts)) {
             plan = buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
         }
         let results: any[] = [];
@@ -113,52 +108,25 @@ export class LibraryCascadeSearch {
                 maxHits,
             });
 
-            // ----- Pass 1: термы main-концептов + discriminative + forceTerms -----
-            // Discriminative-термы сужают поиск к релевантным главам. Species
-            // не включаем — общие термы («кошек», «dogs») матчат названия книг
-            // и забивают выдачу нерелевантными главами; subsubject встречается
-            // везде; procedure может сузить слишком сильно.
-            const discriminativeClasses: ConceptClass[] = ['anatomy'];
-            const discriminativeTerms = additionalConcepts
-                .filter(c => discriminativeClasses.includes(c.class))
-                .flatMap(c => c.terms)
-                .filter(t => t.length >= 3);
-            const discriminativeTermsUnique = [...new Set(discriminativeTerms)];
-
-            let phase1SearchTerms = [...new Set([...class1Terms, ...discriminativeTermsUnique, ...forceTerms])];
-            // [P0-b / §10.3 стадия 2 / R1] rare-first: состав поиска от ПЛАНА —
-            // { термы driver } ∪ { термы R_hard } ∪ forceTerms. Species больше
-            // НЕ выбрасывается (каскад прежде сознательно исключал виды,
-            // CascadeSearch:110–114 — в целевой схеме вид-драйвер сам
-            // возглавляет поиск, R1: «main задаёт только точку входа»).
-            // Плана нет (пустые концепты/сбой S0.5) — прежний состав.
-            if (plan && plan.phase1SearchTerms.length > 0) {
-                phase1SearchTerms = [...new Set([...plan.phase1SearchTerms, ...forceTerms])];
-                DebugLogger.lib?.info?.('[P0-b] Phase 1: термы от плана S0.5 (rare-first)', {
-                    driver: plan.driver ? plan.driver.concept.source : null,
-                    hardCount: plan.R_hard.length,
-                    softCount: plan.R_soft.length,
-                    terms: phase1SearchTerms.slice(0, 15),
-                });
-            }
-            // Нет ни main-, ни discriminative-, ни force-термов → ищем по
-            // additionalTerms (все классы) — иначе поиск нечем запускать.
-            if (phase1SearchTerms.length === 0 && additionalTerms.length > 0) {
-                phase1SearchTerms.push(...additionalTerms.filter(t => t.length >= 3));
-                DebugLogger.lib?.info?.('Phase 1: no Class-1 terms, using additionalTerms as fallback', {
-                    additionalTerms: phase1SearchTerms.slice(0, 10),
-                });
-            }
-            DebugLogger.lib?.info?.('Phase 1: search terms composition', {
-                class1TermsCount: class1Terms.length,
-                discriminativeTermsCount: discriminativeTermsUnique.length,
-                discriminativeClasses,
-                additionalTermsExcluded: additionalTerms.length - discriminativeTermsUnique.length,
-                phase1SearchTerms: phase1SearchTerms.slice(0, 20),
+            // Parent alternatives are routes to original-body verification. Normal
+            // retrieval uses one seed regardless of species/anatomy/subsubject class.
+            const retrievalTerms = retrievalMode === 'parent-union'
+                ? concepts.flatMap(c => c.terms).filter(t => t.length >= 3)
+                : plan?.phase1SearchTerms ?? [];
+            const phase1SearchTerms = [...new Set([...retrievalTerms, ...forceTerms]
+                .map(t => t.trim().toLowerCase()).filter(Boolean))];
+            const sent = new Set(phase1SearchTerms);
+            DebugLogger.lib?.info?.('Phase 1: provider retrieval seed', {
+                retrievalMode, driver: plan?.driver?.concept.source ?? null,
+                requiredConcepts: plan?.R_hard.map(p => p.concept.source) ?? [],
+                seedTerms: phase1SearchTerms,
+                additionalTermsExcluded: [...new Set(additionalTerms.map(t => t.toLowerCase()))]
+                    .filter(t => !sent.has(t)).length,
                 forceTermsCount: forceTerms.length,
+                noteTermsExcluded: concepts.length > 0 ? noteSearchTerms.length : 0,
             });
             if (phase1SearchTerms.length > 0) {
-                if (note && noteSearchTerms.length > 0) {
+                if (note && noteSearchTerms.length > 0 && concepts.length === 0) {
                     const phase1Terms = [...new Set([...noteSearchTerms, ...phase1SearchTerms])];
                     searchPath = `Phase1 searchLibrary(note, [${phase1Terms.join(', ')}])`;
                     results = await api.searchLibrary(note, phase1Terms);
@@ -197,8 +165,7 @@ export class LibraryCascadeSearch {
             // ----- Поисковый путь отсутствует -----
             // forceTerms подавляют bailout: «тема: X» ищется всегда.
             if ((!Array.isArray(results) || results.length === 0)
-                && class1Terms.length === 0
-                && forceTerms.length === 0
+                && phase1SearchTerms.length === 0
                 && otherTokens.length === 0
                 && !opts.anchorFile) {
                 DebugLogger.lib.warn('no search path available', {
@@ -276,7 +243,7 @@ export class LibraryCascadeSearch {
         const MIN_RESULTS_FOR_BROADENING = 5;
 
         // PASS 1: точный поиск
-        const pass1 = await this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, opts, concepts, qs?.plan ?? null);
+        const pass1 = await this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver');
         tr?.pass('pass1'); // счётчик срабатываний пассов
         if (pass1.shouldReturn) return pass1;
         // [KM-10 / P0-d] Сбой плагина на PASS 1 — НЕ ретраим PASS 2 тем же
@@ -324,7 +291,7 @@ export class LibraryCascadeSearch {
                 ...opts,
                 forceSearchTerms: [...new Set([...forceTerms, ...anatomyTerms])],
             };
-            const pass2 = await this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, pass2Opts, concepts, qs?.plan ?? null);
+            const pass2 = await this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, pass2Opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver');
             tr?.pass('pass2'); // счётчик срабатываний пассов
             const pass2Results = pass2.results || [];
             merged = this.deduplicateResults([...merged, ...pass2Results]);
