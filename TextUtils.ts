@@ -545,6 +545,32 @@ export function wbContainsPrefix(haystack: string, prefix: string): boolean {
     }
 }
 
+/** Preserve acronym identity before dictionary aliases are lowercased. */
+export function abbreviationAliases(values: readonly unknown[]): string[] {
+    return [...new Set(values.filter((v): v is string => typeof v === 'string')
+        .map(v => v.trim()).filter(v => /^[A-ZА-ЯЁ][A-ZА-ЯЁ0-9.-]*[A-ZА-ЯЁ0-9]$/.test(v))
+        .map(v => foldYo(v.toLowerCase())))];
+}
+
+/** Acronyms and short aliases match complete alphanumeric tokens, never stems. */
+export function searchAliasCount(text: string, alias: string, abbreviations: readonly string[] = [], maxCount = 25): number {
+    const needle = foldYo(alias.toLowerCase().trim());
+    const exact = abbreviations.some(a => foldYo(a.toLowerCase()) === needle)
+        || /^[a-zа-я0-9]{1,4}$/.test(needle);
+    if (!exact) return wbCountStem(text.toLowerCase(), needle, maxCount);
+    if (!needle || maxCount <= 0) return 0;
+    const haystack = foldYo(text.toLowerCase());
+    const tokenChar = (c: string | undefined) => !!c && /[\p{L}\p{N}_]/u.test(c);
+    let count = 0, from = 0;
+    while (count < maxCount) {
+        const at = haystack.indexOf(needle, from);
+        if (at < 0) break;
+        from = at + needle.length;
+        if (!tokenChar(haystack[at - 1]) && !tokenChar(haystack[from])) count++;
+    }
+    return count;
+}
+
 /** Canonical posting key for supported RU inflections and regular EN plurals.
  * Versioned with BodySearchCache: do not apply this to an already-derived key. */
 export function searchTermKey(term: string): string {
@@ -1104,6 +1130,7 @@ export function extractPdfWikilink(text: string): PdfWikilinkMatch | null {
  */
 export interface Concept {
     terms: string[];
+    abbreviations?: string[];
 }
 
 /**
@@ -1121,7 +1148,7 @@ export function checkConceptsCoverage(
     }
     const low = text.toLowerCase();
     const perConcept = concepts.map(c =>
-        c.terms.some(t => wbContainsStem(low, t.toLowerCase()))
+        c.terms.some(t => searchAliasCount(low, t, c.abbreviations, 1) > 0)
     );
     return {
         matchedConcepts: perConcept.filter(Boolean).length,

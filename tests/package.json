@@ -1,7 +1,7 @@
 {
   "private": true,
   "scripts": {
-    "test": "node --test search-overhaul.test.cjs",
+    "test": "node --test *.test.cjs",
     "check:types": "node check-types.cjs"
   },
   "devDependencies": {

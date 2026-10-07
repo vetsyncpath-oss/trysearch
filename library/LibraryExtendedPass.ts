@@ -1,3 +1,5 @@
+import { supportedResultCount } from './SearchEvidence';
+import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
 //  (S3): fallback-цепочка при 0 результатах, раунд родителей, explosion,
@@ -799,25 +801,21 @@ export class LibraryExtendedPass {
             debug?.debug?.('[Ф3/HF13] раунд родителей: library plugin недоступен — пропуск');
             return null;
         }
-        // «Запрос» раунда — имена родителей (для PASS 2: queryTokens из input
-        // кормят anatomy-локализацию — «гепатоидная железа» это anatomy).
-        // [W3 / ORIGINAL-TERMS — OVERHAUL v3] В КОМПОЗИЦИЮ ПОИСКА возвращены
-        // исходные main-концепты запроса: Phase1 раунда ищет и по ним тоже
-        // (прежде — только родители: «аденокарцинома молочных желез» не
-        // участвовала, recall раунда зависел исключительно от гипернимов).
-        // Фильтр сочетания (шаг 4) НЕ меняется — выжившие по-прежнему
-        // заземлены родителями в заголовке/цепочке; исходные термы поднимают
-        // скор глав, где совпали ОБА (родитель + исходный терм).
+        // Retrieve by parents so a noisy original acronym cannot saturate the
+        // provider's result limit again. Keep the original concepts for scoring.
         const originalMainConcepts = concepts.filter(c => isMainConcept(c)
             && !parentNames.includes(String(c.source ?? '').toLowerCase()));
-        const searchConcepts = [...parentConcepts, ...originalMainConcepts];
-        const parentQueryStr = [...parentNames,
-            ...originalMainConcepts.map(c => String(c.source ?? '').toLowerCase())]
-            .filter(Boolean).join(' ');
+        const searchConcepts = parentConcepts;
+        const scoringConcepts = [...parentConcepts, ...originalMainConcepts];
+        // Isolate round state; the original query's plan must never be overwritten.
+        qs = { ...qs, parentRoundConcepts: parentConcepts, resolvedConcepts: searchConcepts, plan: buildSearchPlanFromProvider(searchConcepts,
+            () => this.host.plugin?.bodySearchCache?.getDfCorpus?.()) };
+
+        const parentQueryStr = parentNames.join(' ');
         // scoreTokens раунда: токены запроса (непокрытые токены исходного
         // запроса дают стемминг-вклад: «карциномы» в главе про карциному) +
         // термины родителей (концепт-вклад) + термины исходных main.
-        const parentTerms = searchConcepts
+        const parentTerms = scoringConcepts
             .flatMap(c => c.terms).filter(t => t.length >= MIN_TERM_LEN);
         const roundScoreTokens = [...new Set([...scoreTokens, ...parentTerms])];
 
@@ -876,7 +874,7 @@ export class LibraryExtendedPass {
         let candidates: Candidate[];
         try {
             candidates = await this.host.collector.collectCandidates(
-                results, roundScoreTokens, [], searchConcepts, 1.0,
+                results, roundScoreTokens, [], scoringConcepts, 1.0,
                 opts.forceLibraryMode === true, qs,
                 trace, // [Э0.4 / U-8] трейс раунда параметром (в фоне — null)
             );
@@ -1917,7 +1915,7 @@ export class LibraryExtendedPass {
             DebugLogger.lib?.debug?.('[Ф3/HF11] фоновый проход не запускается: нет курсора/полки');
             return;
         }
-        if (shelf.length >= ctx.minHits) {
+        if (supportedResultCount(shelf) >= ctx.minHits) {
             DebugLogger.lib?.info?.('[Ф3/HF11] фоновый проход не нужен: полка достаточна', {
                 shelfCount: shelf.length, minHits: ctx.minHits,
             });
@@ -2075,7 +2073,7 @@ export class LibraryExtendedPass {
             const cursor = bundle.cursor;
             if (!cursor || !Array.isArray(cursor.shelf)) return;
             // A-3: полка достаточна — задача раунда 1 выполнена.
-            if (cursor.shelf.length >= ctx.minHits) {
+            if (supportedResultCount(cursor.shelf) >= ctx.minHits) {
                 debug?.info?.('[Ф3/HF11-R2D] раунд 2 не нужен: полка достаточна после раунда 1', {
                     shelfCount: cursor.shelf.length, minHits: ctx.minHits,
                 });
@@ -2099,7 +2097,7 @@ export class LibraryExtendedPass {
                 });
                 return;
             }
-            if (current.shelf.length >= ctx.minHits) {
+            if (supportedResultCount(current.shelf) >= ctx.minHits) {
                 debug?.info?.('[Ф3/HF11-R2D] раунд 2 отменён: полка стала достаточной за задержку', {
                     shelfCount: current.shelf.length, minHits: ctx.minHits,
                 });
@@ -2519,6 +2517,7 @@ export class LibraryExtendedPass {
                 matchedTerms,
                 headingChain: chain.length > 0 ? chain : undefined,
                 kind: c.kind,
+                queryEvidence: c.queryEvidence,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 domainPriority: c.domainPriority === true ? true : undefined,
                 // [REGRESSION-FIX v3.1 / D4] Page-hints map-хитов (B1/topics-pass)

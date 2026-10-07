@@ -1837,6 +1837,7 @@ export class BodySearchCache {
             // Convert concepts to ScoringConcept shape (subset of fields)
             const scoringConcepts: ScoringConcept[] = concepts.map(c => ({
                 terms: c.terms ?? [],
+                abbreviations: c.abbreviations,
                 source: c.source ?? '',
                 class: c.class ?? 'generic',
                 weight: c.weight ?? 1.0,

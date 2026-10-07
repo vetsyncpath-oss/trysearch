@@ -86,6 +86,7 @@ export interface SearchPlan {
 export function searchConceptId(concept: Concept): string {
     return JSON.stringify([
         foldYo(concept.source.toLowerCase()), concept.class, concept.isMain === true,
+        [...(concept.abbreviations ?? [])].sort(),
         [...new Set(concept.terms.map(t => foldYo(t.toLowerCase().trim())))].sort(),
     ]);
 }
@@ -204,4 +205,13 @@ export function buildSearchPlan(
         coldStart,
         phase1SearchTerms: [...terms],
     };
+}
+
+/** Statistics are optional: a failed provider must not break a new query scope. */
+export function buildSearchPlanFromProvider(
+    concepts: readonly Concept[], provider: () => CorpusStatistics | null | undefined,
+): SearchPlan {
+    let stats: CorpusStatistics | null = null;
+    try { stats = provider() ?? null; } catch { /* cold-start remains a valid plan */ }
+    return buildSearchPlan(concepts, stats);
 }

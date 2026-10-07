@@ -1,3 +1,4 @@
+import { buildSearchPlanFromProvider, planMatchesConcepts } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryCascadeSearch.ts — каскадный поиск по Library Search API
 //  (searchLibrary / searchByTerms) — стадия S1 конвейера gather.
@@ -59,6 +60,10 @@ export class LibraryCascadeSearch {
         concepts: Concept[],
         plan?: import('./LibrarySearchPlanner').SearchPlan | null,
     ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+        // Every caller (including parent and localisation rounds) owns a concept scope.
+        if (plan && !planMatchesConcepts(plan, concepts)) {
+            plan = buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
+        }
         let results: any[] = [];
         let searchPath = '';
 

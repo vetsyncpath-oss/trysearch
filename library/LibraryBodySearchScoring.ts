@@ -1,3 +1,4 @@
+import { searchAliasCount } from '../TextUtils';
 import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  LibraryBodySearchScoring.ts — [Ф2b / REWORK] Концентрационный скоринг
@@ -65,6 +66,7 @@ export const CD_TF_CAP = 25;
 
 /** Минимальный контракт концепта для CD (подмножество Concept). */
 export interface CdConceptLike {
+    abbreviations?: string[];
     terms: string[];
     isMain?: boolean;
     class?: string;
@@ -147,7 +149,7 @@ export function concentrationPageScore(
         for (const alias of c.terms ?? []) {
             const a = String(alias ?? '').toLowerCase();
             if (!a || a.length < 3) continue;
-            const t = wbCountStem(textLower, a, CD_TF_CAP);
+            const t = searchAliasCount(textLower, a, c.abbreviations, CD_TF_CAP);
             if (t > tf) tf = t;
         }
 

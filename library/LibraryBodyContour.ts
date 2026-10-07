@@ -1,3 +1,4 @@
+import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
 import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryBodyContour.ts — [Э3.3 / модуль 12 карты §5.1] Body-контур:
@@ -1079,6 +1080,11 @@ export class LibraryBodyContour {
                 // и для body-пути, а не только для каскадных кандидатов.
                 kind: this.host.kindCache.get(p.outline?.outlinePath ?? p.m.transFilePath)?.kind,
                 // [Ф4 / III.5.3] Тег domainPriority с body-находки (буст уже в score).
+                queryEvidence: inspectSearchEvidence([
+                    { field: 'heading', text: p.heading ?? '', topic: true },
+                    { field: 'chapterTitle', text: p.chapterTitle ?? '', topic: true },
+                    { field: 'snippet', text: p.m.snippet ?? '' },
+                ], concepts).queryEvidence,
                 domainPriority: p.m.domainPriority === true ? true : undefined,
                 pdfLinktext: p.m.pdfPath,
                 page: p.m.page,
@@ -1220,7 +1226,7 @@ export class LibraryBodyContour {
             }
             for (const e of finalShelf) {
                 if (e.cdScore !== undefined) {
-                    e.score = chapterAggregateG(e.cdScore, e.pageHits ?? 1);
+                    e.score = domainAdjustedConcentration(chapterAggregateG(e.cdScore, e.pageHits ?? 1), e.domainPriority);
                     e.chapterScore = e.score; // payload-диагностика (§4-контракт)
                 }
                 const refs = e.transFilePath ? refsByFile.get(e.transFilePath) : undefined;

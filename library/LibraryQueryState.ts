@@ -100,6 +100,8 @@ export interface QueryState {
      *  (minConcepts/hardIdx/driverIdx/pre-AND) и трейсом (драйвер/r/источник
      *  выбора — шаг 10 наблюдаемости). */
     plan?: import('./LibrarySearchPlanner').SearchPlan;
+    /** Explicit parent-combination scope; absent for the original query. */
+    parentRoundConcepts?: Concept[];
 }
 
 /**

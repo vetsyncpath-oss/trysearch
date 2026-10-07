@@ -1,3 +1,4 @@
+import { searchAliasCount } from '../TextUtils';
 import { conceptPages } from '../TextUtils';
 // ============================================================================
 //  BodySearchScoring.ts
@@ -62,6 +63,7 @@ import { foldYo, wbCountStem, wbContainsStem } from '../TextUtils';
 
 /** Концепт для скоринга (срез полей ConceptBuilder.Concept — без циклического импорта). */
 export interface ScoringConcept {
+    abbreviations?: string[];
     terms: string[];      // алиасы (RU + EN)
     source: string;       // исходный термин
     class: string;        // nosology/drug/entity/anatomy/procedure/subsubject/species/generic/laboratory
@@ -370,7 +372,7 @@ function computeBM25(
         for (const alias of concept.terms) {
             const aliasLower = foldYo(alias.toLowerCase()); // [FIX P1-8]
             if (aliasLower.length < 3) continue;
-            const tf = wbCountStem(text, aliasLower);
+            const tf = searchAliasCount(text, aliasLower, concept.abbreviations);
             if (tf > maxTF) maxTF = tf;
         }
 

@@ -1,3 +1,5 @@
+import { countParentConceptsInText, extendedPassParentThreshold } from './LibraryScoring';
+import { inspectSearchEvidence, supportedResultCount, type AliasEvidence } from './SearchEvidence';
 import { termPagesGet } from '../TextUtils';
 // ============================================================================
 //  LibraryCandidateCollector.ts — сборка кандидатов библиотечного поиска
@@ -154,6 +156,7 @@ export type ScoredCandidateData = {
     // умирает в дропе №1. Диагностика (score-chain лог + funnel-счётчик);
     // глава уже решена score'ом на этапе построения.
     channelEvidenceFloor?: number;
+    aliasEvidence?: AliasEvidence[];
     // Штраф видового несоответствия — хранится на кандидате для
     // трейс-декомпозиции (SearchTrace.harvestCandidates читает через
     // any-cast). Диагностическое поле: итог уже посчитан applySoftPenalties.
@@ -555,6 +558,24 @@ export class LibraryCandidateCollector {
             }
         }
 
+        const evidenceFields = [
+            { field: 'heading', text: heading, topic: true },
+            { field: 'headingChain', text: chain.join(' '), topic: true },
+            { field: 'sectionContent', text: sectionText },
+        ];
+        if (m.kind === 'frontmatter') {
+            const file = this.host.app?.vault?.getAbstractFileByPath(r.filePath);
+            const fm = file instanceof TFile ? this.host.app.metadataCache.getFileCache(file)?.frontmatter : null;
+            if (fm) evidenceFields.push({ field: 'frontmatter', text: JSON.stringify(fm) });
+        }
+        const sourceEvidence = inspectSearchEvidence(evidenceFields, concepts);
+        if (concepts.length > 0 && sourceEvidence.matches.length === 0) {
+            DebugLogger.lib?.debug?.('candidate: rejected unconfirmed provider match', {
+                heading, kind: m.kind, reason: 'no-source-alias-match',
+            });
+            return null;
+        }
+
         // Теги книги — через кеш getBookTags (см. collectCandidates):
         // bookPrior нужен на каждом кандидате, без кеша readTagsByPath
         // читался бы 5-20 раз за gather.
@@ -707,6 +728,7 @@ export class LibraryCandidateCollector {
         // ВНИЗУ полки. chapterEvidence остаётся честным (0): пол — только в
         // score, полка/трейс не показывают фантомное «совпало токенов».
         const channelEvidenceFloor = !(chapterEvidence > 0)
+            && sourceEvidence.matches.length > 0
             && CHANNEL_EVIDENCE_FLOOR_KINDS.has(String(m?.kind ?? ''))
             ? CHANNEL_EVIDENCE_FLOOR : 0;
         const effectiveEvidence = chapterEvidence > 0
@@ -917,6 +939,8 @@ export class LibraryCandidateCollector {
         }
 
         return {
+            queryEvidence: sourceEvidence.queryEvidence,
+            aliasEvidence: sourceEvidence.matches,
             filePath: r.filePath, noteName: r.noteName,
             heading, headingRaw, sectionText,
             bookPrior, chapterEvidence, score: finalScore,
@@ -1917,10 +1941,20 @@ export class LibraryCandidateCollector {
             // кошки species) возвращает главы вроде «Гастроэнтерология собак и
             // кошек», совпавшие ТОЛЬКО по «кошек» — нерелевантный шум полки.
             // Решение: main в запросе + матч ТОЛЬКО species → DROP.
+            const parentScope = qs.parentRoundConcepts;
+            const parentCombinationConfirmed = !!parentScope?.length
+                && countParentConceptsInText([
+                    stripPdfWikilinks(c.heading),
+                    ...(sc.headingChain ?? []).map(h => stripPdfWikilinks(h)),
+                ].join(' '), parentScope) >= extendedPassParentThreshold(parentScope.length);
+            if (parentCombinationConfirmed) {
+                c.parentCandidate = true;
+                c.queryEvidence = 'topic';
+            }
             const hasMainInQuery = concepts.some(isMainConcept); // единый предикат
             const hasOnlySpeciesMatch = matchedConcepts.length > 0
                 && matchedConcepts.every(m => m.class === 'species');
-            if (hasMainInQuery && hasOnlySpeciesMatch) {
+            if (hasMainInQuery && hasOnlySpeciesMatch && !parentCombinationConfirmed) {
                 DebugLogger.lib?.debug?.('candidate: dropped (species-only match, query has main concept)', {
                     heading: c.heading.slice(0, 60),
                     matchedClasses: matchedConcepts.map(m => m.class),
@@ -1948,7 +1982,7 @@ export class LibraryCandidateCollector {
             // Замечание: matchedConcepts видят ПОЛНЫЙ заголовок (вкл. викилинки)
             // и могут содержать фантомные мэтчи по PDF-имени файла — правило
             // выносит приговор независимо от источника совпадения.
-            if (hasMainInQuery && matchedConcepts.length > 0
+            if (hasMainInQuery && !parentCombinationConfirmed && matchedConcepts.length > 0
                 && !matchedConcepts.some(isMainConcept)) {
                 // Rescue-текст: заголовок (БЕЗ PDF-wikilinks — имя книги не
                 // считается), цепочка родителей (также очищенная), текст секции.
@@ -2435,9 +2469,10 @@ export class LibraryCandidateCollector {
             ? opts.deferredExtendedPass === true
             : qs.se.deferredExtendedPass === true)
             && opts.deepMode === true;
+        const supportedCount = supportedResultCount(candidates);
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
-            candidatesCount: candidates.length,
+            candidatesCount: supportedCount,
             minCandidates: qs.se.unifiedExtendedPass === true ? minCandidates : 1,
             conceptsCount: concepts.length,
             forceLibraryMode: forceLibraryMode === true,
@@ -2464,12 +2499,14 @@ export class LibraryCandidateCollector {
             }
             DebugLogger.lib?.info?.('[Ф3/HF11] filterAndFallback: кандидатов 1..N-1 → расширенный пасс ОТЛОЖЕН (ответ стартует сразу, расширение подгрузится в полку)', {
                 candidatesCount: candidates.length,
+                supportedCount,
                 minCandidates,
                 minHits: minCandidates,
             });
         } else if (trigger === 'sync-chain') {
             DebugLogger.lib?.info?.('[Ф3] filterAndFallback: кандидатов ниже порога → query-level цепочка', {
                 candidatesCount: candidates.length,
+                supportedCount,
                 minCandidates: qs.se.unifiedExtendedPass === true ? minCandidates : 'OFF(0-only)',
                 deferredMode: deferredEnabled ? 'defer-on' : 'OFF',
             });
@@ -2478,6 +2515,12 @@ export class LibraryCandidateCollector {
             // runExtendedPass вернёт null и цепочка пойдёт в domain/body.
             const chain = await this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true });
             if (chain.extendedCandidates.length > 0) {
+                // Confirmed recovery replaces an unsupported primary pool. Relative
+                // score=100 in that old pool is not comparable to recovered topics.
+                if (supportedCount === 0 && supportedResultCount(chain.extendedCandidates) > 0) {
+                    candidates = [];
+                }
+
                 // Merge: существующие кандидаты + extended-кандидаты.
                 // [KM-6 / P0-d] Дедуп по (filePath, lowercase heading) — ключ
                 // полки; выживающий best-score-wins (после KC-2 обе партии в
@@ -2496,9 +2539,8 @@ export class LibraryCandidateCollector {
                     afterDedup: candidates.length,
                     duplicatesRemoved: beforeMerge - candidates.length,
                 });
-            } else if (chain.bodyBundle && candidates.length === 0) {
-                // Body fallback: ТОЛЬКО при 0 кандидатов (базовая семантика; при
-                // 1..N-1 каскадных кандидатах и пустом пассе — оставляем их).
+            } else if (chain.bodyBundle && supportedCount === 0) {
+                // With no supported topic, weak provider matches cannot veto body recovery.
                 qs.trace?.pass('bodyFallbackAfterExplosion'); // счётчик пассов
                 return { candidates: [], fallbackBundle: chain.bodyBundle };
             }

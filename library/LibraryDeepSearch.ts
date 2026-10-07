@@ -878,6 +878,7 @@ export class LibraryDeepSearch {
                 kind: c.kind,
                 // [Ф3 / III.4.5] Тег parentCandidate — метка на полке (только
                 // расширенный пасс ставит его; Ф5 — bypass L0-очереди).
+                queryEvidence: c.queryEvidence,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 // [Ф7 / III.8.5] Теги priority (H1/H2) и anchorNote — рядом с
                 // domainPriority/noTranslation.
