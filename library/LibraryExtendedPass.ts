@@ -1,3 +1,4 @@
+import { verifyOriginalBody } from './OriginalBodyEvidence';
 import { chapterBounds } from './ChapterSearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount } from './SearchEvidence';
@@ -35,18 +36,11 @@ import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, comp
 import { buildParentRoundConcepts, isMainConcept, isLowConfidenceMainAnchor } from '../concepts/ConceptBuilder';
 import type { LibraryBundle, ShelfEntry, LibraryGatherOptions, Candidate, OutlineMatch } from './LibraryRetrieverTypes';
 import { extractSectionFromOutline, buildHeadingChain, extractHeadingsWithPages } from './LibraryOutlineIndex';
-import { countParentsInHeading, extendedPassParentThreshold, countParentConceptsInText, extendedPassVerificationScore, filterNewShelfEntries, shelfEntryKey, computeMatchedTerms, noteName } from './LibraryScoring';
+import { countParentsInHeading, extendedPassVerificationScore, filterNewShelfEntries, shelfEntryKey, computeMatchedTerms, noteName } from './LibraryScoring';
 import { finalizeShelfScores } from './LibraryShelfFinalizer';
 import type { QueryState, DeferredPassCtx } from './LibraryQueryState';
 import type { ScoredCandidateData } from './LibraryCandidateCollector';
 import type { LibraryRetriever } from './LibraryRetriever';
-
-/**
- * [ВОЛНА 7 / K29] Кап solo-исключений многословных родителей на раунд
- * (multiWordParentSoloPass): защита от патологических словарей (у концепта
- * много многословных родителей). Отбор — по score, детерминированно.
- */
-const SOLO_PARENT_EXCEPTION_CAP = 3;
 
 /**
  * [W3 / B2 — OVERHAUL v3] Антишумовые лимиты topics-pass вынесены в
@@ -379,7 +373,7 @@ export class LibraryExtendedPass {
         });
 
         // CE-Q1: Return ALL candidates — BodyConfirmer will rank them.
-        return candidates.length > 0 ? candidates : null;
+        return this.verifyParentBodies(candidates, concepts, qs);
     }
 
 
@@ -412,21 +406,14 @@ export class LibraryExtendedPass {
 
             // --- Способ A: heading contains ≥threshold-of-N parents (stem matching) ---
             if (parentAliases.length >= 1) {
-                // [Ф3] Порог: N=1 → 1; N≥2 → 2 («2-of-N», Док. 5, I.7-S2).
-                // Флаг OFF → порог = N (ALL-parents, базовая семантика).
-                const unified = qs.se.unifiedExtendedPass === true;
-                const threshold = unified
-                    ? extendedPassParentThreshold(parentAliases.length)
-                    : parentAliases.length;
+                // Retrieval needs one parent; original body evidence is checked on output.
+                const threshold = 1;
                 for (const h of headingsWithPages) {
                     if (!h.page) continue;
                     const headingLow = h.heading.toLowerCase();
                     // CE-Q5 + [Ф3]: stem matching, СЧЁТ разных parents
                     // (parentCombinationCount — компонент ранжирующей верификации).
-                    const parentCombinationCount = unified
-                        ? countParentsInHeading(headingLow, parentAliases)
-                        : (parentAliases.every(pa =>
-                            pa.aliases.some(a => wbContainsStem(headingLow, a.toLowerCase()))) ? parentAliases.length : 0);
+                    const parentCombinationCount = countParentsInHeading(headingLow, parentAliases);
                     if (parentCombinationCount >= threshold) {
                         const candidate = await this.verifyAndBuildExplosionCandidate(
                             outlineFile, h, mainConceptTerms, 'explosion-combined',
@@ -896,176 +883,87 @@ export class LibraryExtendedPass {
         // «ждать простоя» для deferred-режима (как у первого слота выше).
         await this.deferredRoundBoundaryYield(qs);
 
-        // 4. Фильтр СОЧЕТАНИЯ родителей: N=1 → 1; N=2 → ОБА; N≥3 → ≥2 разных
-        //    в заголовке ИЛИ цепочке (словарь или headingchain).
-        const threshold = extendedPassParentThreshold(parentConcepts.length);
+        // Any parent may open a body-verification route. Parent count is diagnostic,
+        // never a substitute for the original query's body evidence.
         const kept: Candidate[] = [];
-        let droppedByCombination = 0;
-        // [ВОЛНА 7 / K28+K31] Кандидатуры на solo-исключение: matched===1
-        // при threshold>1 (N>=2); многословность ключа и guard — ниже.
-        const soloEligible: Candidate[] = [];
         for (const c of candidates) {
             const sc = c as Candidate & ScoredCandidateData;
-            const combinationText = [
-                cleanHeadingForScoring(c.heading ?? ''),
-                ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch)),
-            ].join(' ');
-            const matchedParents = countParentConceptsInText(combinationText, parentConcepts);
-            if (matchedParents >= threshold) {
-                c.parentCandidate = true; // bypass L0 + метка полки (как у экс-explosion)
-                (c as any)._parentRoundMatched = matchedParents;
-                kept.push(c);
-            } else {
-                droppedByCombination++;
-                // [ВОЛНА 7 / K28] Сбор только при включённом тумблере:
-                // OFF (дефолт) → ветка не выполняется, исходы фильтра
-                // байт-в-байт прежние (инвариант I7-1).
-                if (qs.se.multiWordParentSoloPass === true
-                    && threshold > 1 && matchedParents === 1) {
-                    soloEligible.push(c);
-                }
-            }
+            const fields = [cleanHeadingForScoring(c.heading ?? ''),
+                ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch))];
+            const matchedParents = parentConcepts.filter(parent =>
+                fields.some(text => checkConceptsCoverage(text, [parent]).matchedConcepts > 0)).length;
+            if (matchedParents < 1) continue;
+            c.parentCandidate = true;
+            (c as any)._parentRoundMatched = matchedParents;
+            kept.push(c);
         }
-        trace?.funnel({
-            parentsRoundScanned: candidates.length,
-            parentsRoundKept: kept.length,
-            parentsRoundThreshold: threshold,
-        });
-        debug?.info?.('[Ф3/HF13] раунд родителей: фильтр сочетания', {
-            parents: parentNames,
-            threshold,
-            scanned: candidates.length,
-            kept: kept.length,
-            droppedByCombination,
-            topKept: kept.slice(0, 5).map(c => ({
-                heading: (c.heading ?? '').slice(0, 50),
-                score: Math.round(c.score),
-                parentsMatched: (c as any)._parentRoundMatched ?? 0,
-            })),
-        });
-
-        // [ВОЛНА 7 / multiWordParentSoloPass] Solo-исключение для многословных
-        // родителей: кандидат с ЕДИНСТВЕННЫМ сматченным родителем, чей КЛЮЧ
-        // (source) состоит из >=2 слов (>=3 симв. каждое), проходит при
-        // исходном концепте ЭТОГО родителя «внутри главы» (K26: heading/chain
-        // синхронно ИЛИ тело окна глава±1 по BodySearchCache — паттерн Ф5/L1
-        // bodyCheckPassV2). K27 fail-closed: недоступность body-проверки =
-        // исключение НЕ применяется. K29: кап SOLO_PARENT_EXCEPTION_CAP по
-        // score. K30: метка _parentRoundException + funnel + лог. OFF
-        // (дефолт) → soloEligible пуст, блок не выполняется вовсе (I7-1).
-        if (soloEligible.length > 0) {
-            const ranked = [...soloEligible]
-                .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
-                .slice(0, SOLO_PARENT_EXCEPTION_CAP);
-            let soloKept = 0;
-            let soloChecked = 0;
-            for (const c of ranked) {
-                const sc = c as Candidate & ScoredCandidateData;
-                const soloText = [
-                    cleanHeadingForScoring(c.heading ?? ''),
-                    ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch)),
-                ].join(' ');
-                const matchedParent = parentConcepts.find(p =>
-                    countParentConceptsInText(soloText, [p]) > 0);
-                if (!matchedParent) continue;
-                const keyWords = String(matchedParent.source ?? '')
-                    .toLowerCase().split(/[^\p{L}\p{N}_]+/u)
-                    .filter(w => w.length >= 3);
-                if (keyWords.length < 2) continue; // K31: только многословный ключ
-                soloChecked++;
-                if (await this.soloParentBodyGuard(c, matchedParent, concepts)) {
-                    c.parentCandidate = true; // bypass L0 + метка полки
-                    (c as any)._parentRoundMatched = 1;
-                    (c as any)._parentRoundException = true; // K30
-                    kept.push(c);
-                    soloKept++;
-                }
-            }
-            if (soloKept > 0) {
-                trace?.funnel({ parentsRoundSoloExceptions: soloKept });
-                debug?.info?.('[Ф3/HF13-7] раунд родителей: solo-исключение (многословный родитель + исходный концепт в главе)', {
-                    eligible: soloEligible.length,
-                    checked: soloChecked,
-                    kept: soloKept,
-                    cap: SOLO_PARENT_EXCEPTION_CAP,
-                });
-            }
-        }
-
-        return kept.length > 0 ? kept : null;
+        trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: kept.length });
+        return this.verifyParentBodies(kept, concepts, qs);
     }
 
 
-    /**
-     * [ВОЛНА 7 / multiWordParentSoloPass] Guard solo-исключения: исходный
-     * концепт (ОДИН ИЗ fromConcepts сматченного родителя — K25/K26, НЕ любой
-     * концепт запроса: «собака» в книге о собаках не открывает исключение)
-     * присутствует «внутри главы» кандидата.
-     *
-     * Два пути используют общий текстовый matcher:
-     *   1. heading и каждый элемент headingChain проверяются отдельно;
-     *   2. postings предлагают страницы, getConceptPageEvidence подтверждает
-     *      исходный концепт в тексте внутри проверенных границ главы.
-     *      Если границы неизвестны, проверяется только страница заголовка.
-     *
-     * K27 fail-closed: нет кеша / cache-miss / ошибка → false (исключение —
-     * привилегия, без проверки не выдаётся; в отличие от fail-open
-     * explosion-канала, где кандидат уже прошёл заголовочный матч). Sync-путь
-     * PDF не требует и работает при любой недоступности кеша.
-     */
-    private async soloParentBodyGuard(
-        candidate: Candidate,
-        matchedParent: Concept,
-        sourceConcepts: Concept[],
-    ): Promise<boolean> {
-        // [FIX P2-8 / OVERHAUL] Обе стороны лукапа в lowercase: fromConcepts
-        // заполняется исходным регистром (ConceptBuilder: fromConcepts:
-        // [c.source] — токен сохраняет original-case), а лукап шёл в
-        // lowercase — запросы с заглавной («Карцинома гепатоидной железы» —
-        // практически все предложения) давали originals=[] → guard
-        // возвращал false → fail-closed фильтр волны 7 не отсекал мусор.
-        // Соседний фильтр (:774-775) уже приводил обе стороны — внутри одной
-        // функции сосуществовали оба паттерна.
-        const fromNames = new Set((matchedParent.fromConcepts ?? [])
-            .map(s => String(s).toLowerCase()));
-        if (fromNames.size === 0) return false;
-        const originals = sourceConcepts.filter(c =>
-            c.isMain === true && fromNames.has(String(c.source ?? '').toLowerCase()));
-        if (originals.length === 0) return false;
-
-        // Путь 1 (sync): heading + headingChain.
-        const sc = candidate as Candidate & ScoredCandidateData;
-        const chapterText = [
-            cleanHeadingForScoring(candidate.heading ?? ''),
-            ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch)),
-        ];
-        if (chapterText.some(text => checkConceptsCoverage(text, originals).matchedConcepts > 0)) return true;
-
-        // Путь 2 (async): общая текстовая проверка внутри установленных границ.
-        if (!candidate.filePath || !candidate.filePath.endsWith('.translations.md')) {
-            return false;
+    /** Parents retrieve candidates; only original-query body evidence admits them. */
+    private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState): Promise<Candidate[] | null> {
+        const plan = buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
+        const required = [...new Set([...plan.R_hard.map(c => c.idx),
+            ...concepts.map((_, i) => i).filter(i => concepts[i].isMain === true)])];
+        if (required.length === 0) return null;
+        const verified: Candidate[] = [];
+        const contentCache = new Map<string, string>();
+        const pageCache = new Map<string, Map<number, string>>();
+        // Bounded work, but not limited to the first three high-scoring headings.
+        const ranked = [...candidates].sort((a, b) => b.score - a.score).slice(0, 48);
+        for (const candidate of ranked) {
+            candidate.parentCandidate = true;
+            candidate.queryEvidence = 'related';
+            candidate.originalBodyEvidence = { status: 'unavailable', from: 0, to: 0, perConcept: concepts.map(() => false), pages: [] };
+            try {
+                await this.deferredRoundBoundaryYield(qs);
+                const link = await this.host.extractPdfLink(candidate.filePath, candidate.heading, candidate.headingRaw, contentCache);
+                if (!link) continue;
+                const pdf = this.host.resolvePdfFileCached(link.linktext, candidate.filePath);
+                if (!pdf) continue;
+                const trans = await this.host.pdfHelper.findTranslationFile(pdf);
+                if (!trans) continue;
+                const rawRange = await this.host.getChapterRange(candidate.filePath, candidate.heading, link.page, link.linktext).catch(() => null);
+                const range = chapterBounds(rawRange, link.page);
+                const available = await this.host.pdfHelper.getAvailablePages(trans);
+                const allPages = available.filter(p => p >= range.from && p <= range.to).sort((a, b) => a - b);
+                const requested = allPages.slice(0, 120);
+                if (requested.length === 0) requested.push(link.page);
+                let texts = pageCache.get(trans.path);
+                if (!texts) { texts = new Map(); pageCache.set(trans.path, texts); }
+                const missing = requested.filter(page => !texts!.has(page));
+                if (missing.length) {
+                    const loaded = await this.host.pdfHelper.getTranslationForPages(trans, missing, pdf, undefined, false);
+                    for (const [page, text] of loaded) texts.set(page, text);
+                }
+                const complete = rawRange?.verified === true && allPages.length === range.to - range.from + 1
+                    && allPages.length <= 120;
+                const evidence = verifyOriginalBody(texts, requested, concepts, required, range.from, range.to,
+                    complete, qs.se.bodyReferencesPolicy !== 'badge');
+                candidate.originalBodyEvidence = evidence;
+                DebugLogger.lib?.info?.('parents: original body evidence', {
+                    heading: candidate.heading.slice(0, 80), status: evidence.status,
+                    required: required.map(i => concepts[i].source), perConcept: evidence.perConcept,
+                    range: [range.from, range.to], checkedPages: requested.length,
+                    matchedPages: evidence.pages.map(p => p.page),
+                });
+                if (evidence.status !== 'confirmed') continue;
+                candidate.queryEvidence = 'mention';
+                (candidate as Candidate & ScoredCandidateData).mapRescuePages = evidence.pages.map(p => p.page);
+                verified.push(candidate);
+            } catch (error) {
+                DebugLogger.lib?.warn?.('parents: original body evidence unavailable', {
+                    heading: candidate.heading.slice(0, 80), error: String(error),
+                });
+            }
         }
-        const bsc = (this.host.plugin as any)?.bodySearchCache;
-        if (!bsc || typeof bsc.get !== 'function') return false; // K27
-        let entry: { termPages?: Map<string, number[]> } | null = null;
-        try {
-            entry = await bsc.get(candidate.filePath);
-        } catch {
-            return false; // K27
-        }
-        if (!entry?.termPages) return false; // cache-miss → fail-closed (K27)
-        // [N4 FIX / ВОЛНА 0] Держим весь матч викилинка (не только .page) —
-        // linktext идёт 4-м аргументом в getChapterRange: основной путь точных
-        // границ оживает (раньше linktext извлекался и выбрасывался, S2/B-6).
-        const pdfLink = extractPdfWikilink(candidate.heading ?? '');
-        const headingPage = pdfLink?.page ?? 1;
-        try {
-            const range = chapterBounds(await this.host.getChapterRange(
-                candidate.filePath, candidate.heading ?? '', headingPage, pdfLink?.linktext,
-            ).catch(() => null), headingPage);
-            const evidence = await bsc.getConceptPageEvidence(candidate.filePath, originals, range.from, range.to);
-            return evidence.verified && evidence.perConceptPages.some((pages: number[]) => pages.length > 0);
-        } catch { return false; }
+        DebugLogger.lib?.info?.('parents: body verification complete', {
+            candidates: candidates.length, checked: ranked.length, confirmed: verified.length,
+            unverifiedBeyondBudget: Math.max(0, candidates.length - ranked.length),
+        });
+        return verified.length ? verified : null;
     }
 
     public async runExtendedPass(
@@ -2496,6 +2394,7 @@ export class LibraryExtendedPass {
                 matchedTerms,
                 headingChain: chain.length > 0 ? chain : undefined,
                 kind: c.kind,
+                originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 domainPriority: c.domainPriority === true ? true : undefined,

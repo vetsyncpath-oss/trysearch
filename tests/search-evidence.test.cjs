@@ -46,7 +46,7 @@ test('parent retrieval repairs a stale plan even when noisy provider returns 18 
 test('zero supported topics trigger synchronous recovery despite 14 weak entries',()=>{
  const weak=Array.from({length:14},()=>({score:100,queryEvidence:'mention'}));
  const trigger=load('library/LibraryScoring').resolveExtendedPassTrigger({deferredEnabled:true,candidatesCount:evidence.supportedResultCount(weak),minCandidates:5,conceptsCount:1,forceLibraryMode:false,extendedPassTried:false});
- assert.equal(trigger,'sync-chain');assert.equal(evidence.supportedResultCount([...weak,{parentCandidate:true}]),1);
+ assert.equal(trigger,'sync-chain');assert.equal(evidence.supportedResultCount([...weak,{parentCandidate:true}]),0);
 });
 test('deferred expansion is not cancelled by a large incidental body shelf',()=>{
  const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['maybeLaunchDeferredExtendedPass'],{DebugLogger,supportedResultCount:evidence.supportedResultCount,DEFERRED_PASS_START_DELAY_MS:1,setTimeout:()=>scheduled++});
@@ -70,22 +70,23 @@ function collectorFixture(){
  const build=(heading,state=qs)=>p.collectBuildOneCandidate({filePath:'nephrology.md',noteName:'Nephrology'},{kind:'heading',label:heading},tokens,[],items,1,false,[],new Map(),()=>[],[],[],state);
  return{p,qs,items,build};
 }
-test('parent combination survives real collector without original diagnosis in heading',()=>{
+test('parent combination is retained only as a related retrieval candidate',()=>{
  const {p,qs,items,build}=collectorFixture();
  const c=build('Обструкция уретры');assert.ok(c);
  const kept=p.collectCoverageFilter([c],items,false,qs);
- assert.equal(kept.length,1);assert.equal(kept[0].parentCandidate,true);assert.equal(kept[0].queryEvidence,'topic');
+ assert.equal(kept.length,1);assert.equal(kept[0].parentCandidate,true);assert.equal(kept[0].queryEvidence,'related');
  const original={...qs,parentRoundConcepts:undefined};
  assert.equal(p.collectCoverageFilter([build('Обструкция уретры',original)],items,false,original).length,0);
- assert.equal(p.collectCoverageFilter([build('Уретра')],items,false,qs).length,0);
+ assert.equal(p.collectCoverageFilter([build('Уретра')],items,false,qs).length,1);
 });
 test('parent round isolates its plan and retrieves parents without repeating noisy acronym',async()=>{
  const scoring=load('library/LibraryScoring');
- const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeParentsConceptRound'],{DebugLogger,...u,...scoring,...planner,isMainConcept:c=>c.isMain===true,buildParentRoundConcepts:()=>({parentConcepts:parents,parentNames:main.parents,sourceConcepts:[main.source]})});
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeParentsConceptRound','verifyParentBodies'],{...load('library/ChapterSearch'),...load('library/OriginalBodyEvidence'),DebugLogger,...u,...scoring,...planner,isMainConcept:c=>c.isMain===true,buildParentRoundConcepts:()=>({parentConcepts:parents,parentNames:main.parents,sourceConcepts:[main.source]})});
  const p=new C(),original={se:{},plan:planner.buildSearchPlan([main],null),deferredCtx:null};
  const {p:collector,build}=collectorFixture();let round;
  p.deferredRoundBoundaryYield=async()=>{};
- p.host={libraryApi:()=>({}),cascade:{executeMultiPassSearch:async(api,note,tokens,aliases,terms,opts,items,input,qs)=>{round=qs;assert.notEqual(qs,original);assert.equal(items.length,4);assert.ok(!qs.plan.phase1SearchTerms.includes('aur'));return{results:[{}]};}},collector:{collectCandidates:async(results,tokens,tags,items,wBook,force,qs)=>collector.collectCoverageFilter([build('Обструкция уретры')],items,false,{...qs,orderUnits:[],uncoveredTokens:[]})}};
+ p.host={libraryApi:()=>({}),cascade:{executeMultiPassSearch:async(api,note,tokens,aliases,terms,opts,items,input,qs)=>{round=qs;assert.notEqual(qs,original);assert.equal(items.length,4);assert.ok(!qs.plan.phase1SearchTerms.includes('aur'));return{results:[{}]};}},collector:{collectCandidates:async(results,tokens,tags,items,wBook,force,qs)=>collector.collectCoverageFilter([build('Уретра')],items,false,{...qs,orderUnits:[],uncoveredTokens:[]})}};
+ Object.assign(p.host,{extractPdfLink:async()=>({linktext:'book.pdf',page:1}),resolvePdfFileCached:()=>new TFile('book.pdf'),getChapterRange:async()=>({from:1,to:1,verified:true}),pdfHelper:{findTranslationFile:async()=>new TFile('book.translations.md'),getAvailablePages:async()=>[1],getTranslationForPages:async()=>new Map([[1,'острая задержка мочи']])}});
  const kept=await p.executeParentsConceptRound([main],{},main.terms,null,original);
  assert.equal(kept.length,1);assert.equal(kept[0].parentCandidate,true);assert.equal(original.plan.R.length,1);assert.equal(original.parentRoundConcepts,undefined);assert.equal(round.plan.R.length,4);
 });
@@ -100,7 +101,7 @@ test('frontmatter aliases need actual source evidence; genuine metadata matches 
 test('confirmed parent recovery replaces an unsupported primary pool despite normalized scores',async()=>{
  const {p,qs}=collectorFixture();
  const weak={filePath:'drug.md',heading:'Drug adverse effects',score:100,queryEvidence:'mention',matchKind:'body'};
- const recovered={filePath:'kidney.md',heading:'Обструкция уретры',score:12,parentCandidate:true,queryEvidence:'topic',matchKind:'heading'};
+ const recovered={filePath:'kidney.md',heading:'Обструкция уретры',score:12,parentCandidate:true,originalBodyEvidence:{status:'confirmed'},queryEvidence:'mention',matchKind:'heading'};
  let calls=0;p.host.extendedPass={runQueryFallbackChain:async()=>{calls++;return{extendedCandidates:[recovered],bodyBundle:null};}};
  qs.se={unifiedExtendedPass:true,extendedPassMinCandidates:5,deferredExtendedPass:true};
  const result=await p.filterAndFallbackCandidates([weak],[main],{deepMode:true},{},main.terms,qs);

@@ -114,15 +114,6 @@ test('shared body orchestration enables chapter matching and uses the rare drive
  p.host={DEFAULT_MAX_HITS:10,plugin:{settings:{bodySearchCacheEnabled:false},bodySearchCache:{getDfCorpus:()=>({df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100})}},chapterMap:{resolveConcentrationChapterForPdfPage:async()=>({chapterFrom:1,chapterTo:4,evidenceTo:3,chapterTitle:'Лагоморфы'})},translationIndex:{findRareTerms:async(items,opts)=>{called=true;assert.equal(opts.matchScope,'chapter');assert.equal(opts.driverConceptIdx,1);return engine.findRareTerms(items,opts);}}};
  const found=await p.acquireBodyMatches(concepts,{}, {se:{}});assert.equal(called,true);assert.equal(found.length,1);assert.equal(found[0].chapterEvidence.title,'Лагоморфы');
 });
-test('single-parent exception requires actual original phrase evidence',async()=>{
- const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['soloParentBodyGuard'],{...u,...chapter,DebugLogger});
- const original=concept('острая задержка мочи'),parent={...concept('уретра',false),fromConcepts:[original.source]},p=new C();
- const postings=new Map([['острая',[1]],['задержка',[1]],['мочи',[1]]]);let body='острая боль; задержка мочи';
- p.host={getChapterRange:async()=>({from:1,to:2}),plugin:{bodySearchCache:{get:async()=>({termPages:postings}),getConceptPageEvidence:async(_,cs,from,to)=>chapter.verifyConceptPageEvidence(postings,cs,new Map([page(1,body)]),from,to)}}};
- const candidate={filePath:'book.translations.md',heading:'Уретра'};
- assert.equal(await p.soloParentBodyGuard(candidate,parent,[original]),false);body='острая задержка мочи';assert.equal(await p.soloParentBodyGuard(candidate,parent,[original]),true);
- assert.equal(await p.soloParentBodyGuard({...candidate,filePath:'no-body.md',heading:'Острая',headingChain:['задержка мочи']},parent,[original]),false);
-});
 for(const method of ['bodyCheckPass','a1TermPagesCitizenship']){
  test(`${method}: confirms phrases through actual page text`,async()=>{
   const C=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',[method],{...u,...chapter,DebugLogger,isMainConcept:c=>c.isMain===true,yieldToEventLoop:async()=>{}});

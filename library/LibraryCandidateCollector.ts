@@ -1,5 +1,5 @@
 import { chapterBounds } from './ChapterSearch';
-import { countParentConceptsInText, extendedPassParentThreshold } from './LibraryScoring';
+import { countParentConceptsInText } from './LibraryScoring';
 import { inspectSearchEvidence, supportedResultCount, type AliasEvidence } from './SearchEvidence';
 import { termPagesGet } from '../TextUtils';
 // ============================================================================
@@ -1904,19 +1904,19 @@ export class LibraryCandidateCollector {
             // кошек», совпавшие ТОЛЬКО по «кошек» — нерелевантный шум полки.
             // Решение: main в запросе + матч ТОЛЬКО species → DROP.
             const parentScope = qs.parentRoundConcepts;
-            const parentCombinationConfirmed = !!parentScope?.length
+            const parentRetrievalCandidate = !!parentScope?.length
                 && countParentConceptsInText([
                     stripPdfWikilinks(c.heading),
                     ...(sc.headingChain ?? []).map(h => stripPdfWikilinks(h)),
-                ].join(' '), parentScope) >= extendedPassParentThreshold(parentScope.length);
-            if (parentCombinationConfirmed) {
+                ].join(' '), parentScope) >= 1;
+            if (parentRetrievalCandidate) {
                 c.parentCandidate = true;
-                c.queryEvidence = 'topic';
+                c.queryEvidence = 'related';
             }
             const hasMainInQuery = concepts.some(isMainConcept); // единый предикат
             const hasOnlySpeciesMatch = matchedConcepts.length > 0
                 && matchedConcepts.every(m => m.class === 'species');
-            if (hasMainInQuery && hasOnlySpeciesMatch && !parentCombinationConfirmed) {
+            if (hasMainInQuery && hasOnlySpeciesMatch && !parentRetrievalCandidate) {
                 DebugLogger.lib?.debug?.('candidate: dropped (species-only match, query has main concept)', {
                     heading: c.heading.slice(0, 60),
                     matchedClasses: matchedConcepts.map(m => m.class),
@@ -1944,7 +1944,7 @@ export class LibraryCandidateCollector {
             // Замечание: matchedConcepts видят ПОЛНЫЙ заголовок (вкл. викилинки)
             // и могут содержать фантомные мэтчи по PDF-имени файла — правило
             // выносит приговор независимо от источника совпадения.
-            if (hasMainInQuery && !parentCombinationConfirmed && matchedConcepts.length > 0
+            if (hasMainInQuery && !parentRetrievalCandidate && matchedConcepts.length > 0
                 && !matchedConcepts.some(isMainConcept)) {
                 // Rescue-текст: заголовок (БЕЗ PDF-wikilinks — имя книги не
                 // считается), цепочка родителей (также очищенная), текст секции.

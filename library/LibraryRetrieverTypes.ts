@@ -306,6 +306,7 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     chapterEvidence?: import('./ChapterSearch').ChapterEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
     outlinePath: string;
@@ -659,6 +660,7 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
     filePath: string;
     noteName: string;

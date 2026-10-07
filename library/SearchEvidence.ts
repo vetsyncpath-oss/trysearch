@@ -31,8 +31,8 @@ export function inspectSearchEvidence(
 }
 
 /** Count independently supported topics, not normalized scores or incidental mentions. */
-export function supportedResultCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean }[]): number {
-    return entries.filter(e => e.queryEvidence === 'topic' || e.parentCandidate === true).length;
+export function supportedResultCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string } }[]): number {
+    return entries.filter(e => e.parentCandidate === true ? e.originalBodyEvidence?.status === 'confirmed' : e.queryEvidence === 'topic').length;
 }
 
 /** The same domain factor must survive the final concentration aggregation. */

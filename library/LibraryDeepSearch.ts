@@ -158,7 +158,19 @@ export class LibraryDeepSearch {
         if (step34Result) return step34Result;  // early return (fallback / switch book)
 
         // Step 5: Extract page content + build cursor.
-        return await this.deepExtractPage(state, qs);
+        const result = await this.deepExtractPage(state, qs);
+        const proof = state.best?.originalBodyEvidence;
+        if (proof?.status === 'confirmed' && state.best && state.link) {
+            for (const page of proof.pages) {
+                if (result.hits.some(h => h.pdfName === state.link!.linktext && h.pdfPage === page.page
+                    && h.text?.includes(page.snippet))) continue;
+                result.hits.push({ noteName: state.best.noteName, filePath: state.best.filePath,
+                    heading: state.best.heading, source: 'section', text: page.snippet,
+                    pdfName: state.link.linktext, pdfPage: page.page,
+                    rawCite: this.host.makeCiteWithAlias(state.link.linktext, page.page) });
+            }
+        }
+        return result;
     }
 
     // ── Step 1: Score candidates with aliases-бустом ──────────────────────
@@ -416,9 +428,17 @@ export class LibraryDeepSearch {
         // с pagesPerHit=5 даёт ровно [center−2 … center+2]). Границы глав
         // неточны на ±1–3 страницы (KH-6): окно 2 покрывает стык, не таща
         // чужой контент (TX3).
-        const confirmed = await this.host.bodyConfirmer.confirmHits(
+        let confirmed = await this.host.bodyConfirmer.confirmHits(
             resolvedWithScore.map(r => r.hit), concepts, { pagesPerHit: 5, windowChars: 800 }
         );
+
+        confirmed = confirmed.map(hit => {
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            const proof = candidate?.originalBodyEvidence;
+            if (proof?.status !== 'confirmed' || !proof.pages.length) return hit;
+            return { ...hit, bodyBoost: Math.max(2, hit.bodyBoost),
+                bodyPage: proof.pages[0].page, bodySnippet: proof.pages[0].snippet };
+        });
 
         // [Волна 8 / SHELF-CONTEXT] Сниппеты ВСЕХ подтверждённых кандидатов —
         // в мапу для step 4 (записи deep-полки получат matchExcerpt в tooltip).
@@ -436,9 +456,9 @@ export class LibraryDeepSearch {
 
         const reranked = confirmed.map((hit, i) => ({
             hit, originalScore: resolvedWithScore[i].originalScore,
-            finalScore: resolvedWithScore[i].originalScore * hit.bodyBoost,
+            finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
         }));
-        reranked.sort((a, b) => b.finalScore - a.finalScore);
+        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
@@ -446,20 +466,7 @@ export class LibraryDeepSearch {
             bodyBoost: reranked[0]?.hit.bodyBoost.toFixed(2),
         });
 
-        // [Ф2b / §4 «упраздняется за флагом»] Концентрационный режим:
-        // bodyBoost-мультипликатор (1 + min(1, weightedCoverage)) и swap
-        // V6/H-19 НЕ применяются — их работу выполняют G-агрегат и
-        // soft-AND-фильтр body-конвейера (deep-кандидаты уже заголовочно
-        // верифицированы каскадом; полку/якорь ранжирует G при body-фолбэке).
-        // Подтверждённые сниппеты/isReferences (дисплей) сохраняются — выше.
-        if (qs.se.deepSearchConcentrationMode === true) {
-            debug.info('[Ф2b] deep: концентрационный режим — bodyBoost-множитель и swap V6/H-19 упразднены', {
-                topHeading: state.best?.heading.slice(0, 50),
-                confirmed: confirmed.length,
-            });
-            return;
-        }
-
+        // Concentration changes numerical scoring, never whether body evidence matters.
         const winner = reranked[0];
         // [V6 FIX] Если top-1 (state.best) имеет bodyBoost=1.0 (нет body match —
         // например, translation отсутствует) И другой кандидат имеет bodyBoost > 1.0 —
@@ -878,6 +885,7 @@ export class LibraryDeepSearch {
                 kind: c.kind,
                 // [Ф3 / III.4.5] Тег parentCandidate — метка на полке (только
                 // расширенный пасс ставит его; Ф5 — bypass L0-очереди).
+                originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 // [Ф7 / III.8.5] Теги priority (H1/H2) и anchorNote — рядом с
