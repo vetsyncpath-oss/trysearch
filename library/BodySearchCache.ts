@@ -1,3 +1,5 @@
+import { verifyConceptPageEvidence, type ConceptPageEvidence } from './ChapterSearch';
+import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 import { snapshotConceptDf, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  BodySearchCache.ts
@@ -283,7 +285,7 @@ export interface BuildProgress {
  * Options for searchInFiles().
  * Mirrors TranslationIndex.SearchOptions for backward compatibility.
  */
-export interface SearchOptions {
+export interface SearchOptions extends ChapterSearchOptions {
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -320,6 +322,7 @@ export interface BodySearchBatch {
 }
 
 export interface BodyMatch {
+    chapterEvidence?: ChapterEvidence;
     transFilePath: string;
     pdfPath: string;
     page: number;
@@ -965,6 +968,22 @@ export class BodySearchCache {
         // lastUsed is persisted on next real mutation (rebuildFile/invalidateFile).
 
         return cached;
+    }
+
+    /** Verify indexed candidate pages against current text; stale reads are unverified. */
+    public async getConceptPageEvidence(
+        path: string, concepts: { terms: string[]; abbreviations?: string[] }[], from: number, to: number,
+    ): Promise<ConceptPageEvidence> {
+        const generation = this.cacheGen;
+        const epoch = this.getFileEpoch(path);
+        const entry = await this.get(path);
+        const pages = entry ? await this.getPagesMapCached(path) : null;
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (!entry || !pages || generation !== this.cacheGen || epoch !== this.getFileEpoch(path)
+            || !(file instanceof TFile) || entry.mtime !== file.stat.mtime) {
+            return { verified: false, perConceptPages: concepts.map(() => []) };
+        }
+        return verifyConceptPageEvidence(entry.termPages, concepts, pages, from, to);
     }
 
     /**
@@ -1772,6 +1791,7 @@ export class BodySearchCache {
         if (!this.cache) await this.load();
 
         const maxResults = opts?.maxResults ?? 40;
+        const chapterMode = opts.matchScope === 'chapter' && !!opts.resolveChapter && Array.isArray(opts.hardConceptIdx);
         // [Ф2b / Р3-1+Р7-1] Концентрационный режим: пер-файловый отбор (30
         // страниц/файл по BM25 — recall-канал; локальный IDF валиден внутри
         // файла) вместо глобального среза maxResults — G-агрегату bodyBuild
@@ -2020,7 +2040,7 @@ export class BodySearchCache {
                 let candidatePages: Set<number>;
                 if (typeof driverIdxOpt === 'number' && driverIdxOpt >= 0
                     && driverIdxOpt < scoringConcepts.length && Array.isArray(hardIdxOpt)
-                    && hardIdxOpt.includes(driverIdxOpt)) {
+                    && hardIdxOpt.includes(driverIdxOpt) && !chapterMode) {
                     candidatePages = aliasPagesOf(driverIdxOpt);
                     for (const hi of hardIdxOpt) {
                         if (hi === driverIdxOpt) continue;
@@ -2060,6 +2080,14 @@ export class BodySearchCache {
                 }
                 } // [P0-b] конец else-ветви прежнего OR-объединения
 
+                if (chapterMode && typeof driverIdxOpt === 'number'
+                    && driverIdxOpt >= 0 && driverIdxOpt < scoringConcepts.length
+                    && hardIdxOpt?.includes(driverIdxOpt)) {
+                    candidatePages = await chapterCandidatePages(
+                        entry.pdfPath, aliasPagesOf(driverIdxOpt), candidatePages, opts.resolveChapter!,
+                    );
+                }
+
                 if (candidatePages.size === 0) continue;
 
                 // [COMPACT CACHE] Pages text NOT in cache — load on-demand.
@@ -2096,7 +2124,7 @@ export class BodySearchCache {
                     const pageData = pagesMap.get(page);
                     if (!pageData) continue;
 
-                    const combined = (pageData.ru + '\n' + pageData.en).toLowerCase();
+                    const combined = (pageData.ru + '\n\n' + pageData.en).toLowerCase();
                     if (!combined.trim()) continue;
 
                     // Coverage check (with stem matching)
@@ -2113,7 +2141,9 @@ export class BodySearchCache {
                     // ВСЕ концепты R_hard (план S0.5; R1: «main задаёт только
                     // точку входа»), ветка mainCount===0 (E5: additional-only)
                     // закрыта. hardConceptIdx не передан — прежний фильтр.
-                    if (Array.isArray(opts.hardConceptIdx)) {
+                    if (chapterMode) {
+                        if (coverage.matchedConcepts === 0) continue;
+                    } else if (Array.isArray(opts.hardConceptIdx)) {
                         if (!passesBodyConceptFilterV2(coverage, concepts, opts.hardConceptIdx)) {
                             pagesDroppedByMainOnly++;
                             continue;
@@ -2190,7 +2220,7 @@ export class BodySearchCache {
                     // (заявлена в CHANGES_E5 §дельта-лист): textPreview/textChars
                     // top-хитов body-запросов; скоринг/полки не затронуты.
                     const snippet = extractBestSnippet(
-                        pageData.ru.length > 50 ? pageData.ru : pageData.en,
+                        chapterMode ? combined : (pageData.ru.length > 50 ? pageData.ru : pageData.en),
                         concepts,
                         800,
                     );
@@ -2209,6 +2239,10 @@ export class BodySearchCache {
                         cdScore: cd ? cd.cd : undefined,
                         lenKb: cd ? Math.round(cd.lenKb * 10) / 10 : undefined,
                     });
+                }
+
+                if (chapterMode) {
+                    fileMatches = await collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!);
                 }
 
                 // [Ф2b / Р7-1] Пер-файловый отбор: топ-30 страниц файла по

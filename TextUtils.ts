@@ -299,6 +299,7 @@ interface PhraseScan {
     hay: string;
     words: string[];
     stems: (string | undefined)[];
+    breakBefore: boolean[];
 }
 const phraseScanCache: PhraseScan[] = [];
 
@@ -322,8 +323,12 @@ function getPhraseScan(haystack: string): PhraseScan {
             return c;
         }
     }
-    const words = foldYo(haystack.toLowerCase()).split(PHRASE_WORD_SPLIT_RE).filter(w => w.length > 0); // [N7 FIX]
-    const scan: PhraseScan = { hay: haystack, words, stems: new Array<string | undefined>(words.length) };
+    const normalized = foldYo(haystack.toLowerCase());
+    const tokens = [...normalized.matchAll(/[\p{L}\p{N}_]+/gu)];
+    const words = tokens.map(t => t[0]);
+    const breakBefore = tokens.map((t, i) => i > 0 && /[.!?;:。！？]|\n\s*\n/.test(
+        normalized.slice(tokens[i - 1].index! + tokens[i - 1][0].length, t.index)));
+    const scan: PhraseScan = { hay: haystack, words, stems: new Array(words.length), breakBefore };
     phraseScanCache.unshift(scan);
     if (phraseScanCache.length > 2) phraseScanCache.length = 2;
     return scan;
@@ -415,23 +420,7 @@ function phraseWordMatches(
  * путём). Экспорт — для точечных потребителей и смоука.
  */
 export function wbContainsStemPhrase(haystack: string, needle: string): boolean {
-    if (!haystack || !needle) return false;
-    const needleWords = splitPhraseWords(needle);
-    if (needleWords.length < 2) return false;
-    const needleStems = needleWords.map(stemRuLight);
-    const scan = getPhraseScan(haystack);
-    const n = needleWords.length;
-    for (let i = 0; i + n <= scan.words.length; i++) {
-        let ok = true;
-        for (let j = 0; j < n; j++) {
-            if (!phraseWordMatches(needleWords[j], needleStems[j], scan, i + j)) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
+    return !!haystack && !!needle && wbCountStemPhrase(haystack, needle, 1) > 0;
 }
 
 /**
@@ -449,7 +438,7 @@ function wbCountStemPhrase(haystack: string, needle: string, maxCount: number): 
     for (let i = 0; i + n <= scan.words.length && count < maxCount; i++) {
         let ok = true;
         for (let j = 0; j < n; j++) {
-            if (!phraseWordMatches(needleWords[j], needleStems[j], scan, i + j)) {
+            if ((j > 0 && scan.breakBefore[i + j]) || !phraseWordMatches(needleWords[j], needleStems[j], scan, i + j)) {
                 ok = false;
                 break;
             }

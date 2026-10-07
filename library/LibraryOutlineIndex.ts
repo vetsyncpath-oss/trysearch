@@ -1166,6 +1166,8 @@ export interface ConcentrationOutlineMatch extends OutlineMatch {
     resolvedTopic: string;
     chapterTitle: string;
     chapterLevel: number;
+    /** Conservative end for cross-page evidence; absent if the end is estimated. */
+    evidenceTo?: number;
 }
 
 /**
@@ -1266,6 +1268,7 @@ export async function resolveConcentrationChapterForPdfPage(
             headingRaw: section.resolvedTopic,
             chapterFrom: section.from,
             chapterTo: section.to,
+            evidenceTo: section.evidenceTo,
             headingPage: section.from,
             resolvedTopic: section.resolvedTopic,
             chapterTitle: section.chapterTitle,

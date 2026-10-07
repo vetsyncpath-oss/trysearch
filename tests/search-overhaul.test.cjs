@@ -96,9 +96,9 @@ test('comparison rounds rebuild the plan for their own concepts',async()=>{
  await p.runRound('сравнить',{},qs,{note:null,scoreTokens:[]},{concepts:[a],other:b});
 });
 test('collector sees inflected indexed concept in chapter',async()=>{
- const C=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',['bodyCheckPassV2'],{...u,...load('library/LibraryScoring'),DebugLogger,isMainConcept:c=>c.isMain===true,yieldToEventLoop:async()=>{}});
+ const C=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',['bodyCheckPassV2'],{...u,...load('library/LibraryScoring'),...load('library/ChapterSearch'),DebugLogger,isMainConcept:c=>c.isMain===true,yieldToEventLoop:async()=>{}});
  const p=new C();p.host={getChapterRange:async()=>({from:1,to:2})};const candidate={filePath:'book.translations.md',heading:'Общая гематология',score:10};
- await p.bodyCheckPassV2([candidate],[concept('ретикулоциты')],new Set([candidate]),{get:async()=>({pagesCount:10,termPages:new Map([['ретикулоцит',[1]]])})},{se:{inChapterLambda:0.6,inChapterMu:0.3,inChapterNu:0.2,pyramidTopM:3,pyramidTopN:5}});
+ await p.bodyCheckPassV2([candidate],[concept('ретикулоциты')],new Set([candidate]),{get:async()=>({pagesCount:10,termPages:new Map([['ретикулоцит',[1]]])}),getConceptPageEvidence:async(path,concepts,from,to)=>load('library/ChapterSearch').verifyConceptPageEvidence(new Map([['ретикулоцит',[1]]]),concepts,new Map([[1,{ru:'Число ретикулоцитов повышено',en:''}]]),from,to)},{se:{inChapterLambda:0.6,inChapterMu:0.3,inChapterNu:0.2,pyramidTopM:3,pyramidTopN:5}});
  assert.equal(candidate.l1Presence[0].present,true);
 });
 test('corpus snapshots are reused until index mutation and stay isolated',()=>{

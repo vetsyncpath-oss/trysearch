@@ -93,6 +93,8 @@ export interface ConcentrationChapter {
     from: number;
     /** Последняя страница L-секции (до следующего заголовка уровня ≤ L). */
     to: number;
+    /** Last full page before the next chapter; absent for an estimated end. */
+    evidenceTo?: number;
     /** Заголовок L-секции (подзаголовок записи — chapterTitle). */
     chapterTitle: string;
     /** Заголовок записи: ближайшая пилюля окна [L, L+2] (Р4-2). */
@@ -283,6 +285,7 @@ export function resolveConcentrationChapter(
         to = h.page as number;
         break;
     }
+    const evidenceTo = to == null ? undefined : to - 1;
     const lastKnownPage = withPages[withPages.length - 1].page as number;
     if (to == null || to < from) to = Math.max(from, Math.min(from + 30, lastKnownPage));
     if (to < anchorPage) to = anchorPage; // якорь всегда внутри (страховка)
@@ -303,6 +306,7 @@ export function resolveConcentrationChapter(
     return {
         from,
         to,
+        evidenceTo,
         chapterTitle,
         resolvedTopic,
         resolvedLevel: resolved.level,

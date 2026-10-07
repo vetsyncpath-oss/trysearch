@@ -14,7 +14,7 @@
 
 import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { buildMapRescueQueryPack, evaluateMapRescue, phraseIntersectPages } from '../TextUtils';
+import { buildMapRescueQueryPack, evaluateMapRescue } from '../TextUtils';
 import type { LibraryBundle, LibraryCursor, ShelfEntry, LibraryDeepOptions, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import { LIBRARY_CURSOR_VERSION, newCursorId } from './LibraryRetrieverTypes';
 import type { QueryState } from './LibraryQueryState';
@@ -251,8 +251,7 @@ export class LibraryCursorNavigator {
      *   (b) eager-карта (topicPages из BodySearchCache v5): строки окна главы
      *       × evaluateMapRescue (пакет запроса из cursor-концептов +
      *       uncoveredTokens) — тиры T1/T2 дают matched pages;
-     *   (c) termPages: phrase-intersect многословных main-фраз (все слова
-     *       фразы на одной странице) — «задержка мочи»;
+     *   (c) termPages + проверка реального текста многословных main-фраз;
      *   (d) body-скан findBestPagesForTerms по непокрытым токенам (редкие
      *       дискриминаторы: «солидная»).
      * Все каналы try/catch — сбой любого не роняет switch (старое поведение).
@@ -316,19 +315,15 @@ export class LibraryCursorNavigator {
                             }
                         }
                     }
-                    // (c) phrase-intersect многословных main-фраз по termPages.
-                    if (pack && entry.termPages && typeof entry.termPages.get === 'function') {
-                        const minPage = Math.min(...chapterPages);
-                        const maxPage = Math.max(...chapterPages);
-                        for (const words of pack.phrases) {
-                            if (!words || words.length < 2) continue;
-                            try {
-                                const pages = phraseIntersectPages(
-                                    entry.termPages as Map<string, number[]>,
-                                    words, minPage - 1, maxPage + 1,
-                                );
-                                if (pages && pages.length > 0) addIfInChapter(pages[0]);
-                            } catch { /* фраза — non-fatal */ }
+                    // (c) Actual phrase evidence, not just same-page word postings.
+                    if (pack && chapterPages.length > 0 && typeof bsc.getConceptPageEvidence === 'function') {
+                        const phraseConcepts = pack.phrases.filter(words => words.length >= 2)
+                            .map(words => ({ terms: [words.join(' ')] }));
+                        const evidence = await bsc.getConceptPageEvidence(
+                            transFile.path, phraseConcepts, Math.min(...chapterPages), Math.max(...chapterPages),
+                        );
+                        if (evidence.verified) {
+                            for (const pages of evidence.perConceptPages) for (const page of pages) addIfInChapter(page);
                         }
                     }
                 }

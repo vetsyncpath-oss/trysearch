@@ -1,3 +1,5 @@
+import { chapterBounds } from './ChapterSearch';
+import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
 // ============================================================================
@@ -26,7 +28,7 @@ import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
 import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
 import { TraceCollector } from './SearchTrace';
-import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdfWikilink, stripPdfWikilinks, normalizePdfPath, phraseIntersectPages, MIN_TERM_LEN, yieldToEventLoop, buildTopicsPassKeys, matchTopicLineForPass, topicsPassKeyAllowed, topicsPassCoversMain, topicsPassDfRatio, TOPICS_PASS_DF_MAX_RATIO, type TopicsPassKeyType, type TopicsPassKeyFrequency } from '../TextUtils';
+import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdfWikilink, stripPdfWikilinks, normalizePdfPath, MIN_TERM_LEN, yieldToEventLoop, buildTopicsPassKeys, matchTopicLineForPass, topicsPassKeyAllowed, topicsPassCoversMain, topicsPassDfRatio, TOPICS_PASS_DF_MAX_RATIO, type TopicsPassKeyType, type TopicsPassKeyFrequency } from '../TextUtils';
 import { TranslationIndex, BodyConfirmer } from './BodySearch';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, computeThematicBoostByKind } from './LibraryThematicTags';
@@ -1000,15 +1002,11 @@ export class LibraryExtendedPass {
      * концепт запроса: «собака» в книге о собаках не открывает исключение)
      * присутствует «внутри главы» кандидата.
      *
-     * Два пути, оба — РЕАЛЬНЫЕ механизмы конвейера:
-     *   1. (sync) heading + headingChain кандидата — ДВУХУРОВНЕВЫМ стем-
-     *      матчингом countParentConceptsInText по [concept] (падежные формы
-     *      многословных терминов — бесплатно);
-     *   2. (async) тело окна глава±1 (fallback [hp-1, hp+31]) по
-     *      BodySearchCache.termPages — в точности паттерн Ф5/L1
-     *      bodyCheckPassV2: extractPdfWikilink(heading) → getChapterRange ±1
-     *      → termPages.get / phraseIntersectPages, только .translations.md,
-     *      алиасы >=3 симв.
+     * Два пути используют общий текстовый matcher:
+     *   1. heading и каждый элемент headingChain проверяются отдельно;
+     *   2. postings предлагают страницы, getConceptPageEvidence подтверждает
+     *      исходный концепт в тексте внутри проверенных границ главы.
+     *      Если границы неизвестны, проверяется только страница заголовка.
      *
      * K27 fail-closed: нет кеша / cache-miss / ошибка → false (исключение —
      * привилегия, без проверки не выдаётся; в отличие от fail-open
@@ -1040,10 +1038,10 @@ export class LibraryExtendedPass {
         const chapterText = [
             cleanHeadingForScoring(candidate.heading ?? ''),
             ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch)),
-        ].join(' ');
-        if (countParentConceptsInText(chapterText, originals) > 0) return true;
+        ];
+        if (chapterText.some(text => checkConceptsCoverage(text, originals).matchedConcepts > 0)) return true;
 
-        // Путь 2 (async): тело окна глава±1 по BodySearchCache (Ф5/L1).
+        // Путь 2 (async): общая текстовая проверка внутри установленных границ.
         if (!candidate.filePath || !candidate.filePath.endsWith('.translations.md')) {
             return false;
         }
@@ -1061,32 +1059,13 @@ export class LibraryExtendedPass {
         // границ оживает (раньше linktext извлекался и выбрасывался, S2/B-6).
         const pdfLink = extractPdfWikilink(candidate.heading ?? '');
         const headingPage = pdfLink?.page ?? 1;
-        let rangeStart = headingPage - 1;
-        let rangeEnd = headingPage + 31;
         try {
-            const chapterRange = await this.host.getChapterRange(
+            const range = chapterBounds(await this.host.getChapterRange(
                 candidate.filePath, candidate.heading ?? '', headingPage, pdfLink?.linktext,
-            );
-            if (chapterRange) {
-                rangeStart = Math.max(1, chapterRange.from - 1);
-                rangeEnd = chapterRange.to + 1;
-            }
-        } catch { /* базовое окно [hp-1, hp+31] остаётся (K27: не ошибка) */ }
-        for (const c of originals) {
-            for (const alias of c.terms ?? []) {
-                const aliasLower = String(alias ?? '').toLowerCase().trim();
-                if (aliasLower.length < 3) continue;
-                let pages: number[] | undefined = entry.termPages.get(aliasLower);
-                if (!pages && aliasLower.includes(' ')) {
-                    pages = phraseIntersectPages(entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                }
-                if (!pages) continue;
-                for (const p of pages) {
-                    if (p >= rangeStart && p <= rangeEnd) return true;
-                }
-            }
-        }
-        return false;
+            ).catch(() => null), headingPage);
+            const evidence = await bsc.getConceptPageEvidence(candidate.filePath, originals, range.from, range.to);
+            return evidence.verified && evidence.perConceptPages.some((pages: number[]) => pages.length > 0);
+        } catch { return false; }
     }
 
     public async runExtendedPass(

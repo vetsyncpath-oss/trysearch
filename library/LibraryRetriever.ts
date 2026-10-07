@@ -729,7 +729,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         heading: string,
         headingPage: number,
         linktext?: string | null,
-    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5' } | null> {
+    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5'; verified: boolean; evidenceTo?: number } | null> {
         // Основной путь — существующий chapterPageRange (переводческий плагин:
         // границы по PDF-структуре, точнее outline-эвристики).
         if (linktext) {
@@ -755,7 +755,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (range && Number.isFinite(range.from)) {
                     // [S2-B / KH-6] range — ChapterRange (toInclusive — всегда
                     // число, инклюзивная конвенция).
-                    return { from: range.from, to: range.toInclusive, fallback: 'chapter-range' };
+                    return { from: range.from, to: range.toInclusive, fallback: 'chapter-range',
+                        verified: range.fallback !== true && !!range.nextHeading,
+                        evidenceTo: range.nextHeading ? Math.min(range.toInclusive, range.nextHeading.page - 1) : undefined };
                 }
             } catch { /* fallthrough to outline heuristic */ }
         }
@@ -791,13 +793,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         : headingPage + 30;
                     // Последняя глава → конец доступных страниц (+30 — эвристика
                     // типичной главы; уточнение в Ф5 через termPages).
-                    return { from: headingPage, to, fallback: 'chapter-range' };
+                    return { from: headingPage, to, fallback: 'chapter-range', verified: false };
                 }
             }
         } catch { /* fallthrough */ }
         // PR-21-фолбэк: окно «вперёд 5 стр.» — консервативная оценка без outline.
         if (headingPage > 0) {
-            return { from: headingPage, to: headingPage + 5, fallback: 'forward-5' };
+            return { from: headingPage, to: headingPage + 5, fallback: 'forward-5', verified: false };
         }
         return null;
     }

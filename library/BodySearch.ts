@@ -1,3 +1,4 @@
+import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 // ============================================================================
 //  BodySearch.ts — линейный body-поиск + body-подтверждение deep-хитов.
 //
@@ -80,6 +81,7 @@ import type { LibraryHit } from './LibraryRetrieverTypes';
 //  (bodyFetchPage, bodyBuildShelf, bodyBuildCursor читают эти поля).
 // ============================================================================
 export interface BodyMatch {
+    chapterEvidence?: ChapterEvidence;
     /** Путь к .translations.md файлу, где найден match. */
     transFilePath: string;
     /** Путь к исходному PDF (из frontmatter translations-файла). Обязательное
@@ -159,7 +161,7 @@ export interface ConfirmedHit extends LibraryHit {
 //  SearchOptions — опции TranslationIndex.findRareTerms
 //  (зеркалируется в BodySearchCache.SearchOptions).
 // ============================================================================
-export interface SearchOptions {
+export interface SearchOptions extends ChapterSearchOptions {
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -971,7 +973,9 @@ export class TranslationIndex {
         opts: SearchOptions = {},
     ): Promise<BodyMatch[]> {
         const cacheKey = this.hashConcepts(concepts, opts);
-        const cached = this.queryCache.get(cacheKey);
+        const chapterMode = opts.matchScope === 'chapter' && !!opts.resolveChapter && Array.isArray(opts.hardConceptIdx);
+        // Chapter boundaries depend on the current outline, not only translation generation.
+        const cached = chapterMode ? undefined : this.queryCache.get(cacheKey);
         // [H-2 FIX / ВОЛНА 3] Возврат из кеша — КОПИЯ, не ссылка: потребители
         // (BodyContour:461-464 домен-буст ×1.25; :620-622 emergency-IDF
         // ×(1+idfSum·0.25)) мутируют m.score, и повтор идентичного запроса
@@ -1125,7 +1129,8 @@ export class TranslationIndex {
         let totalPagesScanned = 0;
         let totalPagesMatched = 0;
         for (const path of scopedCandidateFiles) {
-            if (matches.length >= maxResults * 5) break;
+            if (!chapterMode && matches.length >= maxResults * 5) break;
+            const fileStart = matches.length;
 
             const parsed = await this.parseFile(path);
             if (!parsed) continue;
@@ -1136,9 +1141,19 @@ export class TranslationIndex {
                 pdfPath: parsed.pdfPath,
             });
 
+            let chapterPages: Set<number> | undefined;
+            const fullConcepts = opts.verifyConcepts?.length ? opts.verifyConcepts : concepts;
+            const driver = opts.driverConceptIdx;
+            if (chapterMode && driver !== undefined && opts.hardConceptIdx!.includes(driver) && fullConcepts[driver]) {
+                const driverPages = [...parsed.pages].filter(([, text]) =>
+                    checkConceptsCoverage(`${text.ru}\n\n${text.en}`, [fullConcepts[driver]]).perConcept[0],
+                ).map(([page]) => page);
+                chapterPages = await chapterCandidatePages(parsed.pdfPath, driverPages, parsed.pages.keys(), opts.resolveChapter!);
+            }
             for (const [page, { ru, en }] of parsed.pages) {
+                if (chapterPages && !chapterPages.has(page)) continue;
                 totalPagesScanned++;
-                const combined = ru + '\n' + en;
+                const combined = ru + '\n\n' + en;
                 // [KH-7 / P0-d / §3.2 — часть 2] Полный AND: при частичном
                 // фолбэке (verifyConcepts передан) покрытие и гейт считаются
                 // по ПОЛНОМУ набору концептов запроса — additional-only
@@ -1162,7 +1177,9 @@ export class TranslationIndex {
                 // [P0-b / §10.3 стадия 4-5] Full-AND v2: все R_hard обязаны
                 // присутствовать (hardConceptIdx передан вместе с полным
                 // набором концептов); не передан — прежний фильтр.
-                if (Array.isArray(opts.hardConceptIdx)) {
+                if (chapterMode) {
+                    if (coverage.matchedConcepts === 0) continue;
+                } else if (Array.isArray(opts.hardConceptIdx)) {
                     if (!passesBodyConceptFilterV2(coverage, gateConcepts, opts.hardConceptIdx)) continue;
                 } else if (!passesBodyConceptFilter(coverage, gateConcepts, gateMinConcepts)) continue;
 
@@ -1189,7 +1206,7 @@ export class TranslationIndex {
                 // [KH-7] сниппет — по концептам ГЕЙТА (полный набор при
                 // verify): окно лучшего кластера ищется по всем словам запроса.
                 const snippet = extractBestSnippet(
-                    ru.length > 50 ? ru : en,
+                    chapterMode ? combined : (ru.length > 50 ? ru : en),
                     gateConcepts as Concept[],
                     800,
                 );
@@ -1211,6 +1228,10 @@ export class TranslationIndex {
                     isLinear: true,
                 });
             }
+            if (chapterMode) {
+                const fileMatches = matches.splice(fileStart);
+                matches.push(...await collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!));
+            }
         }
 
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: phase 2 done', {
@@ -1225,7 +1246,7 @@ export class TranslationIndex {
         // [H-2 FIX / ВОЛНА 3] Храним pristine-снапшот (копии), мутации
         // вызывателя (бусты/сортировка/теги) не касаются записи кеша.
         const snapshot = top.map(m => ({ ...m }));
-        this.queryCache.set(cacheKey, snapshot);
+        if (!chapterMode) this.queryCache.set(cacheKey, snapshot);
         if (this.queryCache.size > this.MAX_QUERY_CACHE) {
             const firstKey = this.queryCache.keys().next().value;
             if (firstKey !== undefined) {

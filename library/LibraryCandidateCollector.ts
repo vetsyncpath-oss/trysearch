@@ -1,3 +1,4 @@
+import { chapterBounds } from './ChapterSearch';
 import { countParentConceptsInText, extendedPassParentThreshold } from './LibraryScoring';
 import { inspectSearchEvidence, supportedResultCount, type AliasEvidence } from './SearchEvidence';
 import { termPagesGet } from '../TextUtils';
@@ -1045,7 +1046,7 @@ export class LibraryCandidateCollector {
                     source: name,                          // нормализованный источник
                     class: aliasEntry?.class ?? 'anatomy', // (б) реальный класс
                     isMain: false, weight: 1,
-                    terms: [name, ...aliases], parents: [],
+                    terms: [name, ...aliases], abbreviations: aliasEntry?.abbreviations ?? [], parents: [],
                     synonyms: aliasEntry?.synonyms ?? [],  // (в) обязательное поле
                 });
             }
@@ -1141,19 +1142,20 @@ export class LibraryCandidateCollector {
             for (const item of group) {
                 const c = item.candidate;
                 c.bodyChecked = true;
-                // Окно L1: getChapterRange ±1; без outline — базовое [h-1, h+31].
+                // Подтверждённая граница главы; без неё проверяется только страница-якорь.
                 // [N4 FIX / ВОЛНА 0] 4-м аргументом передаётся linktext (см. тип
                 // очереди выше) — основной путь точных границ больше не мёртв.
                 const chapterRange = await this.host.getChapterRange(
                     c.filePath, c.heading, item.headingPage, item.linktext,
                 ).catch(() => null);
-                let rangeStart: number, rangeEnd: number;
-                if (chapterRange) {
-                    rangeStart = Math.max(1, chapterRange.from - 1);
-                    rangeEnd = chapterRange.to + 1;
-                } else {
-                    rangeStart = item.headingPage - 1;
-                    rangeEnd = item.headingPage + 31; // [h-1, h+31] — базовое окно
+                const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
+                const evidence = await bodySearchCache.getConceptPageEvidence(
+                    transPath, checkConcepts, rangeStart, rangeEnd,
+                ).catch(() => null);
+                if (!evidence?.verified) {
+                    c.unverified = true;
+                    c.bodyChecked = false;
+                    continue;
                 }
 
                 // L1: presence + IDF по каждому концепту (per-alias aggregate).
@@ -1161,22 +1163,10 @@ export class LibraryCandidateCollector {
                 const perConceptPages: Set<number>[] = [];
                 let matchedMain: Concept | null = null;
                 const headingLow = cleanHeadingForScoring(c.heading).toLowerCase();
-                let idfApprox = false;
+                let idfApprox = checkConcepts.some(c => c.terms.some(t => /\s/.test(t)) || !!c.abbreviations?.length);
 
-                for (const concept of checkConcepts) {
-                    const conceptPages = new Set<number>();
-                    for (const alias of concept.terms) {
-                        const aliasLower = alias.toLowerCase();
-                        if (aliasLower.length < 3) continue;
-                        let pages: number[] | undefined = termPagesGet(entry.termPages, aliasLower);
-                        if (!pages && aliasLower.includes(' ')) {
-                            pages = phraseIntersectPages(entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                        }
-                        if (!pages) continue;
-                        for (const p of pages) {
-                            if (p >= rangeStart && p <= rangeEnd) conceptPages.add(p);
-                        }
-                    }
+                for (const [ci, concept] of checkConcepts.entries()) {
+                    const conceptPages = new Set<number>(evidence.perConceptPages[ci]);
                     perConceptPages.push(conceptPages);
                     // Union-DF: документная частота — по ВСЕМ алиасам концепта
                     // (union страниц ВСЕГО документа), а не по первому алиасу
@@ -1202,8 +1192,7 @@ export class LibraryCandidateCollector {
                     }
                     if (conceptPages.size === 0 && df === 0) idfApprox = true;
                     const idf = idfFile(df, totalPages);
-                    const inHeading = concept.terms.some(t =>
-                        t.length >= 3 && wbContainsStem(headingLow, t.toLowerCase()));
+                    const inHeading = checkConceptsCoverage(headingLow, [concept]).perConcept[0];
                     presence.push({ idf, present: conceptPages.size > 0, inHeading });
                     if (isMainConcept(concept) && conceptPages.size > 0 && !matchedMain) {
                         matchedMain = concept;
@@ -1346,7 +1335,7 @@ export class LibraryCandidateCollector {
         const mainConcepts = concepts.filter(isMainConcept);
         if (mainConcepts.length === 0) return;  // нет main в запросе → проверять нечего
 
-        const needsCheck: Array<{ candidate: Candidate & ScoredCandidateData; transPath: string; headingPage: number }> = [];
+        const needsCheck: Array<{ candidate: Candidate & ScoredCandidateData; transPath: string; headingPage: number; linktext?: string }> = [];
 
         for (const c of candidates) {
             const sc = c as Candidate & ScoredCandidateData;
@@ -1370,7 +1359,7 @@ export class LibraryCandidateCollector {
             const pdfLink = extractPdfWikilink(c.heading);
             const headingPage = pdfLink?.page ?? 1;
 
-            needsCheck.push({ candidate: sc, transPath, headingPage });
+            needsCheck.push({ candidate: sc, transPath, headingPage, linktext: pdfLink?.linktext });
         }
 
         if (needsCheck.length === 0) return;
@@ -1417,8 +1406,18 @@ export class LibraryCandidateCollector {
             }
 
             for (const item of group) {
-                const rangeStart = item.headingPage - 1;
-                const rangeEnd = item.headingPage + 31;  // [h-1, h+31] = 33 pages max
+                const chapterRange = await this.host.getChapterRange(
+                    item.candidate.filePath, item.candidate.heading, item.headingPage, item.linktext,
+                ).catch(() => null);
+                const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
+                const evidence = await bodySearchCache.getConceptPageEvidence(
+                    transPath, mainConcepts, rangeStart, rangeEnd,
+                ).catch(() => null);
+                if (!evidence?.verified) {
+                    item.candidate.unverified = true;
+                    item.candidate.bodyChecked = false;
+                    continue;
+                }
 
                 // Диагностическая метка: тело реально проверялось (трейс/
                 // декомпозиция скоринга). Судьбу кандидата определяет правило
@@ -1430,34 +1429,10 @@ export class LibraryCandidateCollector {
                 const allMatchingPages = new Set<number>();
                 let matchedMain: Concept | null = null;
 
-                for (const concept of mainConcepts) {
-                    // Все алиасы концепта, страницы — в общий набор.
-                    const conceptPages = new Set<number>();
-                    for (const alias of concept.terms) {
-                        const aliasLower = alias.toLowerCase();
-                        if (aliasLower.length < 3) continue;
-                        let pages = termPagesGet(entry.termPages, aliasLower);
-                        // Многословный алиас в однословном индексе не бывает —
-                        // пересечение пословных множеств страниц (строгий AND
-                        // в пределах окна главы).
-                        let aliasMode: 'token' | 'phrase-intersect' = 'token';
-                        if (!pages && aliasLower.includes(' ')) {
-                            pages = phraseIntersectPages(
-                                entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                            aliasMode = 'phrase-intersect';
-                        }
-                        if (!pages || pages.length === 0) continue;
-                        // Фильтр к окну главы + агрегация. (В phrase-intersect
-                        // пути фильтр уже отработал внутри хелпера; повторная
-                        // фильтрация безвредна и оставляет единый поток.)
-                        for (const p of pages) {
-                            if (p >= rangeStart && p <= rangeEnd) {
-                                conceptPages.add(p);
-                                allMatchingPages.add(p);
-                            }
-                        }
-                        if (aliasMode === 'phrase-intersect') phraseAliases++;
-                    }
+                for (const [ci, concept] of mainConcepts.entries()) {
+                    const conceptPages = new Set<number>(evidence.perConceptPages[ci]);
+                    for (const page of conceptPages) allMatchingPages.add(page);
+                    phraseAliases += concept.terms.filter(t => /\s/.test(t)).length;
                     // Концепт совпал хотя бы на одной странице → matchedMain.
                     if (conceptPages.size > 0 && !matchedMain) {
                         matchedMain = concept;
@@ -1599,42 +1574,29 @@ export class LibraryCandidateCollector {
             for (const item of group) {
                 const c = item.c;
                 checked++;
-                // Окно главы: точные границы по PDF-структуре (linktext),
-                // fallback [h-1, h+31] — как в bodyCheckPass/V2.
+                // Общие границы и текстовая верификация — как в bodyCheckPass/V2.
                 const chapterRange = await this.host.getChapterRange(
                     c.filePath, c.heading, item.headingPage, item.linktext,
                 ).catch(() => null);
-                let rangeStart: number, rangeEnd: number;
-                if (chapterRange) {
-                    rangeStart = Math.max(1, chapterRange.from - 1);
-                    rangeEnd = chapterRange.to + 1;
-                } else {
-                    rangeStart = item.headingPage - 1;
-                    rangeEnd = item.headingPage + 31;
+                const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
+                const evidence = await bodySearchCache.getConceptPageEvidence(
+                    transPath, mainConcepts, rangeStart, rangeEnd,
+                ).catch(() => null);
+                if (!evidence?.verified) {
+                    c.unverified = true;
+                    c.bodyChecked = false;
+                    continue;
                 }
 
-                // Агрегация страниц по main-концептам (как bodyCheckPass:
-                // per-concept множества; многословные алиасы — пословное
-                // пересечение phraseIntersectPages).
+                // Агрегация реально подтверждённых страниц по main-концептам.
                 let matchedMain: Concept | null = null;
                 let bodyMatchCount = 0;
-                for (const concept of mainConcepts) {
-                    const conceptPages = new Set<number>();
-                    for (const alias of concept.terms) {
-                        const aliasLower = alias.toLowerCase();
-                        if (aliasLower.length < 3) continue;
-                        let pages = termPagesGet(entry.termPages, aliasLower);
-                        if (!pages && aliasLower.includes(' ')) {
-                            pages = phraseIntersectPages(
-                                entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                        }
-                        if (!pages || pages.length === 0) continue;
-                        for (const p of pages) {
-                            if (p >= rangeStart && p <= rangeEnd) conceptPages.add(p);
-                        }
-                    }
+                const matchedPages = new Set<number>();
+                for (const [ci, concept] of mainConcepts.entries()) {
+                    const conceptPages = new Set<number>(evidence.perConceptPages[ci]);
+                    for (const page of conceptPages) matchedPages.add(page);
                     if (conceptPages.size > 0) {
-                        bodyMatchCount += conceptPages.size;
+                        bodyMatchCount = matchedPages.size;
                         if (!matchedMain) matchedMain = concept;
                     }
                 }

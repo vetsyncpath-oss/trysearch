@@ -1,3 +1,4 @@
+import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
 import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
 // ============================================================================
@@ -376,6 +377,22 @@ export class LibraryBodyContour {
             // поле из этих opts.
             referencesPolicy: qs.se.bodyReferencesPolicy === 'badge' ? 'badge' : 'exclude',
         };
+        if (planHardIdx && planHardIdx.length > 1) {
+            const ranges = new Map<string, ChapterRange[]>();
+            bodySearchOpts.matchScope = 'chapter';
+            bodySearchOpts.resolveChapter = async (pdfPath: string, page: number): Promise<ChapterRange | null> => {
+                const known = ranges.get(pdfPath)?.find(r => r.from <= page && page <= r.to);
+                if (known) return known;
+                const outline = await this.host.chapterMap.resolveConcentrationChapterForPdfPage(pdfPath, page);
+                if (!outline || outline.evidenceTo == null) return null;
+                const range = { from: outline.chapterFrom, to: outline.evidenceTo, title: outline.chapterTitle };
+                if (!Number.isInteger(range.from) || !Number.isInteger(range.to)
+                    || range.from! < 1 || range.from! > page || range.to! < page) return null;
+                const confirmed = range as ChapterRange;
+                ranges.set(pdfPath, [...(ranges.get(pdfPath) ?? []), confirmed]);
+                return confirmed;
+            };
+        }
         // [Ф2b / Р3-1] Концентрационный режим: CD-скоринг в searchInFiles +
         // пер-файловый отбор вместо глобального среза. maxResults здесь —
         // НЕ глобальный срез кеш-мэтчей (при concentrationMode searchInFiles
@@ -513,10 +530,12 @@ export class LibraryBodyContour {
                                 const key = `${m.transFilePath}:${m.page}`;
                                 if (seen.has(key)) continue;
                                 const fullCoverage = {
-                                    matchedConcepts: m.matchedConcepts,
-                                    perConcept: m.perConcept ?? [],
+                                    matchedConcepts: (m.chapterEvidence?.perConcept ?? m.perConcept ?? []).filter(Boolean).length,
+                                    perConcept: m.chapterEvidence?.perConcept ?? m.perConcept ?? [],
                                 };
-                                if (!passesBodyConceptFilter(fullCoverage, concepts, minConcepts)) {
+                                if (planHardIdx?.length
+                                    ? !planHardIdx.every(i => fullCoverage.perConcept[i])
+                                    : !passesBodyConceptFilter(fullCoverage, concepts, minConcepts)) {
                                     rejectedByMergeGate++;
                                     continue;
                                 }
@@ -773,11 +792,31 @@ export class LibraryBodyContour {
             topBookName, topOutlinePath, opts, bundle, qs, searchPath,
         );
 
+        this.appendChapterSupport(bundle, top.chapterEvidence, {
+            bookName: topBookName, outlinePath: topOutlinePath, heading: topHeading, pdfLinktext: top.pdfPath,
+        });
+
         // Sub-step 3: Build cursor + finalize bundle.
         return this.bodyBuildCursor(
             top, topOutline, topHeading, topBookName, topOutlinePath,
             shelf, pageResult, opts, bundle, concepts, searchPath,
         );
+    }
+
+    /** Preserve page-specific sources when a chapter proves a multi-concept query. */
+    private appendChapterSupport(
+        bundle: LibraryBundle, evidence: ChapterEvidence | undefined,
+        source: { bookName: string; outlinePath: string; heading: string; pdfLinktext?: string },
+    ): void {
+        if (!source.pdfLinktext) return;
+        for (const support of evidence?.pages ?? []) {
+            if (bundle.hits.some(h => h.pdfName === source.pdfLinktext && h.pdfPage === support.page)) continue;
+            bundle.hits.push({
+                noteName: source.bookName, filePath: source.outlinePath, heading: source.heading,
+                text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
+                rawCite: this.host.makeCiteWithAlias(source.pdfLinktext, support.page),
+            });
+        }
     }
 
     // ── Body sub-step 1: Reverse-lookup outlines + build shelf ────────────
@@ -932,7 +971,7 @@ export class LibraryBodyContour {
                     // [Ф2b / Р4-2] Концентрационный резолв: границы L-секции +
                     // заголовок окна [L, L+2] (resolvedTopic) + chapterTitle.
                     // Легаси-резолв — ближайшая пилюля любого уровня.
-                    outlines[i] = concentrationMode
+                    outlines[i] = concentrationMode || m.chapterEvidence
                         ? await this.host.chapterMap.resolveConcentrationChapterForPdfPage(m.pdfPath, m.page)
                         : await this.host.chapterMap.resolveOutlineChapterForPdfPage(m.pdfPath, m.page);
                 } catch { /* outlines[i] stays null */ }
@@ -1026,7 +1065,7 @@ export class LibraryBodyContour {
                 const bLin = b.m.isLinear === true;
                 if (aLin !== bLin) return aLin ? 1 : -1;   // каскадная полоса выше
                 if (aLin) return b.score - a.score;        // линейная — своя шкала
-                return (b.m.cdScore ?? b.score) - (a.m.cdScore ?? a.score); // каскадная — CD
+                return (b.m.chapterEvidence?.bestCdScore ?? b.m.cdScore ?? b.score) - (a.m.chapterEvidence?.bestCdScore ?? a.m.cdScore ?? a.score); // каскадная — CD
             });
         }
 
@@ -1084,8 +1123,10 @@ export class LibraryBodyContour {
                     { field: 'heading', text: p.heading ?? '', topic: true },
                     { field: 'chapterTitle', text: p.chapterTitle ?? '', topic: true },
                     { field: 'snippet', text: p.m.snippet ?? '' },
+                    ...(p.m.chapterEvidence?.pages ?? []).map(page => ({ field: 'support', text: page.snippet })),
                 ], concepts).queryEvidence,
                 domainPriority: p.m.domainPriority === true ? true : undefined,
+                chapterEvidence: p.m.chapterEvidence,
                 pdfLinktext: p.m.pdfPath,
                 page: p.m.page,
                 // [ВОЛНА 11 / SHELF-CTX-BODY] Путь translation-файла, который
@@ -1104,8 +1145,8 @@ export class LibraryBodyContour {
                 pageCount: 1,
                 // [Ф2b] За флагом: pageFrom/pageTo — границы L-секции (wholeChapter
                 // Mode §4-7); псевдо-глава — диапазон совпавших страниц файла.
-                pageFrom: p.outline?.chapterFrom ?? (pseudo ? pseudo.min : p.m.page),
-                pageTo: p.outline?.chapterTo ?? (pseudo ? pseudo.max : p.m.page),
+                pageFrom: p.m.chapterEvidence?.from ?? p.outline?.chapterFrom ?? (pseudo ? pseudo.min : p.m.page),
+                pageTo: p.m.chapterEvidence?.to ?? p.outline?.chapterTo ?? (pseudo ? pseudo.max : p.m.page),
                 currentPage: concentrationMode ? undefined : (p === topPair ? p.m.page : undefined),
                 isTopMatch: idx < 3,
                 // [Ф2b / Р4-2] Подзаголовок записи — объемлющая L-пилюля
@@ -1114,7 +1155,7 @@ export class LibraryBodyContour {
                 // Оба поля — ТОЛЬКО за флагом (OFF → байт-в-байт, даже если
                 // мэтчи случайно несут cdScore).
                 chapterTitle: p.chapterTitle,
-                cdScore: concentrationMode ? p.m.cdScore : undefined,
+                cdScore: concentrationMode ? (p.m.chapterEvidence?.bestCdScore ?? p.m.cdScore) : undefined,
                 // [KM-14 / P0-d] Маркер линейного происхождения — на полку
                 // (телеметрия доли линейных в топе + защита от смешения шкал
                 // в финальной сортировке ниже).
@@ -1159,6 +1200,9 @@ export class LibraryBodyContour {
             });
         }
         const finalShelf = dedupedShelf;
+        for (const entry of finalShelf) {
+            if (entry.chapterEvidence) entry.pageHits = entry.chapterEvidence.matchedPageCount;
+        }
 
         // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
         // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
@@ -1226,7 +1270,7 @@ export class LibraryBodyContour {
             }
             for (const e of finalShelf) {
                 if (e.cdScore !== undefined) {
-                    e.score = domainAdjustedConcentration(chapterAggregateG(e.cdScore, e.pageHits ?? 1), e.domainPriority);
+                    e.score = domainAdjustedConcentration(chapterAggregateG(e.cdScore, e.chapterEvidence?.coPageCount ?? e.pageHits ?? 1), e.domainPriority);
                     e.chapterScore = e.score; // payload-диагностика (§4-контракт)
                 }
                 const refs = e.transFilePath ? refsByFile.get(e.transFilePath) : undefined;
@@ -1492,11 +1536,12 @@ export class LibraryBodyContour {
         // Continue за пределами главы идёт через bookPages (stepLoadPage),
         // навигация не ломается; beyond-переходы поддерживает
         // originalChapterPages (шот на первом выходе за главу).
-        const chapterFrom = topOutline?.chapterFrom ?? top.page;
-        const chapterTo = topOutline?.chapterTo ?? top.page;
-        const chapterAvailPages = this.clampCursorPagesToChapter(
-            pageResult.allPages, chapterFrom, chapterTo, top.page, topOutlinePath,
-        );
+        const chapterFrom = top.chapterEvidence?.from ?? topOutline?.chapterFrom ?? top.page;
+        const chapterTo = top.chapterEvidence?.to ?? topOutline?.chapterTo ?? top.page;
+        const chapterAvailPages = top.chapterEvidence
+            ? pageResult.allPages.filter(p => p >= chapterFrom && p <= chapterTo)
+            : this.clampCursorPagesToChapter(pageResult.allPages, chapterFrom, chapterTo, top.page, topOutlinePath);
+        if (chapterAvailPages.length === 0) chapterAvailPages.push(top.page);
 
         bundle.cursor = {
             outlinePath: topOutlinePath,
@@ -1717,6 +1762,8 @@ export class LibraryBodyContour {
                 : undefined,
         };
 
+        this.appendChapterSupport(bundle, target.chapterEvidence, target);
+
         debug.info('gatherBodySwitchToIndex: complete', {
             book: target.bookName,
             page: target.page,
@@ -1922,6 +1969,8 @@ export class LibraryBodyContour {
             // (раунд 2 расширенного пасса) — бейдж пути выдачи честный.
             searchPath: 'body',
         };
+
+        this.appendChapterSupport(bundle, target.chapterEvidence, target);
 
         debug?.info?.('gatherBodyChapterSwitch: complete', {
             book: target.bookName,

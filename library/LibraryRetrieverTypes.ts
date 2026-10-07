@@ -306,6 +306,7 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    chapterEvidence?: import('./ChapterSearch').ChapterEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
     outlinePath: string;
     bookName: string;
