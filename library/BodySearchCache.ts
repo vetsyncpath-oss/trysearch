@@ -1,3 +1,5 @@
+import { getTranslationDocumentStore, StaleTranslationDocumentError } from '../pdf/TranslationDocumentStore';
+import type { TranslationDocument } from '../pdf/TranslationDocumentStore';
 import { verifyConceptPageEvidence, type ConceptPageEvidence } from './ChapterSearch';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 import { snapshotConceptDf, type CorpusStatistics } from './SearchStatistics';
@@ -436,62 +438,31 @@ export class BodySearchCache {
     private rebuildTimer: number | null = null;
     private rebuildInFlight: boolean = false;
 
-    /**
-     * [PHASE 5-Г] LRU кэш разобранных страниц (.translations.md) для
-     * searchInFiles. ДО: каждый поиск перечитывал и перепарсивал до
-     * maxFilesToScan (50) файлов — ~50ms I/O на файл, ежезапросно. ТЕПЕРЬ:
-     * страницы последних 16 файлов держатся в памяти с mtime-валидацией
-     * (файл изменился → mtime не совпал → перечитываем; инвалидация по
-     * событиям не нужна — mtime-проверка дешевле и надёжнее).
-     */
-    private _pagesLru: Map<string, { mtime: number; pages: Map<number, { ru: string; en: string }> }> = new Map();
-    private static readonly PAGES_LRU_CAP = 16;
-
-    /** [PHASE 5-Г] Страницы файла с LRU-кэшем (mtime-валидация). */
+    /** Body pages share the raw document and bounded view lifetime with PDF extraction. */
     private async getPagesMapCached(path: string): Promise<Map<number, { ru: string; en: string }> | null> {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) return null;
-        const cached = this._pagesLru.get(path);
-        if (cached && cached.mtime === file.stat.mtime) {
-            // touch (LRU)
-            this._pagesLru.delete(path);
-            this._pagesLru.set(path, cached);
-            return cached.pages;
+        const store = getTranslationDocumentStore(this.app);
+        try {
+            const doc = await store.get(file);
+            return this.getDocumentPages(doc);
+        } catch (error) {
+            if (error instanceof StaleTranslationDocumentError) return null;
+            throw error;
         }
-        const content = await this.app.vault.cachedRead(file);
-        const pages = this.parsePagesSorted(content);
-        if (cached) this._pagesLru.delete(path);
-        this._pagesLru.set(path, { mtime: file.stat.mtime, pages });
-        while (this._pagesLru.size > BodySearchCache.PAGES_LRU_CAP) {
-            const oldest = this._pagesLru.keys().next().value as string | undefined;
-            if (oldest === undefined) break;
-            this._pagesLru.delete(oldest);
-        }
-        return pages;
     }
 
-    /**
-     * [KS-4 / KL-11 / P0-d / Спринт 1 §3.8] Явная эвикция pages-LRU по окну
-     * потребителя: из кеша разобранных страниц вытесняются файлы, НЕ входящие
-     * в keepPaths (записи за пределами окна курсора — первыми, LRU-порядок
-     * внутри). Вызывается при кап-усечении полки body-пути: память кеша
-     * отслеживает видимую полку, а не историю всех запросов сессии.
-     *
-     * @returns число вытесненных записей (телеметрия — в debug-лог вызывателя).
-     */
-    public trimPagesLru(keepPaths: ReadonlySet<string>): number {
-        let evicted = 0;
-        for (const path of [...this._pagesLru.keys()]) {
-            if (keepPaths.has(path)) continue;
-            this._pagesLru.delete(path);
-            evicted++;
-        }
-        if (evicted > 0) {
-            DebugLogger.cache?.debug?.('trimPagesLru: страницы вне окна полки вытеснены', {
-                evicted, kept: keepPaths.size, remaining: this._pagesLru.size,
+    private getDocumentPages(doc: TranslationDocument): Map<number, { ru: string; en: string }> {
+        return getTranslationDocumentStore(this.app).view(doc, BodySearchCache.prototype.parsePagesSorted, 'body-pages-v1',
+            content => this.parsePagesSorted(content), pages => {
+                let bytes = 0;
+                for (const page of pages.values()) bytes += (page.ru.length + page.en.length) * 2 + 96;
+                return bytes;
             });
-        }
-        return evicted;
+    }
+
+    public trimPagesLru(keepPaths: ReadonlySet<string>): number {
+        return getTranslationDocumentStore(this.app).trimToPaths(keepPaths);
     }
 
     /** Cache generation — bumped on invalidateFile/clear. In-flight searches capture gen at start. */
@@ -1219,8 +1190,12 @@ export class BodySearchCache {
         }
 
         let content: string;
+        let document: TranslationDocument;
+        let pagesMap: Map<number, { ru: string; en: string }>;
         try {
-            content = await this.app.vault.cachedRead(file);
+            document = await getTranslationDocumentStore(this.app).get(file);
+            content = document.content;
+            pagesMap = this.getDocumentPages(document);
         } catch (e) {
             DebugLogger.cache?.warn?.('rebuildFile: failed to read file', {
                 transPath,
@@ -1230,7 +1205,8 @@ export class BodySearchCache {
         }
 
         try {
-            const entry = await this.buildFileIndex(transPath, content);
+            const entry = await this.buildFileIndex(transPath, content, pagesMap);
+            if (!getTranslationDocumentStore(this.app).isCurrent(document)) return null;
             if (!entry) {
                 // Build failed (no pages parsed) — remove from cache
                 // [Ф2a / Р2-1] dfCorpus: вычесть вклад старой записи (если была).
@@ -1540,8 +1516,8 @@ export class BodySearchCache {
                     failedCount++;
                     continue;
                 }
-                const content = await this.app.vault.cachedRead(file);
-                const pagesMap = this.parsePagesSorted(content);
+                const pagesMap = await this.getPagesMapCached(transPath);
+                if (!pagesMap) { failedCount++; continue; }
 
                 const termPages = new Map<string, number[]>();
 
@@ -1632,6 +1608,7 @@ export class BodySearchCache {
      * Phase 7: implementation (partial — clear memory here, disk in Phase 7).
      */
     async clear(): Promise<void> {
+        getTranslationDocumentStore(this.app).clear();
         this.cacheGen++;
         // [PHASE 1-Б / Д1] Global reset — prune per-file epochs as well
         // (the gen bump already aborts all in-flight rebuilds).
@@ -2341,6 +2318,7 @@ export class BodySearchCache {
         // Subscribe to invalidation callbacks
         const unsubscribe = translationIndex.onInvalidate((path: string) => {
             if (path === '*') {
+                getTranslationDocumentStore(this.app).clear();
                 // Wildcard — clear entire cache
                 DebugLogger.cache?.info?.('subscribeToInvalidation: wildcard invalidation, clearing cache', {});
                 this.cacheGen++;
@@ -2734,6 +2712,7 @@ export class BodySearchCache {
      *   автоматически через REBUILD_DEBOUNCE_MS.
      */
     invalidateFile(transPath: string): void {
+        getTranslationDocumentStore(this.app).invalidate(transPath);
         if (!this.cache) return;
         // [KH-2 / P0-a] Вычесть вклад записи из dfCorpus ДО удаления — иначе
         // отложенный rebuildFileInner не найдёт prev (files уже без записи) и
@@ -2799,6 +2778,7 @@ export class BodySearchCache {
      * writing — an in-flight rebuild can never resurrect a pruned entry.
      */
     private removeCacheEntry(transPath: string, reason: string): boolean {
+        getTranslationDocumentStore(this.app).invalidate(transPath);
         if (!this.cache) return false;
         // [Ф2a / Р2-1] Вычесть вклад удаляемой записи из dfCorpus ДО delete
         // (после — entry уже недоступен).
@@ -3392,6 +3372,7 @@ export class BodySearchCache {
     private async buildFileIndex(
         transPath: string,
         content: string,
+        pagesMap: Map<number, { ru: string; en: string }> = this.parsePagesSorted(content),
     ): Promise<FileCacheEntry | null> {
         const file = this.app.vault.getAbstractFileByPath(transPath);
         if (!(file instanceof TFile)) {
@@ -3400,7 +3381,6 @@ export class BodySearchCache {
         }
 
         // Parse pages with overlay sorting by r.t
-        const pagesMap = this.parsePagesSorted(content);
         if (pagesMap.size === 0) {
             DebugLogger.cache?.warn?.('buildFileIndex: no pages parsed', { transPath });
             return null;
