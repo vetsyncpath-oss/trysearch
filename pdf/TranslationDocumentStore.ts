@@ -1,3 +1,4 @@
+import { checkSearchSignal, waitForSearch } from '../library/SearchExecution';
 // Structural vault contract keeps the store testable without an Obsidian runtime.
 interface DocumentFile { path: string; stat: { mtime: number; size: number }; }
 interface DocumentApp {
@@ -61,7 +62,12 @@ export class TranslationDocumentStore {
             file.path === path && file.stat.mtime === mtime && file.stat.size === size;
     }
 
-    async get(file: DocumentFile): Promise<TranslationDocument> {
+    get(file: DocumentFile, signal?: AbortSignal): Promise<TranslationDocument> {
+        checkSearchSignal(signal);
+        return waitForSearch(this.getShared(file), signal);
+    }
+
+    private async getShared(file: DocumentFile): Promise<TranslationDocument> {
         const path = file.path, mtime = file.stat.mtime, size = file.stat.size;
         const cached = this.documents.get(path);
         if (cached && this.isCurrent(cached)) {
@@ -130,6 +136,7 @@ export class TranslationDocumentStore {
     }
 
     clear(): void {
+        this.eventVersion++; // Also invalidate snapshots already evicted from the LRU.
         for (const path of new Set([...this.documents.keys(), ...this.pending.keys()])) this.invalidate(path);
     }
 

@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryArticleSearch.ts — [ВОЛНА 19 / ARTICLE-ROUTINE] Обособленная рутина
 //  статей: «статья про мастоцитому» → отбор ТОЛЬКО article-кандидатов
@@ -95,6 +96,7 @@ export class LibraryArticleSearch {
         candidates: Candidate[],
         ctx: ArticleRoutineCtx,
     ): Promise<LibraryBundle | null> {
+        qs.execution?.check();
         // Guards (дублируют guard gatherInner — защитная глубина, прецедент
         // gatherComparisonRounds: свой guard + guard вызывающего).
         if (qs.articleIntent !== true) return null;            // не статья-запрос
@@ -131,9 +133,9 @@ export class LibraryArticleSearch {
         // 18-d: результат deep возвращается как есть).
         if (opts.deepMode) {
             const bundle: LibraryBundle = { note: ctx.note, hits: [], source: 'none', alternatives: [] };
-            const deepBundle = await this.host.deep.gatherDeep(
+            const deepBundle = await awaitSearch(qs.execution, () => this.host.deep.gatherDeep(
                 input, opts, articles, ctx.scoreTokens, ctx.noteTags, bundle, ctx.concepts, qs,
-            );
+            ));
             // Книги → альтернативы и в deep-пути (видимы, не в контексте).
             this.pushBookAlternatives(deepBundle, books);
             // Рутина сделала свой отбор — фоновой расширенный пасс
@@ -171,9 +173,9 @@ export class LibraryArticleSearch {
         const { selected, unselected } = this.host.shelfAssembly.groupAndSelectByBook(
             articles, opts, ctx.maxHits, qs,
         );
-        await this.host.shelfAssembly.resolvePdfAndAlternatives(
+        await awaitSearch(qs.execution, () => this.host.shelfAssembly.resolvePdfAndAlternatives(
             selected, unselected, ctx.resolvePdf, ctx.scoreTokens, bundle,
-        );
+        ));
 
         if (bundle.hits.length === 0) {
             // Статьи-кандидаты есть, но контент не резолвился (нет ни PDF,

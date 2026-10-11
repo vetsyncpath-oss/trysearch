@@ -1,3 +1,4 @@
+import { awaitSearch, mapSearchLimited } from './SearchExecution';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 // ============================================================================
 //  BodySearch.ts — линейный body-поиск + body-подтверждение deep-хитов.
@@ -162,6 +163,7 @@ export interface ConfirmedHit extends LibraryHit {
 //  (зеркалируется в BodySearchCache.SearchOptions).
 // ============================================================================
 export interface SearchOptions extends ChapterSearchOptions {
+    execution?: import('./SearchExecution').SearchExecution;
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -203,6 +205,7 @@ export interface SearchOptions extends ChapterSearchOptions {
 //  ConfirmHitsOptions — опции BodyConfirmer.confirmHits.
 // ============================================================================
 export interface ConfirmHitsOptions {
+    execution?: import('./SearchExecution').SearchExecution;
     /** Сколько страниц вокруг pdfPage сканировать (дефолт 10). */
     pagesPerHit?: number;
     /** Размер окна в символах для сниппета (дефолт 800). */
@@ -972,6 +975,7 @@ export class TranslationIndex {
         concepts: Concept[],
         opts: SearchOptions = {},
     ): Promise<BodyMatch[]> {
+        opts.execution?.check();
         const cacheKey = this.hashConcepts(concepts, opts);
         const chapterMode = opts.matchScope === 'chapter' && !!opts.resolveChapter && Array.isArray(opts.hardConceptIdx);
         // Chapter boundaries depend on the current outline, not only translation generation.
@@ -1044,21 +1048,33 @@ export class TranslationIndex {
             // ∪ стем-ключи — та же дисциплина, что Phase A кеш-движка.
             // O(термы × файлы) лукапов по готовым постинг-листам — 0 чтений.
             for (const concept of concepts) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 const matchingFiles = new Set<string>();
                 for (const term of concept.terms) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     const tl = term.toLowerCase();
                     if (tl.length < 3) continue;
                     try {
                         for (const f of (bodySearchCache as any).filesWithTerm(tl) as string[]) {
+                            opts.execution?.check();
+                            if (opts.execution?.needsYield()) await opts.execution.yield();
+
                             matchingFiles.add(f);
                         }
-                    } catch { /* L0-лукап не имеет права ломать Фазу 1 */ }
+                    } catch { opts.execution?.check(); /* L0-лукап не имеет права ломать Фазу 1 */ }
                 }
                 if (matchingFiles.size === 0) {
                     l0MissingConcepts.push(concept);
                     continue;
                 }
                 for (const f of matchingFiles) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     fileScores.set(f, (fileScores.get(f) || 0) + 1);
                 }
             }
@@ -1069,7 +1085,7 @@ export class TranslationIndex {
                 DebugLogger.lib?.info?.('[KS-3/L0] концепты вне termPages-индекса — L1-доборка по именам', {
                     missing: l0MissingConcepts.map(c => c.terms[0]?.slice(0, 30)),
                 });
-                await this.buildFileTermsForCandidates(l0MissingConcepts, LINEAR_L1_MAX_FILES_DEFAULT);
+                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, LINEAR_L1_MAX_FILES_DEFAULT));
                 this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores);
             }
         } else {
@@ -1078,7 +1094,7 @@ export class TranslationIndex {
             // по именам — outline-хот-лист недоступен внутри движка, §5.3-п.2).
             // Прежнее поведение (eager-обход ВСЕГО корпуса первым вызовом)
             // — только L2-warm-up (scheduleLinearWarmup, ниже).
-            await this.buildFileTermsForCandidates(concepts, opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT);
+            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT));
             this.scoreFilesFromTermsCache(concepts, fileScores);
         }
 
@@ -1129,10 +1145,13 @@ export class TranslationIndex {
         let totalPagesScanned = 0;
         let totalPagesMatched = 0;
         for (const path of scopedCandidateFiles) {
+            opts.execution?.check();
+            if (opts.execution?.needsYield()) await opts.execution.yield();
+
             if (!chapterMode && matches.length >= maxResults * 5) break;
             const fileStart = matches.length;
 
-            const parsed = await this.parseFile(path);
+            const parsed = await awaitSearch(opts.execution, () => this.parseFile(path));
             if (!parsed) continue;
 
             DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: scanning file', {
@@ -1148,9 +1167,12 @@ export class TranslationIndex {
                 const driverPages = [...parsed.pages].filter(([, text]) =>
                     checkConceptsCoverage(`${text.ru}\n\n${text.en}`, [fullConcepts[driver]]).perConcept[0],
                 ).map(([page]) => page);
-                chapterPages = await chapterCandidatePages(parsed.pdfPath, driverPages, parsed.pages.keys(), opts.resolveChapter!);
+                chapterPages = await awaitSearch(opts.execution, () => chapterCandidatePages(parsed.pdfPath, driverPages, parsed.pages.keys(), opts.resolveChapter!, opts.execution));
             }
             for (const [page, { ru, en }] of parsed.pages) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (chapterPages && !chapterPages.has(page)) continue;
                 totalPagesScanned++;
                 const combined = ru + '\n\n' + en;
@@ -1230,7 +1252,7 @@ export class TranslationIndex {
             }
             if (chapterMode) {
                 const fileMatches = matches.splice(fileStart);
-                matches.push(...await collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!));
+                matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution)));
             }
         }
 
@@ -1246,6 +1268,7 @@ export class TranslationIndex {
         // [H-2 FIX / ВОЛНА 3] Храним pristine-снапшот (копии), мутации
         // вызывателя (бусты/сортировка/теги) не касаются записи кеша.
         const snapshot = top.map(m => ({ ...m }));
+        opts.execution?.check();
         if (!chapterMode) this.queryCache.set(cacheKey, snapshot);
         if (this.queryCache.size > this.MAX_QUERY_CACHE) {
             const firstKey = this.queryCache.keys().next().value;
@@ -1383,6 +1406,7 @@ export class BodyConfirmer {
         concepts: Concept[],
         opts?: ConfirmHitsOptions,
     ): Promise<ConfirmedHit[]> {
+        opts.execution?.check();
         const pagesPerHit = opts?.pagesPerHit ?? 10;
         const windowChars = opts?.windowChars ?? 800;
 
@@ -1406,16 +1430,16 @@ export class BodyConfirmer {
             })),
         });
 
-        // Хиты обрабатываются параллельно (I/O независим).
+        // До трёх независимых проверок одновременно; отмена прекращает добор партии.
         // Внешний try/catch: непредвиденный сбой confirmOneHit → отдаём все
         // хиты с bodyBoost=1.0 (без эффекта переранжирования) вместо
         // проброса ошибки вверх в gatherDeep → gather → баннер ошибки чата.
         let confirmed: ConfirmedHit[];
         try {
-            confirmed = await Promise.all(
-                hits.map(hit => this.confirmOneHit(hit, concepts, pagesPerHit, windowChars))
-            );
+            confirmed = await awaitSearch(opts.execution, () => mapSearchLimited(hits, 3,
+                hit => this.confirmOneHit(hit, concepts, pagesPerHit, windowChars, opts.execution), opts.execution));
         } catch (e) {
+            opts.execution?.check();
             DebugLogger.lib?.warn?.('BodyConfirmer.confirmHits: unexpected error, returning hits with bodyBoost=1.0', {
                 error: String(e),
                 hitsCount: hits.length,
@@ -1448,7 +1472,9 @@ export class BodyConfirmer {
         concepts: Concept[],
         pagesPerHit: number,
         windowChars: number,
+        execution?: import('./SearchExecution').SearchExecution,
     ): Promise<ConfirmedHit> {
+        execution?.check();
         const base: ConfirmedHit = { ...hit, bodyBoost: 1.0 };
 
         // Для подтверждения нужны pdfName + pdfPage.
@@ -1469,8 +1495,9 @@ export class BodyConfirmer {
         // Файл перевода для этого PDF.
         let translationFile: TFile | null;
         try {
-            translationFile = await this.pdfHelper.findTranslationFile(pdfFile);
+            translationFile = await awaitSearch(execution, () => this.pdfHelper.findTranslationFile(pdfFile, execution));
         } catch (e) {
+            execution?.check();
             DebugLogger.lib?.warn?.('BodyConfirmer: findTranslationFile threw', {
                 pdfName: hit.pdfName, error: String(e),
             });
@@ -1493,14 +1520,15 @@ export class BodyConfirmer {
         // getTranslationForPages).
         let pageTexts: Map<number, string>;
         try {
-            pageTexts = await this.pdfHelper.getTranslationForPages(
+            pageTexts = await awaitSearch(execution, () => this.pdfHelper.getTranslationForPages(
                 translationFile,
                 pagesToFetch,
                 pdfFile,
                 undefined,  // libraryHeading
                 false,      // skipSemantic
-            );
+             execution));
         } catch (e) {
+            execution?.check();
             DebugLogger.lib?.warn?.('BodyConfirmer: getTranslationForPages threw', {
                 pdfName: hit.pdfName, error: String(e),
             });

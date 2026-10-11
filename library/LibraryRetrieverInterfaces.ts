@@ -30,6 +30,7 @@ import type { ClassifierCache } from '../concepts/ConceptClassifier';
 
 /** Поиск по библиотеке и сборка бандлов (gather-контур). */
 export interface Retriever {
+    cancelSearch?(channel?: string): void;
     gather(input: TFile | string, opts?: LibraryGatherOptions): Promise<LibraryBundle>;
     available(): boolean;
     readonly lastTrace: QueryTrace | null;

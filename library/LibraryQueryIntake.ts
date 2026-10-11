@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryQueryIntake.ts — [Э3.3 / модуль 2 карты §5.1] Разбор запроса
 //  (S0): resolveGatherInput (концепты, kind-intent, якоря), токенизация,
@@ -42,6 +43,7 @@ export class LibraryQueryIntake {
 
     /** [Ф4 / Э3.1] Домены запроса: снапшот S0 из qs или честный резолв. */
     public queryDomains(qs: QueryState, concepts: Concept[]): string[] {
+        qs.execution?.check();
         return qs.domains ?? this.detectDomainsFromConcepts(concepts);
     }
 
@@ -112,11 +114,12 @@ export class LibraryQueryIntake {
         maxHits: number;
         resolvePdf: boolean;
     }> {
+        qs.execution?.check();
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
         const resolvePdf = opts.resolvePdf !== false;
         const wBook = opts.wBook ?? 1.0;
 
-        const note: TFile | null = input instanceof TFile ? input : await this.host.resolveNote(input);
+        const note: TFile | null = input instanceof TFile ? input : await awaitSearch(qs.execution, () => this.host.resolveNote(input));
         const noteTags = note ? this.host.readTags(note) : [];
 
         // [ANCHOR-ALIASES] Читаем aliases заметки-якоря ДО построения концептов:
@@ -143,7 +146,7 @@ export class LibraryQueryIntake {
             // словарные слова, чтобы не отбросить их («непроходимость» —
             // item словаря). Раньше loadTranslationsFile звался ниже —
             // токены уже были обрезаны. Вызов идемпотентен (guard внутри).
-            await this.host.loadTranslationsFile();
+            await awaitSearch(qs.execution, () => this.host.loadTranslationsFile());
             queryTokens = this.tokenize(queryStr); // [F5 FIX] без extraTerms
             tokens = [...new Set([...queryTokens, ...(opts.extraTerms ?? [])])];
         } else {
@@ -203,13 +206,13 @@ export class LibraryQueryIntake {
             // qs); вычисление дёшево: структура/эхо/классификации уже посчитаны
             // волнами 2-3 внутри buildConcepts (концепты не меняются — §5.1).
             const roleTelemetrySink = createRoleTelemetrySink();
-            const rawConcepts = await buildConcepts(
+            const rawConcepts = await awaitSearch(qs.execution, () => buildConcepts(
                 queryStr,
                 this.host.aliasState,
                 this.host.classifierCache,
                 this.host.plugin,
                 { useVaultContext: true, useIntentResolver: true, roleTelemetry: roleTelemetrySink },
-            );
+            ));
             // [BODY-3 FIX] Drop concepts with empty terms — они отравляют coverage
             // (знаменатель остаётся, числитель всегда 0 для них) и не contribute
             // к search tokens. Случается при LLM alias generation failure (кириллица
@@ -297,6 +300,7 @@ export class LibraryQueryIntake {
                     });
                 }
             } catch {
+                qs.execution?.check();
                 qs.roleTelemetry = null;
             }
 
@@ -312,7 +316,7 @@ export class LibraryQueryIntake {
             if (qs.roleTelemetry && !opts.rescueRound) {
                 try {
                     this.host.recordMissReportEntry(queryStr, qs.roleTelemetry, qs.se);
-                } catch { /* no-op — деградация коллектора */ }
+                } catch { qs.execution?.check(); /* no-op — деградация коллектора */ }
             }
 
             // [ВОЛНА 18 / RELATIONS] Детект отношений запроса. РАСПОЛОЖЕН
@@ -382,6 +386,7 @@ export class LibraryQueryIntake {
                         });
                     }
                 } catch (e) {
+                    qs.execution?.check();
                     qs.queryRelation = null;
                     DebugLogger.lib?.warn?.('[Relation] detector failed, continuing without relation', {
                         error: e instanceof Error ? e.message : String(e),
@@ -437,6 +442,7 @@ export class LibraryQueryIntake {
                         });
                     }
                 } catch (e) {
+                    qs.execution?.check();
                     qs.articleIntent = false;
                     DebugLogger.lib?.warn?.('[Article] intent detector failed, continuing without article routine', {
                         error: e instanceof Error ? e.message : String(e),

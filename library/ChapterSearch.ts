@@ -1,3 +1,5 @@
+import { awaitSearch } from './SearchExecution';
+import type { SearchExecution } from './SearchExecution';
 import { checkConceptsCoverage, conceptPages, type Concept } from '../TextUtils';
 
 export interface ChapterRange { from: number; to: number; title?: string; verified?: boolean; evidenceTo?: number; }
@@ -43,8 +45,9 @@ interface PageMatch { pdfPath: string; transFilePath: string; page: number; perC
 /** Applied per file, before page/result caps. Never synthesizes page-level coverage. */
 export async function collectChapterMatches<T extends PageMatch>(
     matches: T[], required: readonly number[], driver: number | undefined,
-    resolve: ChapterResolver,
+    resolve: ChapterResolver, execution?: SearchExecution,
 ): Promise<T[]> {
+        execution?.check();
     const allPresent = (mask: readonly boolean[]) => required.length
         ? required.every(i => mask[i] === true) : mask.some(Boolean);
     const groups = new Map<string, { range: ChapterRange; anchor: T }>();
@@ -53,14 +56,20 @@ export async function collectChapterMatches<T extends PageMatch>(
         ? matches.filter(m => m.perConcept?.[driver]) : [...matches];
     anchors.sort((a, b) => b.score - a.score || a.page - b.page);
     for (const anchor of anchors) {
+        execution?.check();
+        if (execution?.needsYield()) await execution.yield();
+
         if ([...groups.values()].some(g => g.anchor.transFilePath === anchor.transFilePath
             && g.range.from <= anchor.page && anchor.page <= g.range.to)) continue;
         let range: ChapterRange | null = null;
-        try { range = await resolve(anchor.pdfPath, anchor.page); } catch { /* page fallback */ }
+        try { range = await awaitSearch(execution, () => resolve(anchor.pdfPath, anchor.page)); } catch { execution?.check(); /* page fallback */ }
         const bounds = chapterBounds(range, anchor.page);
         groups.set(`${anchor.transFilePath}:${bounds.from}:${bounds.to}`, { range: bounds, anchor });
     }
     for (const { range, anchor } of groups.values()) {
+        execution?.check();
+        if (execution?.needsYield()) await execution.yield();
+
         const inChapter = matches.filter(m => m.transFilePath === anchor.transFilePath
             && m.page >= range.from && m.page <= range.to);
         const mask = Array.from({ length: anchor.perConcept?.length ?? 0 }, (_, i) =>
@@ -70,6 +79,9 @@ export async function collectChapterMatches<T extends PageMatch>(
         const selected = [anchor];
         const covered = [...(anchor.perConcept ?? [])];
         for (const i of required) {
+            execution?.check();
+            if (execution?.needsYield()) await execution.yield();
+
             if (covered[i]) continue;
             const next = inChapter.filter(m => m.perConcept?.[i]).sort((a, b) =>
                 (b.perConcept?.filter((yes, j) => yes && !covered[j]).length ?? 0)
@@ -99,13 +111,17 @@ export async function collectChapterMatches<T extends PageMatch>(
 
 /** Rare-first expansion: inspect common-term candidates only inside driver chapters. */
 export async function chapterCandidatePages(
-    pdfPath: string, driverPages: Iterable<number>, candidatePages: Iterable<number>, resolve: ChapterResolver,
+    pdfPath: string, driverPages: Iterable<number>, candidatePages: Iterable<number>, resolve: ChapterResolver, execution?: SearchExecution,
 ): Promise<Set<number>> {
+        execution?.check();
     const ranges: ChapterRange[] = [];
     for (const page of driverPages) {
+        execution?.check();
+        if (execution?.needsYield()) await execution.yield();
+
         if (ranges.some(r => r.from <= page && page <= r.to)) continue;
         let range: ChapterRange | null = null;
-        try { range = await resolve(pdfPath, page); } catch { /* unknown boundaries: page only */ }
+        try { range = await awaitSearch(execution, () => resolve(pdfPath, page)); } catch { execution?.check(); /* unknown boundaries: page only */ }
         ranges.push(chapterBounds(range, page));
     }
     return new Set([...candidatePages].filter(p => ranges.some(r => r.from <= p && p <= r.to)));

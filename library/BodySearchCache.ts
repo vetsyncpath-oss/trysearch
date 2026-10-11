@@ -1,3 +1,4 @@
+import { awaitSearch, isSearchCancelled } from './SearchExecution';
 import { getTranslationDocumentStore, StaleTranslationDocumentError } from '../pdf/TranslationDocumentStore';
 import type { TranslationDocument } from '../pdf/TranslationDocumentStore';
 import { verifyConceptPageEvidence, type ConceptPageEvidence } from './ChapterSearch';
@@ -288,6 +289,7 @@ export interface BuildProgress {
  * Mirrors TranslationIndex.SearchOptions for backward compatibility.
  */
 export interface SearchOptions extends ChapterSearchOptions {
+    execution?: import('./SearchExecution').SearchExecution;
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -439,14 +441,16 @@ export class BodySearchCache {
     private rebuildInFlight: boolean = false;
 
     /** Body pages share the raw document and bounded view lifetime with PDF extraction. */
-    private async getPagesMapCached(path: string): Promise<Map<number, { ru: string; en: string }> | null> {
+    private async getPagesMapCached(path: string, execution?: import('./SearchExecution').SearchExecution): Promise<Map<number, { ru: string; en: string }> | null> {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) return null;
         const store = getTranslationDocumentStore(this.app);
         try {
-            const doc = await store.get(file);
-            return this.getDocumentPages(doc);
+            const doc = await store.get(file, execution?.signal);
+            execution?.check();
+            return await awaitSearch(execution, () => this.getDocumentPages(doc));
         } catch (error) {
+            if (isSearchCancelled(error)) throw error;
             if (error instanceof StaleTranslationDocumentError) return null;
             throw error;
         }
@@ -944,16 +948,18 @@ export class BodySearchCache {
     /** Verify indexed candidate pages against current text; stale reads are unverified. */
     public async getConceptPageEvidence(
         path: string, concepts: { terms: string[]; abbreviations?: string[] }[], from: number, to: number,
+        execution?: import('./SearchExecution').SearchExecution,
     ): Promise<ConceptPageEvidence> {
         const generation = this.cacheGen;
         const epoch = this.getFileEpoch(path);
-        const entry = await this.get(path);
+        const entry = await awaitSearch(execution, () => this.get(path));
+        execution?.check();
         // Empty postings do not prove absence in a dictionary-limited index.
         // Avoid parsing a whole book when there are no indexed candidates.
         if (!entry || !concepts.some(c => conceptPages(entry.termPages, c.terms, from, to).length > 0)) {
             return { verified: false, perConceptPages: concepts.map(() => []) };
         }
-        const pages = await this.getPagesMapCached(path);
+        const pages = await this.getPagesMapCached(path, execution);
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!entry || !pages || generation !== this.cacheGen || epoch !== this.getFileEpoch(path)
             || !(file instanceof TFile) || entry.mtime !== file.stat.mtime) {
@@ -1762,7 +1768,8 @@ export class BodySearchCache {
      */
     /** Compatibility API; orchestration uses the query-local batch metadata. */
     async searchInFiles(transPaths: string[], concepts: any[], opts: SearchOptions = {}): Promise<BodyMatch[]> {
-        return (await this.searchBatch(transPaths, concepts, opts)).matches;
+        opts.execution?.check();
+        return (await awaitSearch(opts.execution, () => this.searchBatch(transPaths, concepts, opts))).matches;
     }
 
     async searchBatch(
@@ -1770,7 +1777,8 @@ export class BodySearchCache {
         concepts: any[],
         opts: SearchOptions = {},
     ): Promise<BodySearchBatch> {
-        if (!this.cache) await this.load();
+        opts.execution?.check();
+        if (!this.cache) await awaitSearch(opts.execution, () => this.load());
 
         const maxResults = opts?.maxResults ?? 40;
         const chapterMode = opts.matchScope === 'chapter' && !!opts.resolveChapter && Array.isArray(opts.hardConceptIdx);
@@ -1815,12 +1823,13 @@ export class BodySearchCache {
             // (дёшево — in-memory/persisted записи; тяжёлое file I/O начинается
             // только в Phase B, и только для файлов с candidate pages).
             // Parallel: cache.get for each file
-            const entries = await Promise.all(
+            const entries = await awaitSearch(opts.execution, () => Promise.all(
                 transPaths.map(async (path) => {
                     try {
-                        const entry = await this.get(path);
+                        const entry = await awaitSearch(opts.execution, () => this.get(path));
                         return { path, entry };
                     } catch (e) {
+                        opts.execution?.check();
                         DebugLogger.cache?.warn?.('searchInFiles: cache.get failed', {
                             path: path.split('/').pop(),
                             error: e instanceof Error ? e.message : String(e),
@@ -1828,7 +1837,7 @@ export class BodySearchCache {
                         return { path, entry: null };
                     }
                 })
-            );
+            ));
 
             // Adaptive minConcepts: max(1, mainConceptsCount)
             // If query has 1 main concept → require at least 1 match.
@@ -1876,6 +1885,9 @@ export class BodySearchCache {
             // (параллельна concepts) — см. BodySearchBatch.conceptHitMask.
             const conceptHitGlobal: boolean[] = new Array(concepts.length).fill(false);
             for (const { path, entry } of entries) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (!entry) { filesNoEntry++; continue; }
 
                 // Skip files with empty pdfPath (broken frontmatter) —
@@ -1892,9 +1904,15 @@ export class BodySearchCache {
                 let addHits = 0;
                 let aliasHits = 0;
                 for (let ci = 0; ci < scoringConcepts.length; ci++) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     const concept = scoringConcepts[ci];
                     let conceptHit = false;
                     for (const alias of concept.terms) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         // [FIX P1-8 / OVERHAUL] foldYo на стороне лукапа:
                         // индекс сворачивает ё→е, запросы — нет (асимметрия
                         // «жёлочный»↔ключ «желчный»). Теперь обе стороны
@@ -1994,6 +2012,9 @@ export class BodySearchCache {
             let fileMatches: BodyMatch[] = [];
 
             for (const { path, entry } of scanList) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (!entry) continue;
 
                 // Collect candidate pages — pages containing at least 1 concept alias
@@ -2008,6 +2029,8 @@ export class BodySearchCache {
                 const aliasPagesOf = (conceptIdx: number): Set<number> => {
                     const out = new Set<number>();
                     for (const alias of scoringConcepts[conceptIdx].terms) {
+                        opts.execution?.check();
+
                         const aliasLower = foldYo(alias.toLowerCase());
                         if (aliasLower.length < 3) continue;
                         let pages = termPagesGet(entry.termPages, aliasLower);
@@ -2015,7 +2038,10 @@ export class BodySearchCache {
                             pages = phraseIntersectPages(
                                 entry.termPages, aliasLower.split(/\s+/), 1, Infinity, true);
                         }
-                        if (pages) for (const p of pages) out.add(p);
+                        if (pages) for (const p of pages) {
+                                       opts.execution?.check();
+                                       out.add(p);
+                                   }
                     }
                     return out;
                 };
@@ -2025,6 +2051,9 @@ export class BodySearchCache {
                     && hardIdxOpt.includes(driverIdxOpt) && !chapterMode) {
                     candidatePages = aliasPagesOf(driverIdxOpt);
                     for (const hi of hardIdxOpt) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         if (hi === driverIdxOpt) continue;
                         if (hi < 0 || hi >= scoringConcepts.length) continue;
                         const hp = aliasPagesOf(hi);
@@ -2034,7 +2063,13 @@ export class BodySearchCache {
                 } else {
                 candidatePages = new Set<number>();
                 for (const concept of scoringConcepts) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     for (const alias of concept.terms) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         // [FIX P1-8 / OVERHAUL] foldYo-паритет лукапа (см.
                         // aliasesSeen-фикс выше): ё-алиасы находят свёрнутые
                         // ключи termPages.
@@ -2056,7 +2091,11 @@ export class BodySearchCache {
                                 entry.termPages, aliasLower.split(/\s+/), 1, Infinity, true);
                         }
                         if (pages) {
-                            for (const p of pages) candidatePages.add(p);
+                            for (const p of pages) {
+                                opts.execution?.check();
+                                if (opts.execution?.needsYield()) await opts.execution.yield();
+                                candidatePages.add(p);
+                            }
                         }
                     }
                 }
@@ -2065,9 +2104,9 @@ export class BodySearchCache {
                 if (chapterMode && typeof driverIdxOpt === 'number'
                     && driverIdxOpt >= 0 && driverIdxOpt < scoringConcepts.length
                     && hardIdxOpt?.includes(driverIdxOpt)) {
-                    candidatePages = await chapterCandidatePages(
+                    candidatePages = await awaitSearch(opts.execution, () => chapterCandidatePages(
                         entry.pdfPath, aliasPagesOf(driverIdxOpt), candidatePages, opts.resolveChapter!,
-                    );
+                    opts.execution));
                 }
 
                 if (candidatePages.size === 0) continue;
@@ -2077,8 +2116,9 @@ export class BodySearchCache {
                 // поиски по тем же книгам больше не перечитывают файлы.
                 let pagesMap: Map<number, { ru: string; en: string }>;
                 try {
-                    pagesMap = (await this.getPagesMapCached(path))!;
+                    pagesMap = (await awaitSearch(opts.execution, () => this.getPagesMapCached(path)))!;
                 } catch (e) {
+                    opts.execution?.check();
                     DebugLogger.cache?.warn?.('searchInFiles: failed to read/parse file', {
                         path: path.split('/').pop(),
                         error: e instanceof Error ? e.message : String(e),
@@ -2101,6 +2141,9 @@ export class BodySearchCache {
 
                 // Scan candidate pages
                 for (const page of candidatePages) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     totalPagesScanned++;
 
                     const pageData = pagesMap.get(page);
@@ -2224,7 +2267,7 @@ export class BodySearchCache {
                 }
 
                 if (chapterMode) {
-                    fileMatches = await collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!);
+                    fileMatches = await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution));
                 }
 
                 // [Ф2b / Р7-1] Пер-файловый отбор: топ-30 страниц файла по

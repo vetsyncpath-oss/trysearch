@@ -33,7 +33,11 @@ import type { QueryRoleTelemetry } from '../concepts/RoleTelemetry';
 import type { QueryRelation } from '../concepts/QueryRelationDetector';
 import type { LibraryGatherOptions } from './LibraryRetrieverTypes';
 
+import type { SearchExecution } from './SearchExecution';
+
 export interface QueryState {
+    /** Shared original/parent/deferred lifecycle; omitted by legacy direct callers. */
+    execution?: SearchExecution;
     /** [Ф1 / V.6] Снапшот searchEngine на старте запроса. */
     se: ReturnType<typeof resolveSearchEngineSettings>;
     /** [PHASE 0 / G0] Активный трейс запроса (null — не собирается). */

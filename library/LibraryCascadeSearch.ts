@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 import { buildSearchPlanFromProvider, planMatchesConcepts } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryCascadeSearch.ts — каскадный поиск по Library Search API
@@ -55,6 +56,7 @@ export class LibraryCascadeSearch {
         plan?: import('./LibrarySearchPlanner').SearchPlan | null,
         retrievalMode: 'driver' | 'parent-union' = 'driver',
     ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+        opts.execution?.check();
         // Every caller (including parent and localisation rounds) owns a concept scope.
         if (!plan || !planMatchesConcepts(plan, concepts)) {
             plan = buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
@@ -129,13 +131,13 @@ export class LibraryCascadeSearch {
                 if (note && noteSearchTerms.length > 0 && concepts.length === 0) {
                     const phase1Terms = [...new Set([...noteSearchTerms, ...phase1SearchTerms])];
                     searchPath = `Phase1 searchLibrary(note, [${phase1Terms.join(', ')}])`;
-                    results = await api.searchLibrary(note, phase1Terms);
+                    results = await awaitSearch(opts.execution, () => api.searchLibrary(note, phase1Terms));
                 } else if (typeof api.searchByTerms === 'function') {
                     searchPath = `Phase1 searchByTerms([${phase1SearchTerms.join(', ')}])`;
-                    results = await api.searchByTerms(phase1SearchTerms);
+                    results = await awaitSearch(opts.execution, () => api.searchByTerms(phase1SearchTerms));
                 } else {
                     searchPath = `Phase1 searchLibrary(null, [], [${phase1SearchTerms.join(', ')}])`;
-                    results = await api.searchLibrary(null, [], phase1SearchTerms);
+                    results = await awaitSearch(opts.execution, () => api.searchLibrary(null, [], phase1SearchTerms));
                 }
             DebugLogger.lib?.debug?.('[V6] Phase 1 search complete', {
                 searchPath,
@@ -174,6 +176,7 @@ export class LibraryCascadeSearch {
                 return { results: [], searchPath, shouldReturn: true };
             }
         } catch (e) {
+            opts.execution?.check();
             // [KM-10 / P0-d / Спринт 1 §3.1] Сбой ИНФРАСТРУКТУРЫ (плагин-
             // провайдер недоступен / формат результата неожидан / таймаут) —
             // НЕ терминал: shouldReturn=false + searchFailed=true. Раньше
@@ -236,6 +239,7 @@ export class LibraryCascadeSearch {
         qs: QueryState, // состояние запроса
         trace?: TraceCollector | null, // трейс параметром (раунд родителей)
     ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+        qs.execution?.check();
         // Трейс: переданный параметром (раунд родителей: null в фоне,
         // qs.trace в синхронном пути) либо qs.trace основного конвейера.
         const tr = trace !== undefined ? trace : qs.trace;
@@ -243,7 +247,7 @@ export class LibraryCascadeSearch {
         const MIN_RESULTS_FOR_BROADENING = 5;
 
         // PASS 1: точный поиск
-        const pass1 = await this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver');
+        const pass1 = await awaitSearch(qs.execution, () => this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver'));
         tr?.pass('pass1'); // счётчик срабатываний пассов
         if (pass1.shouldReturn) return pass1;
         // [KM-10 / P0-d] Сбой плагина на PASS 1 — НЕ ретраим PASS 2 тем же
@@ -291,7 +295,7 @@ export class LibraryCascadeSearch {
                 ...opts,
                 forceSearchTerms: [...new Set([...forceTerms, ...anatomyTerms])],
             };
-            const pass2 = await this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, pass2Opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver');
+            const pass2 = await awaitSearch(qs.execution, () => this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, pass2Opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver'));
             tr?.pass('pass2'); // счётчик срабатываний пассов
             const pass2Results = pass2.results || [];
             merged = this.deduplicateResults([...merged, ...pass2Results]);

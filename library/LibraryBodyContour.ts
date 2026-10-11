@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
 import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
@@ -131,6 +132,7 @@ export class LibraryBodyContour {
         prevCursor: LibraryCursor,
         targetIndex: number,
     ): Promise<LibraryBundle> {
+        opts.execution?.check();
         const debug = DebugLogger.lib;
         const pageMaxChars = (opts as LibraryDeepOptions).pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
 
@@ -140,11 +142,12 @@ export class LibraryBodyContour {
         try {
             const file = this.host.app.vault.getAbstractFileByPath(target.outlinePath);
             if (file instanceof TFile) {
-                const content = await this.host.app.vault.cachedRead(file);
+                const content = await awaitSearch(opts.execution, () => this.host.app.vault.cachedRead(file));
                 // Извлекаем секцию под target.heading
                 noteText = this.host.chapterMap.extractSectionFromOutline(content, target.heading, target.headingRaw || '');
             }
         } catch (e) {
+            opts.execution?.check();
             debug?.warn?.('useOutlineNoteAsFallback: failed to read outline', { error: e, path: notePath });
         }
 
@@ -298,12 +301,13 @@ export class LibraryBodyContour {
         qs: QueryState, // [Э3.1] состояние запроса
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
     ): Promise<LibraryBundle | null> {
+        qs.execution?.check();
         if (concepts.length === 0) return null;
         if (opts.forceLibraryMode === true) {
             DebugLogger.lib?.info?.('tryBodyFallback: skipped (forceLibraryMode)');
             return null;
         }
-        const bodyMatches = await this.acquireBodyMatches(concepts, opts, qs, domainScope);
+        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope));
         if (bodyMatches.length === 0) return null;
 
         // [W-5 / B-9 / Э1.7] Единое условие для бандла и курсора (пустой
@@ -315,8 +319,8 @@ export class LibraryBodyContour {
         // cursor.searchPath === 'domain').
         const cursorSearchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0
             ? 'domain' as const : 'body' as const;
-        return await this.gatherDeepFromBodyMatches(
-            bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath);
+        return await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
+            bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath));
     }
 
     /**
@@ -334,6 +338,7 @@ export class LibraryBodyContour {
         qs: QueryState, // [Э3.1] состояние запроса
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
     ): Promise<BodyMatch[]> {
+        qs.execution?.check();
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
         // [DS-2 FIX] Raise minConcepts for multi-concept queries (≥3 concepts).
         // For 4-concept "алопеция, папулы, зуд, собака": minConcepts=2 → pages
@@ -366,6 +371,7 @@ export class LibraryBodyContour {
                     ? Math.max(1, Math.ceil(concepts.length * 0.5))
                     : 1));
         const bodySearchOpts: any = {
+            execution: qs.execution,
             maxResults: maxHits * 5,
             minConcepts,
             // [P0-b / §10.3 стадии 4–5] full-AND v2 + драйверные кандидаты.
@@ -383,7 +389,7 @@ export class LibraryBodyContour {
             bodySearchOpts.resolveChapter = async (pdfPath: string, page: number): Promise<ChapterRange | null> => {
                 const known = ranges.get(pdfPath)?.find(r => r.from <= page && page <= r.to);
                 if (known) return known;
-                const outline = await this.host.chapterMap.resolveConcentrationChapterForPdfPage(pdfPath, page);
+                const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveConcentrationChapterForPdfPage(pdfPath, page));
                 if (!outline || outline.evidenceTo == null) return null;
                 const range = { from: outline.chapterFrom, to: outline.evidenceTo, title: outline.chapterTitle };
                 if (!Number.isInteger(range.from) || !Number.isInteger(range.to)
@@ -440,13 +446,22 @@ export class LibraryBodyContour {
                         // НЕ ограничивают пересечение (верифицируется текстом
                         // стадий 4–5); иначе опечатка обнуляла бы F ложно.
                         for (const p of plan!.R_hard) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             if (p.unindexed) continue;
                             const c = p.concept;
                             let filesOfConcept: Set<string> | null = null;
                             for (const term of c.terms) {
+                                qs.execution?.check();
+                                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                 const tl = term.toLowerCase();
                                 if (tl.length < 3) continue;
                                 for (const f of bodySearchCache.filesWithTerm(tl) as string[]) {
+                                    qs.execution?.check();
+                                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                     if (filesOfConcept === null) filesOfConcept = new Set();
                                     filesOfConcept.add(f);
                                 }
@@ -467,10 +482,10 @@ export class LibraryBodyContour {
                             qs.trace?.funnel?.({ filesDroppedByPreAnd: before - preAnd.length });
                             transPaths = preAnd;
                         }
-                    } catch { /* pre-AND не имеет права ломать body-поиск */ }
+                    } catch { qs.execution?.check(); /* pre-AND не имеет права ломать body-поиск */ }
                 }
                 if (transPaths.length > 0) {
-                    const batch = await bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts);
+                    const batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
                     bodyMatches = batch.matches;
                     DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
                         filesScanned: transPaths.length,
@@ -503,7 +518,7 @@ export class LibraryBodyContour {
                         // требовала minConcepts из подмножества длиной меньше
                         // порога → пусто всегда).
                         const minConceptsPartial = Math.min(minConcepts, uncovered.length);
-                        const partialMatches = await this.host.translationIndex.findRareTerms(
+                        const partialMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(
                             uncovered, {
                                 ...bodySearchOpts,
                                 minConcepts: minConceptsPartial,
@@ -512,7 +527,7 @@ export class LibraryBodyContour {
                                 // страницы не проходят, E5 закрыт).
                                 verifyConcepts: concepts,
                                 verifyMinConcepts: minConcepts,
-                            });
+                            }));
                         if (partialMatches.length > 0) {
                             const seen = new Set(bodyMatches.map((m: BodyMatch) =>
                                 `${m.transFilePath}:${m.page}`));
@@ -527,6 +542,9 @@ export class LibraryBodyContour {
                             // полного набора — протечка E5 закрыта и там).
                             let rejectedByMergeGate = 0;
                             for (const m of partialMatches) {
+                                qs.execution?.check();
+                                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                 const key = `${m.transFilePath}:${m.page}`;
                                 if (seen.has(key)) continue;
                                 const fullCoverage = {
@@ -586,11 +604,11 @@ export class LibraryBodyContour {
                         qs.bodyCacheAliasDiag = batch.aliasDiagnostics;
                         if (qs.se.bodyLinearFallbackEnabled !== false) {
                             const tLinear = Date.now();
-                            bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+                            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                             // Кеш ВКЛЮЧЁН и searchInFiles отработал — emergency-IDF
                             // законен (статистика кеша доступна; паритет с веткой
                             // transPaths-пусто выше).
-                            await this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs);
+                            await awaitSearch(qs.execution, () => this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs));
                             DebugLogger.lib?.info?.('[Body] cache engine 0 hits → linear stem-fallback', {
                                 concepts: concepts.length,
                                 matched: bodyMatches.length,
@@ -601,19 +619,20 @@ export class LibraryBodyContour {
                     }
                 } else {
                     // transPaths пуст (translation plugin не загружен?) — fallback
-                    bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+                    bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                     // [Э5.11 / U-7] Кеш ВКЛЮЧЁН (useCache=true) — emergency-IDF
                     // законен: статистика кеша доступна.
-                    await this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs);
+                    await awaitSearch(qs.execution, () => this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs));
                 }
             } catch (e) {
+                qs.execution?.check();
                 DebugLogger.lib?.warn?.('tryBodyFallback: BodySearchCache failed, falling back to TranslationIndex', {
                     error: e instanceof Error ? e.message : String(e),
                 });
-                bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+                bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                 // [Э5.11 / U-7] Кеш ВКЛЮЧЁН, но searchInFiles упал — emergency-IDF
                 // на доступной статистике (get мог сработать для отдельных файлов).
-                await this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs);
+                await awaitSearch(qs.execution, () => this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs));
             }
         } else {
             // Cache disabled or not available — use TranslationIndex.
@@ -623,7 +642,7 @@ export class LibraryBodyContour {
             // кеш (устаревшая статистика + скрытый I/O). Теперь: флаг выключен →
             // скоринг линейного движка дословный, без IDF-переоценки.
             // (Кеш включён, но отказал — emergency-IDF выполняется в catch выше.)
-            bodyMatches = await this.host.translationIndex.findRareTerms(concepts, bodySearchOpts);
+            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
         }
 
         // [ВОЛНА 10 / DOMAIN-R2] Пустой гейт принадлежит вызывающим:
@@ -646,7 +665,7 @@ export class LibraryBodyContour {
             const domains = this.host.intake.queryDomains(qs, concepts);
             if (domains.length > 0) {
                 try {
-                    const domainPdfBasenames = await this.host.extendedPass.collectDomainPdfBasenames(domains);
+                    const domainPdfBasenames = await awaitSearch(qs.execution, () => this.host.extendedPass.collectDomainPdfBasenames(domains));
                     if (domainPdfBasenames.size > 0) {
                         let boosted = 0;
                         let noPdfPath = 0;
@@ -654,6 +673,9 @@ export class LibraryBodyContour {
                             file: this.host.noteName(m.transFilePath), page: m.page, score: Math.round(m.score * 100) / 100,
                         }));
                         for (const m of bodyMatches) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             // Basename PDF мэтча (из frontmatter translations-файла);
                             // пустой pdfPath (нет frontmatter) — буст не назначаем.
                             const rawBase = (m.pdfPath || '').split('/').pop() ?? '';
@@ -682,6 +704,7 @@ export class LibraryBodyContour {
                         qs.trace?.funnel({ domainBoostedMatches: boosted });
                     }
                 } catch (e) {
+                    qs.execution?.check();
                     DebugLogger.lib?.debug?.('[Ф4] domain-буст error (non-fatal)', {
                         error: e instanceof Error ? e.message : String(e),
                     });
@@ -711,13 +734,15 @@ export class LibraryBodyContour {
         qs: QueryState, // [Э3.1] состояние запроса
         scopeTransPaths: string[],
     ): Promise<ShelfEntry[]> {
+        qs.execution?.check();
         if (concepts.length === 0) return [];
         if (opts.forceLibraryMode === true) return [];
         if (!scopeTransPaths || scopeTransPaths.length === 0) return [];
-        const bodyMatches = await this.acquireBodyMatches(concepts, opts, qs, { scopeFiles: scopeTransPaths });
+        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, { scopeFiles: scopeTransPaths }));
         if (bodyMatches.length === 0) return [];
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
-        const { shelf } = await this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
+        const { shelf } = await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
+                execution: qs.execution,
             reverseLookupLimit: maxHits * 5,
             kindWarmup: qs.se.kindAwareCollection === true,
             // [Ф2b / Р3-1] Фоновой доменный раунд ранжируется той же
@@ -725,7 +750,7 @@ export class LibraryBodyContour {
             concentrationMode: qs.se.deepSearchConcentrationMode === true,
             // [KS-4 / P0-d] база капа полки фоновой доменной партии.
             maxHits,
-        });
+        }));
         return shelf;
     }
 
@@ -752,6 +777,7 @@ export class LibraryBodyContour {
         qs: QueryState, // [Э3.1] состояние запроса
         searchPath: 'body' | 'domain' = 'body', // [W-5 / B-9 / Э1.7] метка режима в курсор
     ): Promise<LibraryBundle> {
+        qs.execution?.check();
         // [REFACTOR LR-2] Decomposed into 3 sub-methods.
         if (bodyMatches.length === 0) return bundle;
 
@@ -762,7 +788,8 @@ export class LibraryBodyContour {
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
         const { shelf, top, topOutline, topHeading, topHeadingForExtraction,
                 topBookName, topOutlinePath } =
-            await this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
+            await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
+                execution: qs.execution,
                 reverseLookupLimit: maxHits * 5,
                 kindWarmup: qs.se.kindAwareCollection === true,
                 trace: qs.trace ?? null, // [W1 / SPECIES-BY-NAME] счётчик speciesPenaltyByName
@@ -771,7 +798,7 @@ export class LibraryBodyContour {
                 concentrationMode: qs.se.deepSearchConcentrationMode === true,
                 // [KS-4 / P0-d] база капа полки основного body-пути.
                 maxHits,
-            });
+            }));
 
         // [Ф2 / III.3.5 — C5-гэп] preResolveShelfTranslations для body-полки:
         // до Ф2 вызывался ТОЛЬКО из deep-резолва — записи body-полки оставались
@@ -779,7 +806,7 @@ export class LibraryBodyContour {
         // Fast-path в preResolve (pageCount>0 → true) делает это дёшево: у body-
         // записей pageCount=1. Флаг OFF → не вызываем (базовое поведение).
         if (qs.se.kindAwareCollection === true) {
-            await this.host.shelfAssembly.preResolveShelfTranslations(shelf);
+            await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(shelf));
         }
 
         // Sub-step 2: Fetch page text (handles pdfHelper unavailable + PDF not found).
@@ -787,10 +814,10 @@ export class LibraryBodyContour {
         // параметром: раньше метод затирал метку бандла хардкодом 'body' — в
         // domain-режиме бандл-бейдж лгал («body»), а курсор говорил правду
         // («domain»). Теперь единый источник истины — параметр режима.
-        const pageResult = await this.bodyFetchPage(
+        const pageResult = await awaitSearch(qs.execution, () => this.bodyFetchPage(
             top, topOutline, topHeading, topHeadingForExtraction,
             topBookName, topOutlinePath, opts, bundle, qs, searchPath,
-        );
+        ));
 
         this.appendChapterSupport(bundle, top.chapterEvidence, {
             bookName: topBookName, outlinePath: topOutlinePath, heading: topHeading, pdfLinktext: top.pdfPath,
@@ -836,17 +863,24 @@ export class LibraryBodyContour {
         bodySearchCache: BodySearchCache | undefined,
         qs: QueryState,
     ): Promise<void> {
+        qs.execution?.check();
         if (qs.se.perConceptEvidence !== true || bodyMatches.length === 0) return;
         try {
             let reranked = 0;
             for (const m of bodyMatches) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const entry = bodySearchCache && typeof (bodySearchCache as any).get === 'function'
-                    ? await (bodySearchCache as any).get(m.transFilePath) : null;
+                    ? await awaitSearch(qs.execution, () => (bodySearchCache as any).get(m.transFilePath)) : null;
                 const termPages = entry?.termPages as Map<string, number[]> | undefined;
                 const N: number = entry?.pagesCount ?? 0;
                 if (!termPages || N === 0) continue;
                 let idfSum = 0;
                 for (const c of concepts) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     // [FIX P3-29 = M3.5 / OVERHAUL] DF берётся по объединению
                     // страниц ВСЕХ алиасов ≥3 симв. (той же семантикой живёт
                     // computeBM25), а не по первому алиасу концепта: первый
@@ -856,6 +890,9 @@ export class LibraryBodyContour {
                     const dfPages = new Set<number>();
                     let dfObserved = false;
                     for (const alias of c.terms) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         const aliasLower = foldYo(alias.toLowerCase());
                         if (aliasLower.length < 3) continue;
                         const words = aliasLower.split(/\s+/).filter(w => w.length >= 3);
@@ -864,7 +901,11 @@ export class LibraryBodyContour {
                             : phraseIntersectPages(termPages, words, 1, Infinity);
                         if (pages && pages.length > 0) {
                             dfObserved = true;
-                            for (const p of pages) dfPages.add(p);
+                            for (const p of pages) {
+                                qs.execution?.check();
+                                if (qs.execution?.needsYield()) await qs.execution.yield();
+                                dfPages.add(p);
+                            }
                         }
                     }
                     if (!dfObserved) continue;
@@ -882,6 +923,7 @@ export class LibraryBodyContour {
                 });
             }
         } catch (e) {
+            qs.execution?.check();
             DebugLogger.lib?.debug?.('[Ф6] emergency IDF-rerank failed (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -931,6 +973,7 @@ export class LibraryBodyContour {
         scoreTokens: string[],
         concepts: Concept[] = [],
         opts: {
+            execution?: import('./SearchExecution').SearchExecution;
             reverseLookupLimit?: number;
             kindWarmup?: boolean;
             /** [W1 / SPECIES-BY-NAME] Трейс вызывающего (qs.trace) — счётчик
@@ -953,6 +996,7 @@ export class LibraryBodyContour {
         topBookName: string;
         topOutlinePath: string;
     }> {
+        opts.execution?.check();
         // [Э5.11 / B-5 — 2026-09-20] Лимит outline-резолва — из maxResults
         // движка (maxHits×5), а не хардкод 50: при maxHits>10 записи за 50-й
         // оставались постраничными (без глав). Минимум 50 — не сужать
@@ -965,18 +1009,18 @@ export class LibraryBodyContour {
             ? bodyMatches.length
             : Math.max(50, opts.reverseLookupLimit ?? 50);
         const outlines: (OutlineMatch | null)[] = new Array(bodyMatches.length).fill(null);
-        await Promise.all(
+        await awaitSearch(opts.execution, () => Promise.all(
             bodyMatches.slice(0, REVERSE_LOOKUP_LIMIT).map(async (m, i) => {
                 try {
                     // [Ф2b / Р4-2] Концентрационный резолв: границы L-секции +
                     // заголовок окна [L, L+2] (resolvedTopic) + chapterTitle.
                     // Легаси-резолв — ближайшая пилюля любого уровня.
                     outlines[i] = concentrationMode || m.chapterEvidence
-                        ? await this.host.chapterMap.resolveConcentrationChapterForPdfPage(m.pdfPath, m.page)
-                        : await this.host.chapterMap.resolveOutlineChapterForPdfPage(m.pdfPath, m.page);
-                } catch { /* outlines[i] stays null */ }
+                        ? await awaitSearch(opts.execution, () => this.host.chapterMap.resolveConcentrationChapterForPdfPage(m.pdfPath, m.page))
+                        : await awaitSearch(opts.execution, () => this.host.chapterMap.resolveOutlineChapterForPdfPage(m.pdfPath, m.page));
+                } catch { opts.execution?.check(); /* outlines[i] stays null */ }
             })
-        );
+        ));
 
         // Пары (мэтч × outline × heading) — единая точка для Э5.7/Э5.6.
         // [Ф2b] chapterTitle — подзаголовок записи (объемлющая L-пилюля);
@@ -1013,6 +1057,9 @@ export class LibraryBodyContour {
             // BodyMatch есть всегда (frontmatter translations-файла).
             let byName = 0;
             for (const p of pairs) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 const pdfBase = String(p.m.pdfPath ?? '').split('/').pop() ?? '';
                 const r = computeSpeciesMismatchPenalty(p.heading, concepts, {
                     noteName: pdfBase,
@@ -1039,10 +1086,10 @@ export class LibraryBodyContour {
         // (базовое поведение: kind детектируется пост-поиском в deep-резолвах).
         if (opts.kindWarmup === true && pairs.length > 0) {
             const uniquePaths = [...new Set(pairs.map(p => p.outline?.outlinePath ?? p.m.transFilePath))];
-            await Promise.all(uniquePaths.map(async p => {
-                try { await this.host.resolveFileKindCached(p, null, 0); }
-                catch { /* kind не имеет права ломать body-полку */ }
-            }));
+            await awaitSearch(opts.execution, () => Promise.all(uniquePaths.map(async p => {
+                try { await awaitSearch(opts.execution, () => this.host.resolveFileKindCached(p, null, 0)); }
+                catch { opts.execution?.check(); /* kind не имеет права ломать body-полку */ }
+            })));
         }
 
         const topPair = pairs[0];
@@ -1084,8 +1131,11 @@ export class LibraryBodyContour {
             // kindCache (прогрев kindWarmup выше, флаг kindAwareCollection
             // default ON) либо число страниц ≤ PSEUDO_CHAPTER_MAX_PAGES
             // (availPagesCount из kindCache / termPages кеша body-поиска).
-            const pseudoAllowed = await this.resolvePseudoChapterFiles(pairs);
+            const pseudoAllowed = await awaitSearch(opts.execution, () => this.resolvePseudoChapterFiles(pairs));
             for (const p of pairs) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (p.outline) continue;
                 if (pseudoAllowed.get(p.m.transFilePath) !== true) continue;
                 const cur = pseudoRanges.get(p.m.transFilePath);
@@ -1201,6 +1251,9 @@ export class LibraryBodyContour {
         }
         const finalShelf = dedupedShelf;
         for (const entry of finalShelf) {
+            opts.execution?.check();
+            if (opts.execution?.needsYield()) await opts.execution.yield();
+
             if (entry.chapterEvidence) entry.pageHits = entry.chapterEvidence.matchedPageCount;
         }
 
@@ -1235,6 +1288,9 @@ export class LibraryBodyContour {
                 if (bsc && typeof bsc.trimPagesLru === 'function') {
                     const keep = new Set<string>();
                     for (const e of finalShelf) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         if (e.transFilePath) keep.add(e.transFilePath);
                     }
                     const evicted = bsc.trimPagesLru(keep);
@@ -1242,7 +1298,7 @@ export class LibraryBodyContour {
                         opts.trace?.pass?.('pagesLruTrimmed', evicted);
                     }
                 }
-            } catch { /* телеметрический вызов — не имеет права ломать полку */ }
+            } catch { opts.execution?.check(); /* телеметрический вызов — не имеет права ломать полку */ }
         }
 
         // ── [Ф2b / §4-8] G-АГРЕГАТ И ТОП-ГЛАВА КОНЦЕНТРАЦИОННОГО РЕЖИМА ────
@@ -1259,16 +1315,22 @@ export class LibraryBodyContour {
             const refsByFile = new Map<string, Set<number>>();
             const bsc = (this.host.plugin as any).bodySearchCache;
             for (const e of finalShelf) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (!e.transFilePath || refsByFile.has(e.transFilePath)) continue;
                 try {
                     const entry = bsc && typeof bsc.get === 'function'
-                        ? await bsc.get(e.transFilePath) : null;
+                        ? await awaitSearch(opts.execution, () => bsc.get(e.transFilePath)) : null;
                     const refs = (entry as any)?.pageFlags?.references;
                     refsByFile.set(e.transFilePath,
                         Array.isArray(refs) ? new Set(refs) : new Set<number>());
-                } catch { refsByFile.set(e.transFilePath, new Set<number>()); }
+                } catch { opts.execution?.check(); refsByFile.set(e.transFilePath, new Set<number>()); }
             }
             for (const e of finalShelf) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (e.cdScore !== undefined) {
                     e.score = domainAdjustedConcentration(chapterAggregateG(e.cdScore, e.chapterEvidence?.coPageCount ?? e.pageHits ?? 1), e.domainPriority);
                     e.chapterScore = e.score; // payload-диагностика (§4-контракт)
@@ -1287,6 +1349,9 @@ export class LibraryBodyContour {
             });
             // Позиционные флаги — по НОВЫМ индексам (паритет дедупа).
             for (let i = 0; i < finalShelf.length; i++) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 finalShelf[i].visited = i === 0;
                 finalShelf[i].currentPage = i === 0 ? finalShelf[i].page : undefined;
                 finalShelf[i].isTopMatch = i < 3;
@@ -1344,7 +1409,11 @@ export class LibraryBodyContour {
             const casMax = Math.max(...casEntries.map(e => e.score));
             if (linMax > 0 && casMax > 0 && linMax > casMax * 0.99) {
                 const scale = (casMax * 0.99) / linMax;
-                for (const e of linEntries) e.score = e.score * scale;
+                for (const e of linEntries) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+                    e.score = e.score * scale;
+                }
             }
         }
         // [KM-14 / P0-d] Телеметрия: доля линейных записей в топ-полке —
@@ -1381,6 +1450,7 @@ export class LibraryBodyContour {
         qs: QueryState, // [Э3.1] состояние запроса
         searchPath: 'body' | 'domain' = 'body', // [FIX P2-15 / OVERHAUL] метка режима — больше не хардкод
     ): Promise<{ pageText: string | null; pdfFile: TFile | null; transFile: TFile | null; allPages: number[] }> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         const maxChars = opts.deep?.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
 
@@ -1393,15 +1463,15 @@ export class LibraryBodyContour {
                 pdfPath: top.pdfPath,
             }, qs);
             // [BUGFIX TLR-6] Fixed missing await.
-            const allPages = await (async () => {
+            const allPages = await awaitSearch(qs.execution, () => (async () => {
                 const pdfF = this.host.resolvePdfFileCached(top.pdfPath, top.transFilePath);
                 if (!(pdfF instanceof TFile)) return [top.page];
-                const transF = await this.host.pdfHelper.findTranslationFile(pdfF);
+                const transF = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfF, qs.execution));
                 if (!transF) return [top.page];
                 // [FIX-0.4] getAvailablePages is now async (content fallback awaits cachedRead).
-                const ap = await this.host.pdfHelper.getAvailablePages(transF);
+                const ap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transF, qs.execution));
                 return ap.length > 0 ? ap : [top.page];
-            })();
+            })());
             return { pageText: null, pdfFile: null, transFile: null, allPages };
         }
 
@@ -1416,7 +1486,7 @@ export class LibraryBodyContour {
             return { pageText: null, pdfFile: null, transFile: null, allPages: [top.page] };
         }
 
-        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
         if (!transFile) {
             debug.warn('bodyFetchPage: transFile not found');
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
@@ -1427,7 +1497,7 @@ export class LibraryBodyContour {
             return { pageText: null, pdfFile, transFile: null, allPages: [top.page] };
         }
 
-        const pageText = await this.host.pdfHelper.getTranslationForPage(transFile, top.page, pdfFile, topHeadingForExtraction);
+        const pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(transFile, top.page, pdfFile, topHeadingForExtraction, undefined, qs.execution));
         if (!pageText) {
             debug.warn('bodyFetchPage: pageText empty', { page: top.page });
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
@@ -1439,10 +1509,10 @@ export class LibraryBodyContour {
         }
 
         // [FIX-0.4] getAvailablePages is now async; convert IIFE to async.
-        const allPages = await (async () => {
-            const ap = await this.host.pdfHelper.getAvailablePages(transFile);
+        const allPages = await awaitSearch(qs.execution, () => (async () => {
+            const ap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile, qs.execution));
             return ap.length > 0 ? ap : [top.page];
-        })();
+        })());
 
         const clippedText = this.host.clip(pageText, maxChars);
         const finalText = `${top.snippet}\n\n[Полная страница стр. ${top.page}]\n${clippedText}`;
@@ -1508,6 +1578,7 @@ export class LibraryBodyContour {
         concepts: Concept[] = [],
         searchPath: 'body' | 'domain' = 'body', // [W-5 / B-9 / Э1.7] domain-метка из executeDomainScopedBodySearch
     ): LibraryBundle {
+        opts.execution?.check();
         const debug = DebugLogger.lib;
 
         // [Phase 3.2 / B8 FIX] Populate mainConcept / additionalConcepts / secondaryWords
@@ -1597,6 +1668,7 @@ export class LibraryBodyContour {
         opts: LibraryDeepOptions = {},
         qs: QueryState = this.host.newQueryState(), // [Э3.1] отдельный вход из UI: свежее состояние
     ): Promise<LibraryBundle> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         const bundle: LibraryBundle = { note: null, hits: [], source: 'none', cursor };
 
@@ -1646,7 +1718,7 @@ export class LibraryBodyContour {
             return bundle;
         }
 
-        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
         if (!transFile) {
             debug.warn('gatherBodySwitchToIndex: transFile not found');
             // [C-19 FIX] Set navStatus для UI badge.
@@ -1656,9 +1728,9 @@ export class LibraryBodyContour {
 
         // [PDF-FIX-6] Передаём target.heading для semantic extraction.
         // [PHASE 2.4] headingForExtraction отбрасывает fake body-match heading.
-        const pageText = await this.host.pdfHelper.getTranslationForPage(
+        const pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
             transFile, target.page, pdfFile, this.host.headingForExtraction(target.heading),
-        );
+         undefined, qs.execution));
         if (!pageText) {
             debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page });
             // [C-19 FIX] Set navStatus + fallback hit (как bodyFetchPage).
@@ -1735,8 +1807,8 @@ export class LibraryBodyContour {
             // окно главы записи ([pageFrom..pageTo] ∩ avail, паритет
             // gatherBodyChapterSwitch); hasMoreInBook остаётся по страницам
             // КНИГИ — Continue за главу работает (bookPages в stepLoadPage).
-            ...(await (async () => {
-                const ap = await this.host.pdfHelper.getAvailablePages(transFile);
+            ...(await awaitSearch(qs.execution, () => (async () => {
+                const ap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile, qs.execution));
                 const pages = ap.length > 0 ? ap : [target.page];
                 const inChapter = pages.filter(
                     p => p >= switchChapterFrom && p <= switchChapterTo,
@@ -1745,7 +1817,7 @@ export class LibraryBodyContour {
                     availablePages: inChapter.length > 0 ? inChapter : [target.page],
                     hasMoreInBook: ap.some(p => p > (target.pageTo ?? target.page)),
                 };
-            })()),
+            })())),
             chapterFrom: switchChapterFrom,
             chapterTo: switchChapterTo,
             heading: target.heading,

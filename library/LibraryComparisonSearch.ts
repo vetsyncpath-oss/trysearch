@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryComparisonSearch.ts — [ВОЛНА 18-d / COMPARISON-ROUNDS] Обособленный
 //  пайплайн сравнения: «разница между X и Y» → ДВА почти параллельных раунда
@@ -96,6 +97,7 @@ export class LibraryComparisonSearch {
         qs: QueryState,
         ctx: ComparisonRoundCtx,
     ): Promise<LibraryBundle | null> {
+        qs.execution?.check();
         const rel = qs.queryRelation ?? null;
         if (!rel || rel.kind !== 'comparison') return null;        // не сравнение
         if (qs.se.relationComparisonRounds !== true) return null;  // kill-switch
@@ -138,7 +140,7 @@ export class LibraryComparisonSearch {
         // «Почти параллельные» раунды: Promise.all — I/O поиска/чтений
         // интерливится; Map-кешы контентно-ключевые, однопоточный цикл
         // событий → гонок нет (прецедент: перекрывающиеся gather() R-4/R-5).
-        const [bundleA, bundleB] = await Promise.all([
+        const [bundleA, bundleB] = await awaitSearch(qs.execution, () => Promise.all([
             this.runRound(input, opts, qsA, ctx, {
                 label: 'A', concept: aConcept, other: bConcept,
                 concepts: [aConcept, ...shared],
@@ -147,7 +149,7 @@ export class LibraryComparisonSearch {
                 label: 'B', concept: bConcept, other: aConcept,
                 concepts: [bConcept, ...shared],
             }),
-        ]);
+        ]));
 
         const merged = this.mergeRoundBundles(rel, qs, bundleA, bundleB);
         // Сравнение уже сделало ДВА раунда — отложенный третий (HOTFIX-11)
@@ -184,6 +186,7 @@ export class LibraryComparisonSearch {
         ctx: ComparisonRoundCtx,
         round: RoundSpec,
     ): Promise<LibraryBundle> {
+        qs.execution?.check();
         const bundle: LibraryBundle = { note: ctx.note, hits: [], source: 'none', alternatives: [] };
         // Скоуп скор-токенов: термы/алиасы/синонимы ДРУГОГО участника
         // исключены — глава этого участника не штрафуется за отсутствие
@@ -193,10 +196,10 @@ export class LibraryComparisonSearch {
 
         // [S2] Multi-pass поиск с концептами ТОЛЬКО этого участника:
         // Phase-1 OR идёт по термам участника (+ shared-фильтры).
-        const { results, shouldReturn } = await this.host.cascade.executeMultiPassSearch(
+        const { results, shouldReturn } = await awaitSearch(qs.execution, () => this.host.cascade.executeMultiPassSearch(
             ctx.api, ctx.note, ctx.tokens, ctx.noteAliases, ctx.noteSearchTerms,
             opts, round.concepts, input, qs,
-        );
+        ));
         if (shouldReturn) return bundle;
 
         // Честный пустой раунд: zero-results fallback-цепочка gatherInner
@@ -214,14 +217,14 @@ export class LibraryComparisonSearch {
 
         // [S1→S4] Кандидаты + фильтры: coverage/штрафы меряют ТОЛЬКО термами
         // этого раунда (перекрёстных штрафов больше нет).
-        const candidates = await this.host.collector.collectCandidates(
+        const candidates = await awaitSearch(qs.execution, () => this.host.collector.collectCandidates(
             results, scoreTokens, ctx.noteTags, round.concepts, ctx.wBook,
             opts.forceLibraryMode === true, qs,
-        );
+        ));
         const { candidates: filtered, fallbackBundle } =
-            await this.host.collector.filterAndFallbackCandidates(
+            await awaitSearch(qs.execution, () => this.host.collector.filterAndFallbackCandidates(
                 candidates, round.concepts, opts, bundle, scoreTokens, qs,
-            );
+            ));
         if (fallbackBundle) {
             DebugLogger.lib?.info?.('[Relation] cmp: round used body fallback', {
                 round: round.label,
@@ -239,16 +242,16 @@ export class LibraryComparisonSearch {
 
         // [S5/S6] Deep-контур или полка — как в gatherInner, со скоупом раунда.
         if (opts.deepMode) {
-            return await this.host.deep.gatherDeep(
+            return await awaitSearch(qs.execution, () => this.host.deep.gatherDeep(
                 input, opts, filtered, scoreTokens, ctx.noteTags, bundle, round.concepts, qs,
-            );
+            ));
         }
         const { selected, unselected } = this.host.shelfAssembly.groupAndSelectByBook(
             filtered, opts, ctx.maxHits, qs,
         );
-        await this.host.shelfAssembly.resolvePdfAndAlternatives(
+        await awaitSearch(qs.execution, () => this.host.shelfAssembly.resolvePdfAndAlternatives(
             selected, unselected, ctx.resolvePdf, scoreTokens, bundle,
-        );
+        ));
         if (bundle.hits.length > 0) {
             bundle.source = 'library';
             if (!bundle.searchPath) bundle.searchPath = 'library';
@@ -284,6 +287,7 @@ export class LibraryComparisonSearch {
         bundleA: LibraryBundle,
         bundleB: LibraryBundle,
     ): LibraryBundle | null {
+        qs.execution?.check();
         const hitA = bundleA.hits[0] ?? null;
         const hitB = bundleB.hits[0] ?? null;
 

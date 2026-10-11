@@ -1,3 +1,4 @@
+import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyOriginalBody } from './OriginalBodyEvidence';
 import { chapterBounds } from './ChapterSearch';
 import { checkConceptsCoverage } from '../TextUtils';
@@ -129,6 +130,7 @@ export class LibraryExtendedPass {
         scoreTokens: string[],
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<LibraryBundle | null> {
+        qs.execution?.check();
         const domains = this.host.intake.detectDomainsFromConcepts(concepts);
         if (domains.length === 0) return null;
 
@@ -137,7 +139,7 @@ export class LibraryExtendedPass {
         // (форс-переход изначального запроса в domain search): один скоуп —
         // нулевая дивергенция каналов. Поведение синхронного пути дословно
         // (те же вызовы/логи/порядок).
-        const scope = await this.resolveDomainScope(domains);
+        const scope = await awaitSearch(qs.execution, () => this.resolveDomainScope(domains, qs.execution));
         if (!scope) return null;
         const debug = DebugLogger.lib;
         debug?.info?.('executeDomainScopedBodySearch: scope resolved', {
@@ -151,9 +153,9 @@ export class LibraryExtendedPass {
             return null;
         }
 
-        const scopedBundle = await this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, {
+        const scopedBundle = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, {
             scopeFiles: Array.from(scope.scopeTransPaths),
-        });
+        }));
         if (scopedBundle && scopedBundle.hits && scopedBundle.hits.length > 0) {
             scopedBundle.searchPath = 'domain';
             return scopedBundle;
@@ -173,13 +175,15 @@ export class LibraryExtendedPass {
      */
     private async resolveDomainScope(
         domains: string[],
+        execution?: import('./SearchExecution').SearchExecution,
     ): Promise<{ scopeTransPaths: Set<string>; domainOutlineNotes: number } | null> {
+        execution?.check();
         // [SPRINT-2 / DOMAIN-EXPLODING] Step 1: Discover domain-matched headings.
         // If found, scope body search to only those files (still uses all pages
         // of those files — BodySearch.findRareTerms works at file level, not
         // page level). This narrows from "all .translations.md" to "files that
         // have a chapter matching domain patterns".
-        const domainHeadings = await this.host.domainIndex.discoverDomainHeadings(domains);
+        const domainHeadings = await awaitSearch(execution, () => this.host.domainIndex.discoverDomainHeadings(domains));
         const debug = DebugLogger.lib;
         if (domainHeadings.length > 0) {
             debug?.info?.('executeDomainScopedBodySearch: domain headings discovered', {
@@ -191,12 +195,23 @@ export class LibraryExtendedPass {
         // Build scopeFiles: prefer files with matched headings; fallback to all domain files.
         const allDomainChapters = new Set<string>();
         if (domainHeadings.length > 0) {
-            for (const h of domainHeadings) allDomainChapters.add(h.filePath);
+            for (const h of domainHeadings) {
+                execution?.check();
+                if (execution?.needsYield()) await execution.yield();
+                allDomainChapters.add(h.filePath);
+            }
         } else {
             // No heading matches — use all files tagged with domain tags/patterns.
             for (const domain of domains) {
-                const chapters = await this.host.domainIndex.getDomainChapters(domain);
-                for (const ch of chapters) allDomainChapters.add(ch);
+                execution?.check();
+                if (execution?.needsYield()) await execution.yield();
+
+                const chapters = await awaitSearch(execution, () => this.host.domainIndex.getDomainChapters(domain));
+                for (const ch of chapters) {
+                    execution?.check();
+                    if (execution?.needsYield()) await execution.yield();
+                    allDomainChapters.add(ch);
+                }
             }
         }
         if (allDomainChapters.size === 0) return null;
@@ -218,35 +233,44 @@ export class LibraryExtendedPass {
         const uniqueLinktexts = new Map<string, string>();
         const contentCache = new Map<string, string>();
         for (const outlinePath of allDomainChapters) {
+            execution?.check();
+            if (execution?.needsYield()) await execution.yield();
+
             try {
                 const file = this.host.app.vault.getAbstractFileByPath(outlinePath);
                 if (!(file instanceof TFile)) continue;
                 let content = contentCache.get(outlinePath);
                 if (!content) {
-                    content = await this.host.app.vault.cachedRead(file);
+                    content = await awaitSearch(execution, () => this.host.app.vault.cachedRead(file));
                     contentCache.set(outlinePath, content);
                 }
                 // Extract all PDF wikilinks from the outline note content
                 const linkRegex = /\[\[([^\]]+\.pdf)[^\]]*\]\]/gi;
                 let match;
                 while ((match = linkRegex.exec(content)) !== null) {
+                    execution?.check();
+                    if (execution?.needsYield()) await execution.yield();
+
                     const pdfLinktext = match[1].split('|')[0].split('#')[0].trim();
                     if (pdfLinktext && !uniqueLinktexts.has(pdfLinktext)) {
                         uniqueLinktexts.set(pdfLinktext, outlinePath);
                     }
                 }
-            } catch { /* skip */ }
+            } catch { execution?.check(); /* skip */ }
         }
         for (const [pdfLinktext, outlinePath] of uniqueLinktexts) {
+            execution?.check();
+            if (execution?.needsYield()) await execution.yield();
+
             try {
                 const pdfFile = this.host.resolvePdfFileCached(pdfLinktext, outlinePath);
                 if (pdfFile instanceof TFile) {
-                    const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+                    const transFile = await awaitSearch(execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, execution));
                     if (transFile) {
                         scopeTransPaths.add(transFile.path);
                     }
                 }
-            } catch { /* skip */ }
+            } catch { execution?.check(); /* skip */ }
         }
 
         return { scopeTransPaths, domainOutlineNotes: allDomainChapters.size };
@@ -301,6 +325,7 @@ export class LibraryExtendedPass {
         qs: QueryState, // [Э3.1] состояние запроса
         o?: { restrictToFiles?: Set<string> },
     ): Promise<Candidate[] | null> {
+        qs.execution?.check();
         // CE-Q9: Find main concept (isMain=true) with parents.
         const mainConcept = concepts.find(c => isMainConcept(c) && c.parents && c.parents.length > 0);
         if (!mainConcept) {
@@ -349,13 +374,19 @@ export class LibraryExtendedPass {
         // PERF-Q2: Batched parallel (5 files at a time).
         const BATCH_SIZE = 5;
         for (let i = 0; i < outlineFiles.length; i += BATCH_SIZE) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const batch = outlineFiles.slice(i, i + BATCH_SIZE);
-            const batchResults = await Promise.all(
+            const batchResults = await awaitSearch(qs.execution, () => Promise.all(
                 batch.map(file => this.scanOutlineForChapterExplosion(
                     file, parentAliases, mainConceptTerms, seen, qs,
                 )),
-            );
+            ));
             for (const result of batchResults) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if (result) candidates.push(...result);
             }
             // [ВОЛНА 9 / DEEP-YIELD] Macrotask-yield после каждого батча (5
@@ -364,7 +395,7 @@ export class LibraryExtendedPass {
             // Работает и в СИНХРОННОЙ цепочке (0 кандидатов): +~4 мс на 5
             // файлов, UI дышит и во время поиска (A-9). Результаты не меняет
             // (только тайминг): seen/кандидаты локальны для вызова.
-            await yieldToEventLoop();
+            await awaitSearch(qs.execution, () => yieldToEventLoop());
         }
 
         DebugLogger.lib?.info?.('chapter explosion: complete', {
@@ -384,18 +415,19 @@ export class LibraryExtendedPass {
         seen: Set<string>,
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<Candidate[] | null> {
+        qs.execution?.check();
         try {
             const cache = this.host.app.metadataCache.getFileCache(outlineFile);
             const headings = cache?.headings;
             if (!headings || headings.length === 0) return null;
 
-            const content = await this.host.app.vault.cachedRead(outlineFile);
+            const content = await awaitSearch(qs.execution, () => this.host.app.vault.cachedRead(outlineFile));
             // Extract headings with page numbers (reuse existing helper).
-            const headingsWithPages = await this.host.chapterMap.extractHeadingsWithPages(
+            const headingsWithPages = await awaitSearch(qs.execution, () => this.host.chapterMap.extractHeadingsWithPages(
                 headings as any,
                 content,
                 outlineFile.path,
-            );
+            ));
             if (!headingsWithPages || headingsWithPages.length === 0) return null;
 
             const results: Candidate[] = [];
@@ -409,16 +441,19 @@ export class LibraryExtendedPass {
                 // Retrieval needs one parent; original body evidence is checked on output.
                 const threshold = 1;
                 for (const h of headingsWithPages) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     if (!h.page) continue;
                     const headingLow = h.heading.toLowerCase();
                     // CE-Q5 + [Ф3]: stem matching, СЧЁТ разных parents
                     // (parentCombinationCount — компонент ранжирующей верификации).
                     const parentCombinationCount = countParentsInHeading(headingLow, parentAliases);
                     if (parentCombinationCount >= threshold) {
-                        const candidate = await this.verifyAndBuildExplosionCandidate(
+                        const candidate = await awaitSearch(qs.execution, () => this.verifyAndBuildExplosionCandidate(
                             outlineFile, h, mainConceptTerms, 'explosion-combined',
                             seen, parentCombinationCount, qs,
-                        );
+                        ));
                         if (candidate) results.push(candidate);
                     }
                 }
@@ -429,12 +464,21 @@ export class LibraryExtendedPass {
             // на 1-2 уровня глубже — считается комбинацией из ≥2 parents.
             if (parentAliases.length >= 2) {
                 for (let i = 0; i < parentAliases.length; i++) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     for (let j = 0; j < parentAliases.length; j++) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         if (i === j) continue;
                         const p1 = parentAliases[i];  // parent heading
                         const p2 = parentAliases[j];  // sub-heading
 
                         for (let h1Idx = 0; h1Idx < headingsWithPages.length; h1Idx++) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             const h1 = headingsWithPages[h1Idx];
                             if (!h1.page) continue;
                             const h1Low = h1.heading.toLowerCase();
@@ -442,6 +486,9 @@ export class LibraryExtendedPass {
 
                             // Find sub-headings within h1's range (1-2 levels deeper)
                             for (let h2Idx = h1Idx + 1; h2Idx < headingsWithPages.length; h2Idx++) {
+                                qs.execution?.check();
+                                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                 const h2 = headingsWithPages[h2Idx];
                                 if (h2.level <= h1.level) break;  // exited parent's range
                                 if (h2.level > h1.level + 2) continue;  // too deep
@@ -452,10 +499,10 @@ export class LibraryExtendedPass {
                                     // [Ф3] Chain-комбинация: p1 (родитель) + p2 (потомок)
                                     // = 2 разных parents в цепочке заголовков.
                                     const chainCombinationCount = 2;
-                                    const candidate = await this.verifyAndBuildExplosionCandidate(
+                                    const candidate = await awaitSearch(qs.execution, () => this.verifyAndBuildExplosionCandidate(
                                         outlineFile, h2, mainConceptTerms, 'explosion-parent-sub',
                                         seen, chainCombinationCount, qs, { parentHeading: h1 },
-                                    );
+                                    ));
                                     if (candidate) results.push(candidate);
                                 }
                             }
@@ -466,6 +513,7 @@ export class LibraryExtendedPass {
 
             return results.length > 0 ? results : null;
         } catch (e) {
+            qs.execution?.check();
             DebugLogger.lib?.debug?.('chapter explosion: scan error', {
                 file: outlineFile.path,
                 error: e instanceof Error ? e.message : String(e),
@@ -485,6 +533,7 @@ export class LibraryExtendedPass {
         qs: QueryState, // [Э3.1] состояние запроса
         parentInfo?: { parentHeading: { heading: string; page: number; level: number } },
     ): Promise<Candidate | null> {
+        qs.execution?.check();
         // CE-Q10: Dedup by (filePath, heading)
         const dedupKey = `${outlineFile.path}::${heading.heading.toLowerCase()}`;
         if (seen.has(dedupKey)) return null;
@@ -505,18 +554,18 @@ export class LibraryExtendedPass {
         // helper получал бы TFile вместо строки контента. Передаём свежую
         // Map, как все корректные caller'ы; повторные чтения гасит
         // vault.cachedRead (in-memory).
-        const range = await this.host.shelfAssembly.chapterPageRange(
+        const range = await awaitSearch(qs.execution, () => this.host.shelfAssembly.chapterPageRange(
             outlineFile.path,
             { linktext: heading.linktext ?? outlineFile.basename, page: heading.page },
             new Map<string, string>(),
-        );
+        ));
         if (!range) return null;
 
         // [Ф3 / III.4.1 + III.4.5] Границы главы через ЕДИНЫЙ getChapterRange
         // (глава±1 для верификации; PR-21-фолбэк «вперёд 5 стр.» без outline).
         const unified = qs.se.unifiedExtendedPass === true;
         const chapterRange = unified
-            ? await this.host.getChapterRange(outlineFile.path, heading.heading, heading.page, heading.linktext ?? outlineFile.basename)
+            ? await awaitSearch(qs.execution, () => this.host.getChapterRange(outlineFile.path, heading.heading, heading.page, heading.linktext ?? outlineFile.basename))
             : null;
         const verifyFrom = chapterRange ? Math.max(1, chapterRange.from - 1) : range.from;
         // [S2-B / KH-6] range — ChapterRange: поле toInclusive (инклюзивная
@@ -533,11 +582,11 @@ export class LibraryExtendedPass {
         let bodyMainPages = 0;
         let bodyMainPresent = false;
         try {
-            const pdfFile = await this.host.resolvePdfFileCached(
+            const pdfFile = await awaitSearch(qs.execution, () => this.host.resolvePdfFileCached(
                 heading.linktext ?? outlineFile.basename, outlineFile.path,
-            );
+            ));
             if (pdfFile) {
-                const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+                const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
                 if (transFile) {
                     if (unified) {
                         // [Ф3] Окно глава±1 (getChapterRange), до 12 страниц —
@@ -545,6 +594,9 @@ export class LibraryExtendedPass {
                         // верификация»; точные IDF-веса — Ф5/L2).
                         const pagesToCheck: number[] = [];
                         for (let p = verifyFrom; p <= verifyTo && pagesToCheck.length < 12; p++) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             pagesToCheck.push(p);
                         }
                         // [ВОЛНА 16 / EXPLOSION-BODYFIX] Порядок аргументов выровнен
@@ -556,10 +608,13 @@ export class LibraryExtendedPass {
                         // Map → body-подтверждение explosion-кандидатов всегда «не
                         // найдено» (unified=ON — терялся ранжирующий сигнал 20/3,
                         // unified=OFF — бинарный reject ВСЕХ кандидатов).
-                        const pageTexts = await this.host.pdfHelper.getTranslationForPages(
+                        const pageTexts = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                             transFile, pagesToCheck.length > 0 ? pagesToCheck : [range.from], pdfFile, heading.heading,
-                        );
+                         undefined, qs.execution));
                         for (const [, text] of pageTexts) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             if (!text) continue;
                             const found = mainConceptTerms.some(term =>
                                 wbContainsStem(text.toLowerCase(), term.toLowerCase()),
@@ -577,11 +632,14 @@ export class LibraryExtendedPass {
                         // [ВОЛНА 16 / EXPLOSION-BODYFIX] Тот же порядок аргументов,
                         // что в unified-ветке выше (EP-1): transFile, pages, pdfFile,
                         // heading — эталон остальных call-сайтов набора.
-                        const pageTexts = await this.host.pdfHelper.getTranslationForPages(
+                        const pageTexts = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                             transFile, pagesToCheck, pdfFile, heading.heading,
-                        );
+                         undefined, qs.execution));
                         // Check if any mainConceptTerm is in pageTexts
                         for (const term of mainConceptTerms) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             const found = Array.from(pageTexts.values()).some(text =>
                                 wbContainsStem(text.toLowerCase(), term.toLowerCase()),
                             );
@@ -591,6 +649,7 @@ export class LibraryExtendedPass {
                 }
             }
         } catch (e) {
+            qs.execution?.check();
             DebugLogger.lib?.debug?.('chapter explosion: body verification error', {
                 heading: heading.heading.slice(0, 50),
                 error: e instanceof Error ? e.message : String(e),
@@ -645,11 +704,12 @@ export class LibraryExtendedPass {
         // сигнатурой; headingRaw у этого типа heading отсутствует → heading.
         let sectionText = '';
         try {
-            const content = await this.host.app.vault.cachedRead(outlineFile);
+            const content = await awaitSearch(qs.execution, () => this.host.app.vault.cachedRead(outlineFile));
             sectionText = this.host.chapterMap.extractSectionFromOutline(
                 content, heading.heading, heading.heading,
             ) ?? '';
         } catch (e) {
+            qs.execution?.check();
             // [S2-B / KH-1] catch сохранён (best-effort), но логируется:
             // молчаливое глотание и скрыло исходный дефект.
             DebugLogger.lib?.debug?.('chapter explosion: extractSectionFromOutline failed', {
@@ -753,6 +813,7 @@ export class LibraryExtendedPass {
         trace: TraceCollector | null,
         qs: QueryState, // [Э3.1] состояние запроса (поглотило evidenceCtx)
     ): Promise<Candidate[] | null> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
 
         // 1. Концепты родителей из словаря (все main-концепты, дедуп).
@@ -819,11 +880,11 @@ export class LibraryExtendedPass {
 
         let results: any[] = [];
         try {
-            const multi = await this.host.cascade.executeMultiPassSearch(
+            const multi = await awaitSearch(qs.execution, () => this.host.cascade.executeMultiPassSearch(
                 api, null, [], [], [], opts, searchConcepts, parentQueryStr,
                 qs, // [Э3.1] состояние запроса (deferred: ctx.qs исходного)
                 trace, // [Э0.4 / U-8] трейс раунда параметром (в фоне — null, фантомов нет)
-            );
+            ));
             if (multi.shouldReturn) {
                 // [FIX M2.9 / OVERHAUL] Дохлая развилка реализована честно:
                 // shouldReturn = «поискового пути нет, caller завершает»
@@ -836,6 +897,7 @@ export class LibraryExtendedPass {
             }
             results = multi.results ?? [];
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('[Ф3/HF13] раунд родителей: поиск упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -854,7 +916,7 @@ export class LibraryExtendedPass {
         // владельца (CascadeSearch/CandidateCollector).
         // [Ф1] Здесь же — пауза «ждать простоя»: если пользователь начал новый
         // ход, проход ждёт (deferred-режим; см. deferredRoundBoundaryYield).
-        await this.deferredRoundBoundaryYield(qs);
+        await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
 
         // 3. Полный скоринг кандидатов — все бусты основного конвейера.
         //    noteTags=[] (якорь не участвует), wBook=1.0 (нейтрально —
@@ -862,12 +924,13 @@ export class LibraryExtendedPass {
         //    [W3] searchConcepts = родители + исходные main (композиция выше).
         let candidates: Candidate[];
         try {
-            candidates = await this.host.collector.collectCandidates(
+            candidates = await awaitSearch(qs.execution, () => this.host.collector.collectCandidates(
                 results, roundScoreTokens, [], scoringConcepts, 1.0,
                 opts.forceLibraryMode === true, qs,
                 trace, // [Э0.4 / U-8] трейс раунда параметром (в фоне — null)
-            );
+            ));
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('[Ф3/HF13] раунд родителей: collectCandidates упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -881,12 +944,15 @@ export class LibraryExtendedPass {
         // [ВОЛНА 9 / DEEP-YIELD / Ф1] Второй слот рендера (после collectCandidates
         // с bodyCheck-пирамидой — чтение/парсинг .translations.md) + пауза
         // «ждать простоя» для deferred-режима (как у первого слота выше).
-        await this.deferredRoundBoundaryYield(qs);
+        await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
 
         // Any parent may open a body-verification route. Parent count is diagnostic,
         // never a substitute for the original query's body evidence.
         const kept: Candidate[] = [];
         for (const c of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const sc = c as Candidate & ScoredCandidateData;
             const fields = [cleanHeadingForScoring(c.heading ?? ''),
                 ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch))];
@@ -904,6 +970,7 @@ export class LibraryExtendedPass {
 
     /** Parents retrieve candidates; only original-query body evidence admits them. */
     private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState): Promise<Candidate[] | null> {
+        qs.execution?.check();
         const plan = buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
         const required = [...new Set([...plan.R_hard.map(c => c.idx),
             ...concepts.map((_, i) => i).filter(i => concepts[i].isMain === true)])];
@@ -914,20 +981,23 @@ export class LibraryExtendedPass {
         // Bounded work, but not limited to the first three high-scoring headings.
         const ranked = [...candidates].sort((a, b) => b.score - a.score).slice(0, 48);
         for (const candidate of ranked) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             candidate.parentCandidate = true;
             candidate.queryEvidence = 'related';
             candidate.originalBodyEvidence = { status: 'unavailable', from: 0, to: 0, perConcept: concepts.map(() => false), pages: [] };
             try {
-                await this.deferredRoundBoundaryYield(qs);
-                const link = await this.host.extractPdfLink(candidate.filePath, candidate.heading, candidate.headingRaw, contentCache);
+                await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
+                const link = await awaitSearch(qs.execution, () => this.host.extractPdfLink(candidate.filePath, candidate.heading, candidate.headingRaw, contentCache));
                 if (!link) continue;
                 const pdf = this.host.resolvePdfFileCached(link.linktext, candidate.filePath);
                 if (!pdf) continue;
-                const trans = await this.host.pdfHelper.findTranslationFile(pdf);
+                const trans = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdf, qs.execution));
                 if (!trans) continue;
-                const rawRange = await this.host.getChapterRange(candidate.filePath, candidate.heading, link.page, link.linktext).catch(() => null);
+                const rawRange = await awaitSearch(qs.execution, () => this.host.getChapterRange(candidate.filePath, candidate.heading, link.page, link.linktext).catch(() => null));
                 const range = chapterBounds(rawRange, link.page);
-                const available = await this.host.pdfHelper.getAvailablePages(trans);
+                const available = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(trans, qs.execution));
                 const allPages = available.filter(p => p >= range.from && p <= range.to).sort((a, b) => a - b);
                 const requested = allPages.slice(0, 120);
                 if (requested.length === 0) requested.push(link.page);
@@ -935,8 +1005,12 @@ export class LibraryExtendedPass {
                 if (!texts) { texts = new Map(); pageCache.set(trans.path, texts); }
                 const missing = requested.filter(page => !texts!.has(page));
                 if (missing.length) {
-                    const loaded = await this.host.pdfHelper.getTranslationForPages(trans, missing, pdf, undefined, false);
-                    for (const [page, text] of loaded) texts.set(page, text);
+                    const loaded = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(trans, missing, pdf, undefined, false, qs.execution));
+                    for (const [page, text] of loaded) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+                        texts.set(page, text);
+                    }
                 }
                 const complete = rawRange?.verified === true && allPages.length === range.to - range.from + 1
                     && allPages.length <= 120;
@@ -954,6 +1028,7 @@ export class LibraryExtendedPass {
                 (candidate as Candidate & ScoredCandidateData).mapRescuePages = evidence.pages.map(p => p.page);
                 verified.push(candidate);
             } catch (error) {
+                qs.execution?.check();
                 DebugLogger.lib?.warn?.('parents: original body evidence unavailable', {
                     heading: candidate.heading.slice(0, 80), error: String(error),
                 });
@@ -974,6 +1049,7 @@ export class LibraryExtendedPass {
         reason: string,
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<Candidate[] | null> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         // Анти-двойной-запуск: один расширенный пасс на запрос (инвариант G3-д).
         if (qs.extendedPassTried) {
@@ -1011,6 +1087,7 @@ export class LibraryExtendedPass {
         trace: TraceCollector | null,
         qs: QueryState, // [Э3.1] состояние запроса (поглотило evidenceCtx)
     ): Promise<Candidate[] | null> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
 
         // [Ф3 / III.4.7] Tier-6 гейт: все главные концепты — низконадёжные якоря
@@ -1035,9 +1112,9 @@ export class LibraryExtendedPass {
         // концептам (runDeferredDomainRound), ядро снова безусловно
         // одноканальное — как до волны 9.
         if (qs.se.parentsAsConcepts === true) {
-            const parentCandidates = await this.executeParentsConceptRound(
+            const parentCandidates = await awaitSearch(qs.execution, () => this.executeParentsConceptRound(
                 concepts, opts, scoreTokens, trace, qs,
-            );
+            ));
             trace?.funnel({ parentsRoundCandidates: parentCandidates?.length ?? 0 });
             if (parentCandidates && parentCandidates.length > 0) {
                 debug?.info?.('[Ф3/HF13] раунд родителей: кандидаты найдены (полный цикл концептов)', {
@@ -1068,26 +1145,38 @@ export class LibraryExtendedPass {
             try {
                 const domainOutlinePaths = new Set<string>();
                 for (const d of domains) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     try {
-                        const chapters = await this.host.domainIndex.getDomainChapters(d);
-                        for (const ch of chapters) domainOutlinePaths.add(ch);
-                    } catch { /* skip domain */ }
+                        const chapters = await awaitSearch(qs.execution, () => this.host.domainIndex.getDomainChapters(d));
+                        for (const ch of chapters) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+                            domainOutlinePaths.add(ch);
+                        }
+                    } catch { qs.execution?.check(); /* skip domain */ }
                 }
                 if (domainOutlinePaths.size > 0) {
                     DebugLogger.lib?.info?.('[Ф4/E6] расширенный пасс: domain-scoped под-пасс первым', {
                         domains, domainOutlineNotes: domainOutlinePaths.size,
                     });
-                    const domainCandidates = await this.executeChapterExplosion(
+                    const domainCandidates = await awaitSearch(qs.execution, () => this.executeChapterExplosion(
                         concepts, opts, bundle, scoreTokens, qs, { restrictToFiles: domainOutlinePaths },
-                    );
+                    ));
                     if (domainCandidates && domainCandidates.length > 0) {
-                        for (const c of domainCandidates) c.domainPriority = true;
+                        for (const c of domainCandidates) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+                            c.domainPriority = true;
+                        }
                         candidates = domainCandidates;
                         e6Used = true;
                         trace?.funnel({ explosionCandidates: domainCandidates.length }); // [PHASE 0 / G0]
                     }
                 }
             } catch (e) {
+                qs.execution?.check();
                 DebugLogger.lib?.debug?.('[Ф4/E6] domain-scoped под-пасс error (non-fatal)', {
                     error: e instanceof Error ? e.message : String(e),
                 });
@@ -1096,7 +1185,7 @@ export class LibraryExtendedPass {
 
         // Общий под-пасс: скан заголовков ВСЕХ .md (только если E6 не дал кандидатов).
         if (!e6Used) {
-            candidates = await this.executeChapterExplosion(concepts, opts, bundle, scoreTokens, qs);
+            candidates = await awaitSearch(qs.execution, () => this.executeChapterExplosion(concepts, opts, bundle, scoreTokens, qs));
             trace?.funnel({ explosionCandidates: candidates?.length ?? 0 }); // [PHASE 0 / G0]
         }
 
@@ -1113,16 +1202,30 @@ export class LibraryExtendedPass {
             const customDomainTagMapping = (this.host.plugin as any)?.settings?.customDomainTagMapping;
             const domainKeys = new Set<string>();
             for (const c of concepts) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if (!isMainConcept(c) || !c.domain) continue;
                 const domains = Array.isArray(c.domain) ? c.domain : [c.domain];
-                for (const d of domains) if (d) domainKeys.add(d);
+                for (const d of domains) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+                    if (d) domainKeys.add(d);
+                }
             }
             const domainTags: string[] = [];
             for (const d of domainKeys) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const tags = getEffectiveDomainTags(
                     d, this.host.aliasState?.domainRegistry, customDomainTagMapping,
                 );
-                for (const t of tags) domainTags.push(t);
+                for (const t of tags) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+                    domainTags.push(t);
+                }
             }
             if (mainClasses.length > 0 || domainTags.length > 0) {
                 const settings = (this.host.plugin as any).settings;
@@ -1132,6 +1235,9 @@ export class LibraryExtendedPass {
                 const tbc = resolveThematicBoostConfig(settings, qs.se);
                 if (tbc.enabled) {
                     for (const c of candidates) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         const bookTags = this.host.readTagsByPath(c.filePath);
                         if (bookTags.length === 0) continue;
                         const result = matchBookTags(
@@ -1153,6 +1259,7 @@ export class LibraryExtendedPass {
                 }
             }
         } catch (e) {
+            qs.execution?.check();
             debug?.debug?.('[Ф3] extended-pass: thematic boost error (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -1161,11 +1268,15 @@ export class LibraryExtendedPass {
         // [Ф2-интеграция] kind для extended-кандидатов — тем же kind-кешом.
         if (qs.se.kindAwareCollection === true) {
             const uniquePaths = [...new Set(candidates.map(c => c.filePath))];
-            await Promise.all(uniquePaths.map(async p => {
-                try { await this.host.resolveFileKindCached(p, null, 0); }
-                catch { /* non-fatal */ }
-            }));
-            for (const c of candidates) c.kind = this.host.kindCache.get(c.filePath)?.kind;
+            await awaitSearch(qs.execution, () => Promise.all(uniquePaths.map(async p => {
+                try { await awaitSearch(qs.execution, () => this.host.resolveFileKindCached(p, null, 0)); }
+                catch { qs.execution?.check(); /* non-fatal */ }
+            })));
+            for (const c of candidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                c.kind = this.host.kindCache.get(c.filePath)?.kind;
+            }
         }
 
         // [Э2.4 / волна 2 — C-1] Explosion-кандидаты нормализуются НА ВЫХОДЕ
@@ -1207,6 +1318,7 @@ export class LibraryExtendedPass {
         qs: QueryState, // [Э3.1] состояние запроса
         o: { baselineExplosion?: boolean } = {},
     ): Promise<{ extendedCandidates: Candidate[]; bodyBundle: LibraryBundle | null }> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         // [W3 / B2 — OVERHAUL v3] Topics-pass — ПЕРВАЯ ступень цепочки, ДО
         // explosion/parents: O(1)-лукапы eager-индекса (topicPages v5) по
@@ -1241,7 +1353,7 @@ export class LibraryExtendedPass {
             && concepts.length >= 1
             && qs.se.topicsPass !== false && (qs as any).topicsPassTried !== true) {
             (qs as any).topicsPassTried = true; // анти-двойной-запуск (как extendedPassTried)
-            const topicCandidates = await this.executeTopicsPass(concepts, qs);
+            const topicCandidates = await awaitSearch(qs.execution, () => this.executeTopicsPass(concepts, qs));
             qs.trace?.pass('topicsPass');
             qs.trace?.funnel({ topicsPassCandidates: topicCandidates?.length ?? 0 });
             // Порог достаточности: unifiedExtendedPass=ON → extendedPassMinCandidates
@@ -1304,7 +1416,7 @@ export class LibraryExtendedPass {
         if (unified && !opts.forceLibraryMode && concepts.length >= 1) {
             // (1) Расширенный пасс — унифицированная семантика (анти-двойной-запуск
             // внутри runExtendedPass через _extendedPassTried).
-            const extended = await this.runExtendedPass(concepts, opts, bundle, scoreTokens, reason, qs);
+            const extended = await awaitSearch(qs.execution, () => this.runExtendedPass(concepts, opts, bundle, scoreTokens, reason, qs));
             if (extended && extended.length > 0) {
                 // [REGRESSION-FIX v3.1] Мердж topics + extended: recall обоих
                 // каналов, дедуп по (filePath, heading) — выживший сохраняет
@@ -1319,7 +1431,7 @@ export class LibraryExtendedPass {
             // один вызов цепи» — при OFF воспроизводим его дословно).
             qs.extendedPassTried = true;
             qs.trace?.pass('explosion'); // [PHASE 0 / G0] счётчик пассов
-            const explosionCandidates = await this.executeChapterExplosion(concepts, opts, bundle, scoreTokens, qs);
+            const explosionCandidates = await awaitSearch(qs.execution, () => this.executeChapterExplosion(concepts, opts, bundle, scoreTokens, qs));
             qs.trace?.funnel({ explosionCandidates: explosionCandidates?.length ?? 0 }); // [PHASE 0 / G0]
             if (explosionCandidates && explosionCandidates.length > 0) {
                 // [Э2.4 / C-1] Legacy-explosion (unifiedExtendedPass=OFF) — та же
@@ -1337,7 +1449,7 @@ export class LibraryExtendedPass {
         }
         // (2) Domain → body (прежняя семантика до Ф4).
         debug?.debug?.('[Ф3] runQueryFallbackChain: расширенный пасс пуст/выключен → domain/body', { reason });
-        const bodyBundle = await this.tryDomainThenBodyFallback(concepts, opts, bundle, scoreTokens, qs);
+        const bodyBundle = await awaitSearch(qs.execution, () => this.tryDomainThenBodyFallback(concepts, opts, bundle, scoreTokens, qs));
         if (bodyBundle && topicsMerge.length > 0 && bodyBundle.cursor?.shelf) {
             // [REGRESSION-FIX v3.1] Body-бандл победил (v2-семантика для
             // parentless-mains), но topics-главы не теряем: конверсия в записи
@@ -1345,7 +1457,7 @@ export class LibraryExtendedPass {
             try {
                 const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false);
                 if (newEntries.length > 0) {
-                    try { await this.host.shelfAssembly.preResolveShelfTranslations(newEntries); } catch { /* non-fatal */ }
+                    try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries)); } catch { qs.execution?.check(); /* non-fatal */ }
                     bodyBundle.cursor.shelf.push(...newEntries);
                     debug?.info?.('[W3/B2] topics-pass: главы добавлены в body-полку', {
                         added: newEntries.length,
@@ -1354,6 +1466,7 @@ export class LibraryExtendedPass {
                     });
                 }
             } catch (e) {
+                qs.execution?.check();
                 debug?.debug?.('[W3/B2] topics→body-shelf мердж упал (non-fatal)', {
                     error: e instanceof Error ? e.message : String(e),
                 });
@@ -1408,12 +1521,13 @@ export class LibraryExtendedPass {
         concepts: Concept[],
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<Candidate[] | null> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
         if (!bodySearchCache || typeof bodySearchCache.get !== 'function') return null;
         try {
-            if (!(bodySearchCache as any).cache) await (bodySearchCache as any).load();
-        } catch { return null; }
+            if (!(bodySearchCache as any).cache) await awaitSearch(qs.execution, () => (bodySearchCache as any).load());
+        } catch { qs.execution?.check(); return null; }
         const cacheData = (bodySearchCache as any).cache as
             { files: Map<string, { pdfPath?: string | null; topicPages?: Map<string, string[]>; pillStems?: Map<string, string[]> }> } | null;
         if (!cacheData?.files || cacheData.files.size === 0) return null;
@@ -1466,11 +1580,14 @@ export class LibraryExtendedPass {
         let scanFiles = 0;
         let scanYield = 0;
         for (const [transPath, entry] of cacheData.files) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             // [S2-D / KM-5] Уступка главному потоку каждые 8 файлов (образец —
             // resolveYield в :resolve-цикле ниже): без неё 100-файловый корпус
             // блокирует поток на секунды внутри fallback-цепочки. Результаты
             // идентичны — аккумуляторы hits/freqByKey локальны итерации файла.
-            if (++scanYield % 8 === 0) await yieldToEventLoop();
+            if (++scanYield % 8 === 0) await awaitSearch(qs.execution, () => yieldToEventLoop());
             const topicPages = entry?.topicPages;
             if (!topicPages || typeof topicPages.get !== 'function') continue;
             const pdfPath = String(entry?.pdfPath ?? '');
@@ -1481,9 +1598,15 @@ export class LibraryExtendedPass {
             // (до ребилда) — undefined у всех строк: К1 работает легаси.
             const pillStems = entry?.pillStems;
             for (const [pageStr, lines] of topicPages) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const page = parseInt(pageStr, 10);
                 if (!Number.isFinite(page)) continue;
                 for (const rawLine of lines ?? []) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     const line = String(rawLine).toLowerCase();
                     if (!line) continue;
                     const stems = pillStems?.get(line);
@@ -1545,8 +1668,11 @@ export class LibraryExtendedPass {
         const chapters = new Map<string, ChapterAgg>();
         let resolveYield = 0;
         for (const hit of toResolve) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             try {
-                const outline = await this.host.chapterMap.resolveOutlineChapterForPdfPage(hit.pdfPath, hit.page);
+                const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveOutlineChapterForPdfPage(hit.pdfPath, hit.page));
                 if (!outline) continue;
                 const dedupKey = `${outline.outlinePath}::${outline.heading.toLowerCase()}`;
                 const existing = chapters.get(dedupKey);
@@ -1560,9 +1686,9 @@ export class LibraryExtendedPass {
                         pages: new Set([hit.page]),
                     });
                 }
-            } catch { /* резолв отдельного хита — non-fatal */ }
+            } catch { qs.execution?.check(); /* резолв отдельного хита — non-fatal */ }
             // [ВОЛНА 9 / DEEP-YIELD] Слот рендера между резолвами.
-            if (++resolveYield % 8 === 0) await yieldToEventLoop();
+            if (++resolveYield % 8 === 0) await awaitSearch(qs.execution, () => yieldToEventLoop());
         }
         if (chapters.size === 0) return null;
 
@@ -1573,6 +1699,9 @@ export class LibraryExtendedPass {
             (KEY_BASE[b.bestType] + Math.min(16, (b.pages.size - 1) * 4))
             - (KEY_BASE[a.bestType] + Math.min(16, (a.pages.size - 1) * 4)));
         for (const agg of ordered) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (out.length >= TOPICS_PASS_MAX_CANDIDATES) break;
             const raw = KEY_BASE[agg.bestType] + Math.min(16, (agg.pages.size - 1) * 4);
             const candidate = {
@@ -1626,6 +1755,7 @@ export class LibraryExtendedPass {
         reason: string,
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<LibraryBundle | null> {
+        qs.execution?.check();
         DebugLogger.lib?.debug?.('[Ф3] runBodyFallback (deep-recovery/force)', { reason });
         return this.tryDomainThenBodyFallback(concepts, opts, bundle, scoreTokens, qs);
     }
@@ -1701,6 +1831,7 @@ export class LibraryExtendedPass {
         scoreTokens: string[],
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<LibraryBundle | null> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         // [PHASE 2-В / Б3] Гейт по надёжности якоря: если ВСЕ главные концепты
         // — Tier-6 (lowConfidenceAnchor из ConceptBuilder.normalizeAnchorConcepts),
@@ -1734,14 +1865,14 @@ export class LibraryExtendedPass {
                 && domains.length > 0 && !opts.forceLibraryMode) {
                 debug?.info?.('[Ф4] tryDomainThenBodyFallback: domainFastPath — domain-scoped быстрый путь', { domains });
                 qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0]
-                const domainBundle = await this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs);
+                const domainBundle = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
                 if (domainBundle) return domainBundle; // буст НЕ применяется (скоуп уже отобрал)
             }
             debug?.info?.('[Ф4] tryDomainThenBodyFallback: ПОЛНЫЙ обход с domain-бустом (без исключений)', {
                 domains, fastPath: qs.se.domainFastPath === true,
             });
             qs.trace?.pass('fullBodySearch'); // [PHASE 0 / G0] счётчик пассов
-            return await this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, { domainBoost: true });
+            return await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, { domainBoost: true }));
         }
 
         // Domain-scoped body search FIRST (if concepts have domain) — базовая
@@ -1751,7 +1882,7 @@ export class LibraryExtendedPass {
         if (domains.length > 0 && !opts.forceLibraryMode) {
             debug?.info?.('tryDomainThenBodyFallback: trying domain-scoped body search', { domains });
             qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0] счётчик пассов (домен определён и запрошен скоуп — до Ф4 это hard-scope)
-            const domainBundle = await this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs);
+            const domainBundle = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
             if (domainBundle) return domainBundle;
         }
         // Full body search as last resort
@@ -1759,7 +1890,7 @@ export class LibraryExtendedPass {
             domainsTried: domains.length,
         });
         qs.trace?.pass('fullBodySearch'); // [PHASE 0 / G0] счётчик пассов
-        return await this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs);
+        return await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs));
     }
 
 
@@ -1776,6 +1907,7 @@ export class LibraryExtendedPass {
      * подписчики (ChatView) получают expansionReady по cursorId.
      */
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
+        if (qs.execution?.signal.aborted) return;
         const ctx = qs.deferredCtx;
         if (!ctx) return;
         if (!bundle) return;
@@ -1824,7 +1956,7 @@ export class LibraryExtendedPass {
         // события не меняется: Notice/бейдж «+N» уже асинхронные.
         const launchCursorId = cursor.cursorId;
         const scheduleLaunch = (attempt: number): void => {
-            setTimeout(() => {
+            scheduleSearchTask(qs.execution, () => {
                 try {
                     const current = bundle.cursor;
                     if (!current || current.cursorId !== launchCursorId) {
@@ -1849,7 +1981,9 @@ export class LibraryExtendedPass {
                             attemptsWaited: attempt,
                         });
                     }
-                    void this.runDeferredPassWithRounds(ctx, bundle);
+                    void this.runDeferredPassWithRounds(ctx, bundle).catch(error => {
+                        if (!isSearchCancelled(error)) DebugLogger.lib?.warn?.('Deferred search failed', { error: String(error) });
+                    });
                 } catch (e) {
                     DebugLogger.lib?.warn?.('[ВОЛНА 9 / DEEP-YIELD] планировщик фоновой подгрузки упал (non-fatal)', {
                         error: e instanceof Error ? e.message : String(e),
@@ -1893,14 +2027,18 @@ export class LibraryExtendedPass {
      * Ф2). Результаты не меняет (только тайминг).
      */
     private async deferredRoundBoundaryYield(qs: QueryState): Promise<void> {
-        await yieldToEventLoop();
+        qs.execution?.check();
+        await awaitSearch(qs.execution, () => yieldToEventLoop());
         if (!qs.deferredCtx) return; // sync-цепочка — пауза неприменима
         let waited = 0;
         while (this.llmBusy() && waited < DEFERRED_PASS_IDLE_RETRY_CAP) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (waited === 0) {
                 DebugLogger.lib?.debug?.('[Ф1] фоновой проход приостановлен на границе шага: активный LLM-ход');
             }
-            await new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_PASS_IDLE_RETRY_MS); });
+            await awaitSearch(qs.execution, () => new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_PASS_IDLE_RETRY_MS); }));
             waited++;
         }
     }
@@ -1935,10 +2073,13 @@ export class LibraryExtendedPass {
         ctx: DeferredPassCtx,
         bundle: LibraryBundle,
     ): Promise<void> {
+        const qs = ctx.qs;
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         try {
-            await this.runDeferredExtendedPass(ctx, bundle);
+            await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('[ВОЛНА 9 / DEEP-YIELD] раунд 1 упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -1963,7 +2104,7 @@ export class LibraryExtendedPass {
             });
             // D6/D8: окно дыхания стриминга между раундами (2× раунда 1 —
             // «большее распределение по времени», запрос владельца).
-            await new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_DOMAIN_R2_DELAY_MS); });
+            await awaitSearch(qs.execution, () => new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_DOMAIN_R2_DELAY_MS); }));
             const current = bundle.cursor;
             // [FIX P1-3 / OVERHAUL] Сверка по ССЫЛКЕ (не по полю — та же
             // таутология раунда 1, см. фикс выше): клоны с тем же cursorId
@@ -1989,6 +2130,9 @@ export class LibraryExtendedPass {
             // обещал искоренить. Повторная сверка курсора после каждого
             // ожидания простоя.
             for (let r2Attempt = 0; r2Attempt < DEFERRED_PASS_IDLE_RETRY_CAP; r2Attempt++) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if (!this.llmBusy()) break;
                 if (r2Attempt === 0) {
                     debug?.debug?.('[Ф3/HF11-R2D] раунд 2 отложен: активный LLM-ход (ждать простоя)', {
@@ -1996,7 +2140,7 @@ export class LibraryExtendedPass {
                         cap: DEFERRED_PASS_IDLE_RETRY_CAP,
                     });
                 }
-                await new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_PASS_IDLE_RETRY_MS); });
+                await awaitSearch(qs.execution, () => new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_PASS_IDLE_RETRY_MS); }));
                 if (bundle.cursor !== cursor) {
                     debug?.debug?.('[Ф3/HF11-R2D] раунд 2 отменён: курсор заменён за ожидание простоя', {
                         launchCursorId, currentCursorId: bundle.cursor?.cursorId,
@@ -2004,12 +2148,13 @@ export class LibraryExtendedPass {
                     return;
                 }
             }
-            const added = await this.runDeferredDomainRound(ctx, bundle);
+            const added = await awaitSearch(qs.execution, () => this.runDeferredDomainRound(ctx, bundle));
             debug?.info?.('[Ф3/HF11-R2D] раунд 2 завершён', {
                 added,
                 shelfCount: bundle.cursor?.shelf?.length ?? -1,
             });
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('[Ф3/HF11-R2D] раунд 2 упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -2042,6 +2187,8 @@ export class LibraryExtendedPass {
         ctx: DeferredPassCtx,
         bundle: LibraryBundle,
     ): Promise<number> {
+        const qs = ctx.qs;
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         const t0 = Date.now();
         const cursor = bundle.cursor;
@@ -2056,11 +2203,11 @@ export class LibraryExtendedPass {
             // [Э3.1 / R-5] qs — ссылка на состояние ИСХОДНОГО запроса (из
             // deferredCtx): SE-снапшот и домены запроса честно доступны
             // фоновой цепочке; трейс — явно null (паритет: меток нет).
-            let candidates = await this.runExtendedPassCore(
+            let candidates = await awaitSearch(qs.execution, () => this.runExtendedPassCore(
                 ctx.concepts, ctx.opts, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
                 null, ctx.qs,
-            );
+            ));
             // [REGRESSION-FIX v3.1 / TOPICS-SHORT-CIRCUIT] Раунд родителей
             // пуст (нет словарных parents — «острая задержка мочи»-класс) →
             // ВТОРАЯ дешёвая ступень фоновой подгрузки: topics-pass (O(1)
@@ -2082,7 +2229,7 @@ export class LibraryExtendedPass {
                     // гардов (topicsPassTried) выполняются на ctx.qs ВЫШЕ —
                     // копия их не теряет. executeTopicsPass qs не пишет.
                     const bgQs: QueryState = { ...ctx.qs, trace: null };
-                    const topicCandidates = await this.executeTopicsPass(ctx.concepts, bgQs);
+                    const topicCandidates = await awaitSearch(qs.execution, () => this.executeTopicsPass(ctx.concepts, bgQs));
                     // [FIX v3.2 / RARE-SUBJECT] Тот же main-coverage гейт, что и
                     // в синхронной цепочке: key-3-only главы («Дозировка»/
                     // «Терапия»-секции чужих препаратов) не подгружаются в полку
@@ -2105,6 +2252,7 @@ export class LibraryExtendedPass {
                         });
                     }
                 } catch (e) {
+                    qs.execution?.check();
                     debug?.debug?.('[W3/B2] фоновый topics-pass упал (non-fatal)', {
                         error: e instanceof Error ? e.message : String(e),
                     });
@@ -2145,8 +2293,9 @@ export class LibraryExtendedPass {
             // [HOTFIX-9/FIX-1] Бейджи «без перевода» для новых записей — тот же
             // fast-path, что и для родной полки (extractPdfWikilink из заголовка).
             try {
-                await this.host.shelfAssembly.preResolveShelfTranslations(newEntries);
-            } catch { /* non-fatal: бейджи останутся undefined */ }
+                await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
+            } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
+            qs.execution?.check();
             cursor.shelf.push(...newEntries);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11] фоновый проход: главы ПОДГРУЖЕНЫ в полку', {
@@ -2160,13 +2309,17 @@ export class LibraryExtendedPass {
             // Пассивное событие: без подписчиков — просто мутация полки
             // (следующее открытие dropdown увидит записи).
             for (const cb of this.host.expansionReadyCallbacks) {
-                try { cb(cursor, newEntries.length); } catch { /* подписчик не валит движок */ }
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
             }
             // [ВОЛНА 9 / DEEP-YIELD] Возврат added-count оркестратору раундов
             // (runDeferredPassWithRounds решает по ПОСЛЕ-РАУНДНОЙ полке, не
             // по данным этого счётчика — но честный возврат дешевле второго чтения).
             return newEntries.length;
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('[Ф3/HF11] фоновый проход упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
                 durationMs: Date.now() - t0,
@@ -2204,6 +2357,8 @@ export class LibraryExtendedPass {
         ctx: DeferredPassCtx,
         bundle: LibraryBundle,
     ): Promise<number> {
+        const qs = ctx.qs;
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         const t0 = Date.now();
         const cursor = bundle.cursor;
@@ -2230,9 +2385,9 @@ export class LibraryExtendedPass {
             // deferredRoundBoundaryYield (yieldToEventLoop + llmBusy-ожидание),
             // как у раунда 1 (:823-824, :851). Прежние голые yieldToEventLoop
             // уступали только макрозадачу — ожидания простоя LLM не было.
-            await this.deferredRoundBoundaryYield(ctx.qs);
-            const scope = await this.resolveDomainScope(domains);
-            await this.deferredRoundBoundaryYield(ctx.qs);
+            await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(ctx.qs));
+            const scope = await awaitSearch(qs.execution, () => this.resolveDomainScope(domains, qs.execution));
+            await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(ctx.qs));
             if (!scope || scope.scopeTransPaths.size === 0) {
                 debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменный скоуп пуст — расширять нечем', {
                     domains,
@@ -2247,10 +2402,10 @@ export class LibraryExtendedPass {
             // диагностики фонового раунда (bodyCacheAliasDiag) на копии —
             // терять их и нужно (фон не должен трогать стейт запроса).
             const bgQs: QueryState = { ...ctx.qs, trace: null };
-            const entries = await this.host.bodyContour.searchDomainShelfEntries(
+            const entries = await awaitSearch(qs.execution, () => this.host.bodyContour.searchDomainShelfEntries(
                 concepts, ctx.opts, ctx.scoreTokens, bgQs, Array.from(scope.scopeTransPaths),
-            );
-            await this.deferredRoundBoundaryYield(ctx.qs);
+            ));
+            await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(ctx.qs));
             // Anti-staleness ПОСЛЕ тяжёлой операции: курсор мог замениться,
             // пока шёл body-поиск. [FIX P1-3 / OVERHAUL] Сверка по ССЫЛКЕ —
             // прежняя cursorId-таутология была константно false (поле того
@@ -2275,8 +2430,9 @@ export class LibraryExtendedPass {
                 return 0;
             }
             try {
-                await this.host.shelfAssembly.preResolveShelfTranslations(newEntries);
-            } catch { /* non-fatal: бейджи останутся undefined */ }
+                await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
+            } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
+            qs.execution?.check();
             cursor.shelf.push(...newEntries);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
@@ -2288,10 +2444,14 @@ export class LibraryExtendedPass {
                 durationMs: Date.now() - t0,
             });
             for (const cb of this.host.expansionReadyCallbacks) {
-                try { cb(cursor, newEntries.length); } catch { /* подписчик не валит движок */ }
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
             }
             return newEntries.length;
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('[Ф3/HF11-R2D] раунд 2 упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
                 durationMs: Date.now() - t0,

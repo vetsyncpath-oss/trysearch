@@ -49,7 +49,7 @@ test('zero supported topics trigger synchronous recovery despite 14 weak entries
  assert.equal(trigger,'sync-chain');assert.equal(evidence.supportedResultCount([...weak,{parentCandidate:true}]),0);
 });
 test('deferred expansion is not cancelled by a large incidental body shelf',()=>{
- const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['maybeLaunchDeferredExtendedPass'],{DebugLogger,supportedResultCount:evidence.supportedResultCount,DEFERRED_PASS_START_DELAY_MS:1,setTimeout:()=>scheduled++});
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['maybeLaunchDeferredExtendedPass'],{DebugLogger,supportedResultCount:evidence.supportedResultCount,DEFERRED_PASS_START_DELAY_MS:1,scheduleSearchTask:()=>scheduled++});
  const p=new C();let scheduled=0;p.scheduleDeferredPassStart=()=>scheduled++;
  const qs={deferredCtx:{minHits:5},extendedPassTried:false};
  p.maybeLaunchDeferredExtendedPass(qs,{source:'library',cursor:{shelf:Array.from({length:14},()=>({queryEvidence:'mention'}))}});
@@ -109,7 +109,7 @@ test('confirmed parent recovery replaces an unsupported primary pool despite nor
 });
 test('sufficient topic shelf still cancels unnecessary deferred work',()=>{
  let scheduled=0;
- const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['maybeLaunchDeferredExtendedPass'],{DebugLogger,supportedResultCount:evidence.supportedResultCount,DEFERRED_PASS_START_DELAY_MS:1,setTimeout:()=>scheduled++});
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['maybeLaunchDeferredExtendedPass'],{DebugLogger,supportedResultCount:evidence.supportedResultCount,DEFERRED_PASS_START_DELAY_MS:1,scheduleSearchTask:()=>scheduled++});
  new C().maybeLaunchDeferredExtendedPass({deferredCtx:{minHits:5}},{source:'library',cursor:{shelf:Array.from({length:5},()=>({queryEvidence:'topic'}))}});
  assert.equal(scheduled,0);
 });

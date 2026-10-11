@@ -1,3 +1,5 @@
+import { awaitSearch, isSearchCancelled } from '../library/SearchExecution';
+import type { SearchExecution } from '../library/SearchExecution';
 // ============================================================================
 //  PdfTranslationHelper.ts (refactored)
 //
@@ -236,7 +238,8 @@ export class PdfTranslationHelper {
     //  FILE RESOLUTION — Delegated to translation plugin's pdfToMdMap
     // =========================================================================
 
-    async findTranslationFile(pdfFile: TFile): Promise<TFile | null> {
+    async findTranslationFile(pdfFile: TFile, execution?: SearchExecution): Promise<TFile | null> {
+        execution?.check();
         const plugin = this.getPlugin();
         if (!plugin) {
             DebugLogger.pdf.warn('findTranslationFile: translation plugin not available');
@@ -295,13 +298,15 @@ export class PdfTranslationHelper {
         // Slow path: storage resolution
         // [FIX-0.5] Add 5s timeout — if isReady never resolves, don't block library search.
         try {
-            await Promise.race([
+            await awaitSearch(execution, () => Promise.race([
                 plugin.isReady,
                 new Promise<void>((_, reject) =>
                     setTimeout(() => reject(new Error('plugin.isReady timeout (5s)')), 5000)
                 ),
-            ]);
+            ]));
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf.warn('findTranslationFile: isReady timeout', {
                 pdfPath: pdfFile.path,
                 error: e instanceof Error ? e.message : String(e),
@@ -312,7 +317,7 @@ export class PdfTranslationHelper {
         }
 
         try {
-            const found = await plugin.storage.findTranslationFileForPdf(pdfFile);
+            const found = await awaitSearch(execution, () => plugin.storage.findTranslationFileForPdf(pdfFile));
             if (found) {
                 DebugLogger.pdf.debug(`findTranslationFile: slow path hit`, {
                     pdfPath: pdfFile.path, mdPath: found.path,
@@ -327,6 +332,8 @@ export class PdfTranslationHelper {
                 return null;
             }
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf.warn('findTranslationFile: slow path failed', { pdfPath: pdfFile.path, error: e });
             return null;
         }
@@ -391,11 +398,12 @@ export class PdfTranslationHelper {
      * Get the list of page numbers that have translation data.
      * Uses metadataCache headings for fast synchronous result.
      */
-    async getAvailablePages(translationFile: TFile): Promise<number[]> {
+    async getAvailablePages(translationFile: TFile, execution?: SearchExecution): Promise<number[]> {
+        execution?.check();
         const cache = this.app.metadataCache.getFileCache(translationFile);
         if (!cache?.headings) {
             // [FIX-0.4] getAvailablePagesFromContent is now async (cachedRead returns Promise).
-            return await this.getAvailablePagesFromContent(translationFile);
+            return await this.getAvailablePagesFromContent(translationFile, execution);
         }
 
         const pages: number[] = [];
@@ -428,11 +436,12 @@ export class PdfTranslationHelper {
     /**
      * [STREAMLINE-8] Fallback: парсинг доступных страниц напрямую из содержимого.
      */
-    private async getAvailablePagesFromContent(translationFile: TFile): Promise<number[]> {
+    private async getAvailablePagesFromContent(translationFile: TFile, execution?: SearchExecution): Promise<number[]> {
+        execution?.check();
         try {
             // [FIX-0.4] vault.cachedRead() returns Promise<string>. Previously:
             // typeof content !== 'string' (Promise is 'object') → always [].
-            const { content } = await getTranslationDocumentStore(this.app).get(translationFile);
+            const { content } = await getTranslationDocumentStore(this.app).get(translationFile, execution?.signal);
             if (typeof content !== 'string') return [];
             const pages: number[] = [];
             const pageRegex = /^#{1,6}\s*Page\s+(\d+)/gim;
@@ -445,6 +454,8 @@ export class PdfTranslationHelper {
             }
             return pages.sort((a, b) => a - b);
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf?.warn?.('getAvailablePagesFromContent failed', {
                 path: translationFile.path,
                 error: e instanceof Error ? e.message : String(e),
@@ -463,9 +474,10 @@ export class PdfTranslationHelper {
         pdfFile?: TFile,
         libraryHeading?: string,
         skipSemantic: boolean = false,
+        execution?: SearchExecution,
     ): Promise<string | null> {
         const pages = await this.getTranslationForPages(
-            translationFile, [pageNumber], pdfFile, libraryHeading, skipSemantic);
+            translationFile, [pageNumber], pdfFile, libraryHeading, skipSemantic, execution);
         return pages.get(pageNumber) ?? null;
     }
 
@@ -476,16 +488,20 @@ export class PdfTranslationHelper {
         pdfFile?: TFile,
         libraryHeading?: string,
         skipSemantic: boolean = false,
+        execution?: SearchExecution,
     ): Promise<Map<number, string>> {
+        execution?.check();
         const out = new Map<number, string>();
         if (!pages?.length) return out;
         try {
-            const loaded = await this.loadOverlayDocument(translationFile, pdfFile);
+            const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(translationFile, pdfFile, execution));
             if (!loaded) return out;
             const { doc, parsed, pdfKey } = loaded;
             const store = getTranslationDocumentStore(this.app);
             const chromeIndex = this.buildChromeIndexCached(doc, parsed, pdfKey);
             for (const page of new Set(pages)) {
+                execution?.check();
+                if (execution?.needsYield()) await execution.yield();
                 const key = JSON.stringify(['text', pdfKey, page, libraryHeading ?? '', skipSemantic]);
                 const text = store.view(doc, this.extractionCacheOwner, key, () => {
                     const overlays = parsed.pageOverlays[page];
@@ -496,30 +512,34 @@ export class PdfTranslationHelper {
                 if (text) out.set(page, text);
             }
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             this.logDebug('getTranslationForPages failed:', e);
         }
         return out;
     }
 
-    private async loadOverlayDocument(translationFile: TFile, pdfFile?: TFile): Promise<{
+    private async loadOverlayDocument(translationFile: TFile, pdfFile?: TFile, execution?: SearchExecution): Promise<{
         doc: TranslationDocument; parsed: ParsedOverlay; pdfKey: string;
     } | null> {
+        execution?.check();
         const plugin = this.getPlugin();
         if (!plugin) return null;
-        const resolvedPdf = pdfFile ?? await this.resolvePdfFromFrontmatter(translationFile);
+        const resolvedPdf = pdfFile ?? await awaitSearch(execution, () => this.resolvePdfFromFrontmatter(translationFile));
         if (!resolvedPdf) return null;
         const store = getTranslationDocumentStore(this.app);
-        const doc = await store.get(translationFile);
+        const doc = await store.get(translationFile, execution?.signal);
+        execution?.check();
         // Parser identity and PDF identity affect raw overlays, heading/settings do not.
         const pdfKey = JSON.stringify([overlayParserKey(plugin.storage), resolvedPdf.path, resolvedPdf.stat.mtime, resolvedPdf.stat.size]);
         const parser = plugin.storage.parseMarkdownOverlay;
-        const parsed = store.view(doc, parser, pdfKey,
+        const parsed = await awaitSearch(execution, () => store.view(doc, parser, pdfKey,
             content => {
                 const parsed = parser.call(plugin.storage, content, resolvedPdf);
                 if (!parsed?.pageOverlays) throw new Error('Overlay parser returned no page data');
                 return parsed;
             },
-            () => doc.content.length * 4);
+            () => doc.content.length * 4));
         if (!parsed?.pageOverlays) return null;
         return { doc, parsed, pdfKey };
     }
@@ -586,6 +606,7 @@ export class PdfTranslationHelper {
         page: number,
         pdfFile?: TFile,
         headingText: string = '',
+        execution?: SearchExecution,
     ): Promise<{ t: number } | null> {
         try {
             // Validate inputs.
@@ -617,7 +638,7 @@ export class PdfTranslationHelper {
                 return null;
             }
 
-            const loaded = await this.loadOverlayDocument(translationFile, pdfFile);
+            const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(translationFile, pdfFile, execution));
             if (!loaded) return null;
             const { doc, parsed: parsedOverlay, pdfKey } = loaded;
 
@@ -757,6 +778,8 @@ export class PdfTranslationHelper {
 
             return { t: topItem.item.t };
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf.debug('getHeadingPosition: failed', {
                 page,
                 headingText: headingText?.slice(0, 50),
