@@ -31,7 +31,7 @@ import type { QueryRoleTelemetry } from '../concepts/RoleTelemetry';
 // [ВОЛНА 18 / RELATIONS] Тип отношения запроса («X при Y» / «разница между
 // X и Y») — type-only, цикла на runtime нет.
 import type { QueryRelation } from '../concepts/QueryRelationDetector';
-import type { LibraryGatherOptions } from './LibraryRetrieverTypes';
+import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 
 import type { SearchExecution } from './SearchExecution';
 
@@ -106,6 +106,17 @@ export interface QueryState {
     plan?: import('./LibrarySearchPlanner').SearchPlan;
     /** Explicit parent-combination scope; absent for the original query. */
     parentRoundConcepts?: Concept[];
+    /** Query-local unfinished parent routes, resumed after the foreground answer. */
+    parentBodyContinuation?: {
+        resume: () => Promise<Candidate[] | null>;
+        concepts: Concept[];
+        opts: LibraryGatherOptions;
+        scoreTokens: string[];
+    };
+    /** Prevent duplicate timers for the same query's deferred work. */
+    deferredPassScheduled?: boolean;
+    /** Comparison rounds have no deferred shelf continuation; finish their bounded pass. */
+    parentBodyFullPass?: boolean;
 }
 
 /**

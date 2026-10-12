@@ -893,6 +893,15 @@ export class BodySearchCache {
         }
     }
 
+    /** Warm routing hints only: never load/rebuild an index to plan a body read. */
+    public peek(transPath: string): FileCacheEntry | null {
+        const entry = this.cache?.files.get(transPath);
+        if (!entry) return null;
+        const file = this.app.vault.getAbstractFileByPath(transPath);
+        if (!(file instanceof TFile) || file.stat.mtime !== entry.mtime) return null;
+        return entry;
+    }
+
     /**
      * Get cache entry for a translation file.
      * - Cache hit + mtime valid → return cached entry.

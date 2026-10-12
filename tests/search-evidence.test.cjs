@@ -81,7 +81,7 @@ test('parent combination is retained only as a related retrieval candidate',()=>
 });
 test('parent round isolates its plan and retrieves parents without repeating noisy acronym',async()=>{
  const scoring=load('library/LibraryScoring');
- const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeParentsConceptRound','verifyParentBodies'],{...load('library/ChapterSearch'),...load('library/OriginalBodyEvidence'),DebugLogger,...u,...scoring,...planner,isMainConcept:c=>c.isMain===true,buildParentRoundConcepts:()=>({parentConcepts:parents,parentNames:main.parents,sourceConcepts:[main.source]})});
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeParentsConceptRound','verifyParentBodies'],{...load('library/ParentBodySearch'),DebugLogger,...u,...scoring,...planner,isMainConcept:c=>c.isMain===true,buildParentRoundConcepts:()=>({parentConcepts:parents,parentNames:main.parents,sourceConcepts:[main.source]})});
  const p=new C(),original={se:{},plan:planner.buildSearchPlan([main],null),deferredCtx:null};
  const {p:collector,build}=collectorFixture();let round;
  p.deferredRoundBoundaryYield=async()=>{};

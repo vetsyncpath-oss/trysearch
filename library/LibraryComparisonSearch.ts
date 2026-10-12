@@ -134,8 +134,10 @@ export class LibraryComparisonSearch {
         // (se-снапшот/trace/домены/юниты/wordSequence) — read-only: трейс
         // честно аккумулирует счётчики двух раундов (pass +n, funnel —
         // последняя запись).
-        const qsA: QueryState = { ...qs, extendedPassTried: false, deferredCtx: null };
-        const qsB: QueryState = { ...qs, extendedPassTried: false, deferredCtx: null };
+        const qsA: QueryState = { ...qs, extendedPassTried: false, deferredCtx: null,
+            parentBodyContinuation: undefined, deferredPassScheduled: false, parentBodyFullPass: true };
+        const qsB: QueryState = { ...qs, extendedPassTried: false, deferredCtx: null,
+            parentBodyContinuation: undefined, deferredPassScheduled: false, parentBodyFullPass: true };
 
         // «Почти параллельные» раунды: Promise.all — I/O поиска/чтений
         // интерливится; Map-кешы контентно-ключевые, однопоточный цикл
@@ -155,6 +157,7 @@ export class LibraryComparisonSearch {
         // Сравнение уже сделало ДВА раунда — отложенный третий (HOTFIX-11)
         // не нужен: сбрасываем решение, возможно записанное раундами в ОБЩИЙ qs.
         qs.deferredCtx = null;
+        qs.parentBodyContinuation = undefined;
 
         // [S2-D / KM-18] merged === null («оба раунда пусты») → провал в
         // одиночный путь gatherInner: каскад по полному запросу + при пустоте

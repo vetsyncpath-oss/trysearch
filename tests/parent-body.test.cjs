@@ -5,7 +5,7 @@ const original=load('library/OriginalBodyEvidence'),bounds=load('library/Chapter
 const query={source:'острая задержка мочи',terms:['острая задержка мочи','urinary retention','задержка мочи'],isMain:true,class:'nosology',weight:3};
 const anatomy={source:'уретра',terms:['уретра'],isMain:false,class:'anatomy',weight:2};
 function verifier(texts,range={from:1,to:2,verified:true}){
- const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['verifyParentBodies'],{...original,...bounds,...planner,DebugLogger});
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['verifyParentBodies'],{...load('library/ParentBodySearch'),DebugLogger});
  const p=new C();let reads=0;p.deferredRoundBoundaryYield=async()=>{};
  p.host={extractPdfLink:async(path)=>({linktext:path+'.pdf',page:1}),resolvePdfFileCached:path=>new TFile(path),getChapterRange:async()=>range,pdfHelper:{findTranslationFile:async f=>new TFile(f.path+'.md'),getAvailablePages:async()=>[1,2],getTranslationForPages:async(file,pages)=>{reads++;return new Map(pages.filter(n=>texts[file.path]?.[n]).map(n=>[n,texts[file.path][n]]));}}};
  return {p,reads:()=>reads};

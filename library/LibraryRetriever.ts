@@ -1603,7 +1603,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         // deepComparisonConsolidation читает его и НЕ
                         // консолидирует comparison повторно (раунд 1 уже
                         // слил вторую главу — дубль-слияние в одном трейсе).
-                        rescueQs = { ...qs, extendedPassTried: false, deferredCtx: null };
+                        rescueQs = { ...qs, extendedPassTried: false, deferredCtx: null,
+                            parentBodyContinuation: undefined, deferredPassScheduled: false };
                         (rescueQs as any).rescueRound = roundOpts.rescueRound === true;
                         return this.gatherInner(input, roundOpts, rescueQs);
                     });
@@ -1615,6 +1616,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (rescueQs && bundle !== bundle0) {
                     qs.extendedPassTried = rescueQs.extendedPassTried;
                     qs.deferredCtx = rescueQs.deferredCtx;
+                    qs.parentBodyContinuation = rescueQs.parentBodyContinuation;
                     // [FIX P3-39 / OVERHAUL] Концепты победителя: терминальный
                     // zero-hit слой ниже ищет по qs.resolvedConcepts — прежде
                     // оставались концепты ПРОИГРАВШЕГО раунда 1 (LLM-термины

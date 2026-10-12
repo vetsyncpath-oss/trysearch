@@ -162,10 +162,11 @@ export class LibraryDeepSearch {
         // Step 5: Extract page content + build cursor.
         const result = await awaitSearch(qs.execution, () => this.deepExtractPage(state, qs));
         const proof = state.best?.originalBodyEvidence;
-        if (proof?.status === 'confirmed' && state.best && state.link) {
+        if (proof?.status === 'confirmed' && proof.current?.() !== false && state.best && state.link) {
             for (const page of proof.pages) {
                 qs.execution?.check();
                 if (qs.execution?.needsYield()) await qs.execution.yield();
+                if (proof.current?.() === false) break;
 
                 if (result.hits.some(h => h.pdfName === state.link!.linktext && h.pdfPage === page.page
                     && h.text?.includes(page.snippet))) continue;
@@ -454,7 +455,7 @@ export class LibraryDeepSearch {
         confirmed = confirmed.map(hit => {
             const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
             const proof = candidate?.originalBodyEvidence;
-            if (proof?.status !== 'confirmed' || !proof.pages.length) return hit;
+            if (proof?.status !== 'confirmed' || proof.current?.() === false || !proof.pages.length) return hit;
             return { ...hit, bodyBoost: Math.max(2, hit.bodyBoost),
                 bodyPage: proof.pages[0].page, bodySnippet: proof.pages[0].snippet };
         });

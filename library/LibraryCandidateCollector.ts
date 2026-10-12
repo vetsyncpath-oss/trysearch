@@ -322,10 +322,13 @@ export class LibraryCandidateCollector {
         // очередь не строится, bodyCheckPass работает по базовой семантике
         // (только штрафники 0.7).
         let pyramidQueue: Set<Candidate> | null = null;
+        // Parent headings are retrieval routes. Original-query body proof is done
+        // once by ParentBodySearch, not by three expanded-parent body passes here.
+        const parentRouteOnly = !!qs.parentRoundConcepts?.length;
         // [F2 FIX / ВОЛНА 3] Ранк L0 (область видимости — как у pyramidQueue:
         // объявлен до if-блока, присваивается при построении ordered).
         let l0Rank: Map<Candidate, number> | undefined;
-        if (qs.se.pyramidVerification === true && candidates.length > 0) {
+        if (!parentRouteOnly && qs.se.pyramidVerification === true && candidates.length > 0) {
             const topN = Math.max(5, Math.min(50, Math.round(qs.se.pyramidTopN)));
             // [FIX P2-7 / OVERHAUL] «Жёсткий потолок» очереди — ЧЕСТНЫЙ:
             // прежде maxQueue = Math.max(topN, pyramidMaxQueue) — topN работал
@@ -396,20 +399,24 @@ export class LibraryCandidateCollector {
         // Body-проверка: кандидаты с дискриминативным матчем, но без main —
         // проверка тела через BodySearchCache (апгрейд штрафа при находке).
         // [F2 FIX] l0Rank передаётся вниз (см. построение выше).
-        await awaitSearch(qs.execution, () => this.bodyCheckPass(candidates, concepts, qs, pyramidQueue, trace, l0Rank));
+        if (!parentRouteOnly) {
+            await awaitSearch(qs.execution, () => this.bodyCheckPass(candidates, concepts, qs, pyramidQueue, trace, l0Rank));
 
-        // [W1 / A1 — OVERHAUL v3] termPages-гражданство ВНЕ пирамиды: те же
-        // additional-only кандидаты, что не покрыты bodyCheckPass[V2] (вне
-        // очереди пирамиды, либо из outline-заметок — не .translations.md).
-        // ДО coverage-фильтра: main, найденный в теле главы, снимает
-        // additional-only дроп без floor-штрафа.
-        await awaitSearch(qs.execution, () => this.a1TermPagesCitizenship(candidates, concepts, qs, pyramidQueue, tr));
+            // [W1 / A1 — OVERHAUL v3] termPages-гражданство ВНЕ пирамиды: те же
+            // additional-only кандидаты, что не покрыты bodyCheckPass[V2] (вне
+            // очереди пирамиды, либо из outline-заметок — не .translations.md).
+            // ДО coverage-фильтра: main, найденный в теле главы, снимает
+            // additional-only дроп без floor-штрафа.
+            await awaitSearch(qs.execution, () => this.a1TermPagesCitizenship(candidates, concepts, qs, pyramidQueue, tr));
 
-        // [W2 / B1 — OVERHAUL v3] Map-rescue (тиры T1/T2/T3) + mapText для
-        // species-каскада. ПОСЛЕ A1: гражданство приоритетнее (main в теле
-        // снимает additional-only без floor); ДО coverage-фильтра: вердикты
-        // читает дроп №3 (sync-контекст не может в async-кеш).
-        await awaitSearch(qs.execution, () => this.b1MapRescuePass(candidates, concepts, qs, tr));
+            // [W2 / B1 — OVERHAUL v3] Map-rescue (тиры T1/T2/T3) + mapText для
+            // species-каскада. ПОСЛЕ A1: гражданство приоритетнее (main в теле
+            // снимает additional-only без floor); ДО coverage-фильтра: вердикты
+            // читает дроп №3 (sync-контекст не может в async-кеш).
+            await awaitSearch(qs.execution, () => this.b1MapRescuePass(candidates, concepts, qs, tr));
+        } else {
+            DebugLogger.lib?.debug?.('parents: expanded body passes skipped', { candidates: candidates.length });
+        }
 
         // Sub-step 2: coverage-фильтр.
         const filtered = this.collectCoverageFilter(candidates, concepts, forceLibraryMode, qs, tr);

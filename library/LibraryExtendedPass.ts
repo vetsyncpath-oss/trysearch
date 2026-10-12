@@ -1,6 +1,5 @@
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
-import { verifyOriginalBody } from './OriginalBodyEvidence';
-import { chapterBounds } from './ChapterSearch';
+import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
@@ -403,8 +402,7 @@ export class LibraryExtendedPass {
             candidatesFound: candidates.length,
         });
 
-        // CE-Q1: Return ALL candidates — BodyConfirmer will rank them.
-        return this.verifyParentBodies(candidates, concepts, qs);
+        return this.verifyParentBodies(candidates, concepts, qs, opts, scoreTokens);
     }
 
 
@@ -858,6 +856,7 @@ export class LibraryExtendedPass {
         const searchConcepts = parentConcepts;
         const scoringConcepts = [...parentConcepts, ...originalMainConcepts];
         // Isolate round state; the original query's plan must never be overwritten.
+        const originalQs = qs;
         qs = { ...qs, parentRoundConcepts: parentConcepts, resolvedConcepts: searchConcepts, plan: buildSearchPlanFromProvider(searchConcepts,
             () => this.host.plugin?.bodySearchCache?.getDfCorpus?.()) };
 
@@ -964,81 +963,16 @@ export class LibraryExtendedPass {
             kept.push(c);
         }
         trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: kept.length });
-        return this.verifyParentBodies(kept, concepts, qs);
+        return this.verifyParentBodies(kept, concepts, originalQs, opts, scoreTokens);
     }
 
 
     /** Parents retrieve candidates; only original-query body evidence admits them. */
-    private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState): Promise<Candidate[] | null> {
-        qs.execution?.check();
-        const plan = buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
-        const required = [...new Set([...plan.R_hard.map(c => c.idx),
-            ...concepts.map((_, i) => i).filter(i => concepts[i].isMain === true)])];
-        if (required.length === 0) return null;
-        const verified: Candidate[] = [];
-        const contentCache = new Map<string, string>();
-        const pageCache = new Map<string, Map<number, string>>();
-        // Bounded work, but not limited to the first three high-scoring headings.
-        const ranked = [...candidates].sort((a, b) => b.score - a.score).slice(0, 48);
-        for (const candidate of ranked) {
-            qs.execution?.check();
-            if (qs.execution?.needsYield()) await qs.execution.yield();
-
-            candidate.parentCandidate = true;
-            candidate.queryEvidence = 'related';
-            candidate.originalBodyEvidence = { status: 'unavailable', from: 0, to: 0, perConcept: concepts.map(() => false), pages: [] };
-            try {
-                await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
-                const link = await awaitSearch(qs.execution, () => this.host.extractPdfLink(candidate.filePath, candidate.heading, candidate.headingRaw, contentCache));
-                if (!link) continue;
-                const pdf = this.host.resolvePdfFileCached(link.linktext, candidate.filePath);
-                if (!pdf) continue;
-                const trans = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdf, qs.execution));
-                if (!trans) continue;
-                const rawRange = await awaitSearch(qs.execution, () => this.host.getChapterRange(candidate.filePath, candidate.heading, link.page, link.linktext).catch(() => null));
-                const range = chapterBounds(rawRange, link.page);
-                const available = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(trans, qs.execution));
-                const allPages = available.filter(p => p >= range.from && p <= range.to).sort((a, b) => a - b);
-                const requested = allPages.slice(0, 120);
-                if (requested.length === 0) requested.push(link.page);
-                let texts = pageCache.get(trans.path);
-                if (!texts) { texts = new Map(); pageCache.set(trans.path, texts); }
-                const missing = requested.filter(page => !texts!.has(page));
-                if (missing.length) {
-                    const loaded = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(trans, missing, pdf, undefined, false, qs.execution));
-                    for (const [page, text] of loaded) {
-                        qs.execution?.check();
-                        if (qs.execution?.needsYield()) await qs.execution.yield();
-                        texts.set(page, text);
-                    }
-                }
-                const complete = rawRange?.verified === true && allPages.length === range.to - range.from + 1
-                    && allPages.length <= 120;
-                const evidence = verifyOriginalBody(texts, requested, concepts, required, range.from, range.to,
-                    complete, qs.se.bodyReferencesPolicy !== 'badge');
-                candidate.originalBodyEvidence = evidence;
-                DebugLogger.lib?.info?.('parents: original body evidence', {
-                    heading: candidate.heading.slice(0, 80), status: evidence.status,
-                    required: required.map(i => concepts[i].source), perConcept: evidence.perConcept,
-                    range: [range.from, range.to], checkedPages: requested.length,
-                    matchedPages: evidence.pages.map(p => p.page),
-                });
-                if (evidence.status !== 'confirmed') continue;
-                candidate.queryEvidence = 'mention';
-                (candidate as Candidate & ScoredCandidateData).mapRescuePages = evidence.pages.map(p => p.page);
-                verified.push(candidate);
-            } catch (error) {
-                qs.execution?.check();
-                DebugLogger.lib?.warn?.('parents: original body evidence unavailable', {
-                    heading: candidate.heading.slice(0, 80), error: String(error),
-                });
-            }
-        }
-        DebugLogger.lib?.info?.('parents: body verification complete', {
-            candidates: candidates.length, checked: ranked.length, confirmed: verified.length,
-            unverifiedBeyondBudget: Math.max(0, candidates.length - ranked.length),
-        });
-        return verified.length ? verified : null;
+    private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState,
+        opts: LibraryGatherOptions = {}, scoreTokens: string[] = [],
+    ): Promise<Candidate[] | null> {
+        return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
+            () => this.deferredRoundBoundaryYield(qs), opts, scoreTokens);
     }
 
     public async runExtendedPass(
@@ -1907,8 +1841,12 @@ export class LibraryExtendedPass {
      * подписчики (ChatView) получают expansionReady по cursorId.
      */
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
-        if (qs.execution?.signal.aborted) return;
-        const ctx = qs.deferredCtx;
+        if (qs.execution?.signal.aborted || qs.deferredPassScheduled) return;
+        const continuation = qs.parentBodyContinuation;
+        const ctx = qs.deferredCtx ?? (continuation ? {
+            concepts: continuation.concepts, opts: continuation.opts, scoreTokens: continuation.scoreTokens,
+            minHits: qs.se.extendedPassMinCandidates ?? 5, qs,
+        } : null);
         if (!ctx) return;
         if (!bundle) return;
         // [Ф3/HF11] source='library' — родная полка каскада (бандлы body/
@@ -1924,17 +1862,20 @@ export class LibraryExtendedPass {
             DebugLogger.lib?.debug?.('[Ф3/HF11] фоновый проход не запускается: нет курсора/полки');
             return;
         }
-        if (supportedResultCount(shelf) >= ctx.minHits) {
+        if (!continuation && supportedResultCount(shelf) >= ctx.minHits) {
             DebugLogger.lib?.info?.('[Ф3/HF11] фоновый проход не нужен: полка достаточна', {
                 shelfCount: shelf.length, minHits: ctx.minHits,
             });
             return;
         }
-        if (qs.extendedPassTried) {
+        if (!continuation && qs.extendedPassTried) {
             DebugLogger.lib?.debug?.('[Ф3/HF11] фоновый проход пропущен: пасс уже сработал синхронно');
             return;
         }
-        DebugLogger.lib?.info?.('[Ф3/HF11] запуск ФОНОВОГО расширенного пасса (полка < minHits)', {
+        qs.deferredCtx = ctx;
+        qs.deferredPassScheduled = true;
+        DebugLogger.lib?.info?.('[Ф3/HF11] запуск ФОНОВОГО расширенного пасса', {
+            parentContinuation: !!continuation,
             shelfCount: shelf.length,
             minHits: ctx.minHits,
             cursorId: cursor.cursorId,
@@ -2203,7 +2144,11 @@ export class LibraryExtendedPass {
             // [Э3.1 / R-5] qs — ссылка на состояние ИСХОДНОГО запроса (из
             // deferredCtx): SE-снапшот и домены запроса честно доступны
             // фоновой цепочке; трейс — явно null (паритет: меток нет).
-            let candidates = await awaitSearch(qs.execution, () => this.runExtendedPassCore(
+            const continuation = qs.parentBodyContinuation;
+            qs.parentBodyContinuation = undefined;
+            let candidates = continuation
+                ? await awaitSearch(qs.execution, continuation.resume)
+                : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
                 ctx.concepts, ctx.opts, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
                 null, ctx.qs,
@@ -2216,7 +2161,7 @@ export class LibraryExtendedPass {
             // тонкой при живых map-строках в переводах. Анти-двойной-запуск:
             // topicsPassTried на qs исходного запроса (синхронная цепочка
             // могла уже исполнять pass — повторного скана корпуса нет).
-            if ((!candidates || candidates.length === 0)
+            if (!continuation && (!candidates || candidates.length === 0)
                 && ctx.opts.forceLibraryMode !== true
                 && ctx.qs.se.topicsPass !== false
                 && (ctx.qs as any).topicsPassTried !== true) {
@@ -2283,7 +2228,7 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            const newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf);
+            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf);
             if (newEntries.length === 0) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: все кандидаты уже на полке (дедуп)', {
                     candidates: candidates.length, durationMs: Date.now() - t0,
@@ -2296,6 +2241,10 @@ export class LibraryExtendedPass {
                 await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
+            if (bundle.cursor !== cursor) return 0;
+            newEntries = newEntries.filter(e => !e.parentCandidate ||
+                (e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() !== false));
+            if (!newEntries.length) return 0;
             cursor.shelf.push(...newEntries);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11] фоновый проход: главы ПОДГРУЖЕНЫ в полку', {

@@ -36,6 +36,8 @@ export class TranslationDocumentStore {
         valid: boolean; promise: Promise<TranslationDocument> }>();
     private retainedBytes = 0;
     private eventVersion = 0;
+    // Detached tokens keep query/shelf guards from pinning whole document snapshots.
+    private evidenceVersions = new Map<string, { valid: boolean }>();
     private counters = { reads: 0, hits: 0, joins: 0, viewBuilds: 0, evictions: 0, stale: 0 };
 
     constructor(private app: DocumentApp, private maxBytes = 24 * 1024 * 1024,
@@ -55,6 +57,20 @@ export class TranslationDocumentStore {
         // Evicted snapshots may still be held by a caller. Conservatively reject
         // those after any invalidation; retained snapshots use per-path validity.
         return doc.valid && (this.documents.get(doc.path) === doc || doc.eventVersion === this.eventVersion) && this.matches(doc.file, doc.path, doc.mtime, doc.size);
+    }
+
+    /** Guard derived query evidence without triggering another document read. */
+    captureVersion(file: DocumentFile): () => boolean {
+        const path = file.path, mtime = file.stat.mtime, size = file.stat.size;
+        const token = this.evidenceVersions.get(path) ?? { valid: true };
+        this.evidenceVersions.delete(path); this.evidenceVersions.set(path, token);
+        // A very old guard expires conservatively if its path leaves this bounded map.
+        while (this.evidenceVersions.size > 1024) {
+            const oldest = this.evidenceVersions.keys().next().value!;
+            this.evidenceVersions.get(oldest)!.valid = false;
+            this.evidenceVersions.delete(oldest);
+        }
+        return () => token.valid && this.matches(file, path, mtime, size);
     }
 
     private matches(file: DocumentFile, path: string, mtime: number, size: number): boolean {
@@ -129,6 +145,8 @@ export class TranslationDocumentStore {
 
     invalidate(path: string): void {
         this.eventVersion++;
+        const token = this.evidenceVersions.get(path);
+        if (token) { token.valid = false; this.evidenceVersions.delete(path); }
         const doc = this.documents.get(path);
         if (doc) { doc.valid = false; this.remove(path); }
         const pending = this.pending.get(path);
@@ -137,6 +155,8 @@ export class TranslationDocumentStore {
 
     clear(): void {
         this.eventVersion++; // Also invalidate snapshots already evicted from the LRU.
+        for (const token of this.evidenceVersions.values()) token.valid = false;
+        this.evidenceVersions.clear();
         for (const path of new Set([...this.documents.keys(), ...this.pending.keys()])) this.invalidate(path);
     }
 
