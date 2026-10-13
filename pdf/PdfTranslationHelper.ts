@@ -1,3 +1,5 @@
+import { awaitSearch, isSearchCancelled } from '../library/SearchExecution';
+import type { SearchExecution } from '../library/SearchExecution';
 // ============================================================================
 //  PdfTranslationHelper.ts (refactored)
 //
@@ -31,6 +33,8 @@
 // ============================================================================
 
 import { App, TFile } from 'obsidian';
+import { getTranslationDocumentStore } from './TranslationDocumentStore';
+import type { TranslationDocument } from './TranslationDocumentStore';
 import type { PdfExtractionSettings } from '../types';
 import { DEFAULT_PDF_EXTRACTION_SETTINGS } from '../types';
 import { DebugLogger } from '../DebugLogger';
@@ -66,7 +70,6 @@ import type {
 } from './PdfTranslationHelperTypes';
 import {
     DEFAULT_LAYOUT_OPTIONS,
-    PDF_CACHE_VERSION,
 } from './PdfTranslationHelperTypes';
 
 // Pure helpers.
@@ -92,6 +95,18 @@ import {
     findCurrentPageNumber,
 } from './PdfViewportDetection';
 
+// Storage instances can share a prototype method while carrying different state.
+const overlayParserKeys = new WeakMap<object, { parser: Function; id: number }>();
+let nextOverlayParserKey = 0;
+function overlayParserKey(storage: TranslationPluginLike['storage']): number {
+    let entry = overlayParserKeys.get(storage);
+    if (!entry || entry.parser !== storage.parseMarkdownOverlay) {
+        entry = { parser: storage.parseMarkdownOverlay, id: ++nextOverlayParserKey };
+        overlayParserKeys.set(storage, entry);
+    }
+    return entry.id;
+}
+
 // =========================================================================
 //  PdfTranslationHelper — Main Class
 // =========================================================================
@@ -106,22 +121,8 @@ export class PdfTranslationHelper {
     // [PDF-LAYOUT] Layout reverse-engineering options (из NoteAIAssistantSettings).
     private layoutOptions: LayoutOptions = { ...DEFAULT_LAYOUT_OPTIONS };
 
-    // [PR-6] Кеш structured text: `${transFilePath}#${page}` -> { text, mtime, version }.
-    // [S2-A / KM-9 — fix] text: string | null — негативные записи { text: null }:
-    // страница, у которой легитимно нет текста (пустые/отсутствующие оверлеи,
-    // пустое извлечение), кешируется как null, чтобы MB-файлы переводов не
-    // перечитывались и не репарсились при каждом обращении (шторм I/O при
-    // ±окнах/соседнем контексте/концентрационных партиях). Инвалидация —
-    // существующий mtime/version-гвард: правка файла перевода сбрасывает
-    // и негативы естественно.
-    private structuredTextCache: Map<string, { text: string | null; mtime: number; version: number }> = new Map();
-
-    // [S2-A / KM-9] Телеметрия негативного кеша (debug-лог, по образцу соседних счётчиков).
-    private cacheNegativeWrites = 0;
-    private cacheNegativeHits = 0;
-
-    // [PHASE 2.2] Cross-page chrome index cache.
-    private chromeIndexCache: Map<string, { chromeTexts: Set<string>; mtime: number }> = new Map();
+    // Settings-dependent text/chrome views live inside the bounded document store.
+    private extractionCacheOwner: object = {};
 
     // [P0-B / translation-memo — 2026-09-11] Мемо-кэш findTranslationFile
     // по pdfFile.path. ПРОБЛЕМА: у PDF без перевода каждый вызов ходил в
@@ -153,22 +154,19 @@ export class PdfTranslationHelper {
     /** [PR-6] Переопределить настройки extraction (для per-book тюнинга). */
     setExtractionSettings(settings: Partial<PdfExtractionSettings>): void {
         this.extractionSettings = { ...this.extractionSettings, ...settings };
-        this.structuredTextCache.clear();
-        this.chromeIndexCache.clear();
+        this.extractionCacheOwner = {};
     }
 
     /** [PDF-LAYOUT] Обновить layout reverse-engineering options. */
     setLayoutOptions(opts: Partial<LayoutOptions>): void {
         this.layoutOptions = { ...this.layoutOptions, ...opts };
-        this.structuredTextCache.clear();
-        this.chromeIndexCache.clear();
+        this.extractionCacheOwner = {};
         this.logDebug('layoutOptions updated', this.layoutOptions);
     }
 
     /** Очистить кеш structured text (manual). */
     clearStructuredTextCache(): void {
-        this.structuredTextCache.clear();
-        this.chromeIndexCache.clear();
+        this.extractionCacheOwner = {};
         this.logDebug('structuredTextCache cleared (manual)');
     }
 
@@ -223,6 +221,8 @@ export class PdfTranslationHelper {
     /** Force a re-scan for the translation plugin. */
     reconnect(): boolean {
         this.translationPlugin = null;
+        this.extractionCacheOwner = {};
+        getTranslationDocumentStore(this.app).clear();
         // [P0-B] Переподключение могло дать новый pdfToMdMap — сбрасываем мемо,
         // чтобы положительные/отрицательные результаты пересчитались.
         this.translationFileMemo.clear();
@@ -238,7 +238,8 @@ export class PdfTranslationHelper {
     //  FILE RESOLUTION — Delegated to translation plugin's pdfToMdMap
     // =========================================================================
 
-    async findTranslationFile(pdfFile: TFile): Promise<TFile | null> {
+    async findTranslationFile(pdfFile: TFile, execution?: SearchExecution): Promise<TFile | null> {
+        execution?.check();
         const plugin = this.getPlugin();
         if (!plugin) {
             DebugLogger.pdf.warn('findTranslationFile: translation plugin not available');
@@ -297,13 +298,15 @@ export class PdfTranslationHelper {
         // Slow path: storage resolution
         // [FIX-0.5] Add 5s timeout — if isReady never resolves, don't block library search.
         try {
-            await Promise.race([
+            await awaitSearch(execution, () => Promise.race([
                 plugin.isReady,
                 new Promise<void>((_, reject) =>
                     setTimeout(() => reject(new Error('plugin.isReady timeout (5s)')), 5000)
                 ),
-            ]);
+            ]));
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf.warn('findTranslationFile: isReady timeout', {
                 pdfPath: pdfFile.path,
                 error: e instanceof Error ? e.message : String(e),
@@ -314,7 +317,7 @@ export class PdfTranslationHelper {
         }
 
         try {
-            const found = await plugin.storage.findTranslationFileForPdf(pdfFile);
+            const found = await awaitSearch(execution, () => plugin.storage.findTranslationFileForPdf(pdfFile));
             if (found) {
                 DebugLogger.pdf.debug(`findTranslationFile: slow path hit`, {
                     pdfPath: pdfFile.path, mdPath: found.path,
@@ -329,6 +332,8 @@ export class PdfTranslationHelper {
                 return null;
             }
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf.warn('findTranslationFile: slow path failed', { pdfPath: pdfFile.path, error: e });
             return null;
         }
@@ -393,11 +398,12 @@ export class PdfTranslationHelper {
      * Get the list of page numbers that have translation data.
      * Uses metadataCache headings for fast synchronous result.
      */
-    async getAvailablePages(translationFile: TFile): Promise<number[]> {
+    async getAvailablePages(translationFile: TFile, execution?: SearchExecution): Promise<number[]> {
+        execution?.check();
         const cache = this.app.metadataCache.getFileCache(translationFile);
         if (!cache?.headings) {
             // [FIX-0.4] getAvailablePagesFromContent is now async (cachedRead returns Promise).
-            return await this.getAvailablePagesFromContent(translationFile);
+            return await this.getAvailablePagesFromContent(translationFile, execution);
         }
 
         const pages: number[] = [];
@@ -430,11 +436,12 @@ export class PdfTranslationHelper {
     /**
      * [STREAMLINE-8] Fallback: парсинг доступных страниц напрямую из содержимого.
      */
-    private async getAvailablePagesFromContent(translationFile: TFile): Promise<number[]> {
+    private async getAvailablePagesFromContent(translationFile: TFile, execution?: SearchExecution): Promise<number[]> {
+        execution?.check();
         try {
             // [FIX-0.4] vault.cachedRead() returns Promise<string>. Previously:
             // typeof content !== 'string' (Promise is 'object') → always [].
-            const content = await this.app.vault.cachedRead(translationFile);
+            const { content } = await getTranslationDocumentStore(this.app).get(translationFile, execution?.signal);
             if (typeof content !== 'string') return [];
             const pages: number[] = [];
             const pageRegex = /^#{1,6}\s*Page\s+(\d+)/gim;
@@ -447,6 +454,8 @@ export class PdfTranslationHelper {
             }
             return pages.sort((a, b) => a - b);
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf?.warn?.('getAvailablePagesFromContent failed', {
                 path: translationFile.path,
                 error: e instanceof Error ? e.message : String(e),
@@ -465,185 +474,74 @@ export class PdfTranslationHelper {
         pdfFile?: TFile,
         libraryHeading?: string,
         skipSemantic: boolean = false,
+        execution?: SearchExecution,
     ): Promise<string | null> {
-        const plugin = this.getPlugin();
-        if (!plugin) return null;
-
-        try {
-            // Cache lookup
-            // [S2-A / KH-4 — fix] Полный заголовок в ключе (раньше — 50-симв. префикс:
-            // вет-атласы дают длинные иерархические заголовки; два заголовка с общим
-            // 50-симв. префиксом («…Лимфопролиферативные…» / «…Лимфомы…») получали
-            // ОДИН ключ → текст семантик-блока чужой главы под цитатой текущей).
-            // Длина ключа ограничена записями оглавления (сотни симв.); кеш сессионный.
-            const headingSuffix = libraryHeading ? `#h=${libraryHeading}` : '';
-            const semanticSuffix = skipSemantic ? '#ss' : '';
-            const cacheKey = `${translationFile.path}#${pageNumber}${headingSuffix}${semanticSuffix}`;
-            const fileMtime = translationFile.stat.mtime;
-            const cached = this.structuredTextCache.get(cacheKey);
-            if (cached && cached.mtime === fileMtime && cached.version === PDF_CACHE_VERSION) {
-                // [S2-A / KM-9] Негативный хит (text === null) возвращает null БЕЗ
-                // чтения файла — семантика возврата та же, что без кеша, минус I/O.
-                if (cached.text === null) this.cacheNegativeHits++;
-                return cached.text;
-            }
-
-            const content = await this.app.vault.read(translationFile);
-
-            let resolvedPdfFile = pdfFile;
-            if (!resolvedPdfFile) {
-                resolvedPdfFile = await this.resolvePdfFromFrontmatter(translationFile);
-            }
-
-            if (!resolvedPdfFile) {
-                this.logDebug(
-                    'Cannot parse overlay: no pdfFile provided and ' +
-                    'frontmatter pdf-source could not be resolved'
-                );
-                return null;
-            }
-
-            const parsedOverlay = plugin.storage.parseMarkdownOverlay(
-                content, resolvedPdfFile
-            );
-
-            if (!parsedOverlay?.pageOverlays) return null;
-
-            const pageOverlays = parsedOverlay.pageOverlays[pageNumber];
-            if (!pageOverlays || !Array.isArray(pageOverlays) || pageOverlays.length === 0) {
-                // [S2-A / KM-9 — fix] Негативная запись: у страницы легитимно нет
-                // оверлеев → кешируем { text: null }, чтобы не перечитывать MB-файл
-                // при каждом обращении (±окна, соседний контекст, партии).
-                this.cacheNegativeWrites++;
-                this.structuredTextCache.set(cacheKey, {
-                    text: null, mtime: fileMtime,
-                    version: PDF_CACHE_VERSION,
-                });
-                return null;
-            }
-
-            // Build chrome index (cached).
-            const chromeIndex = this.buildChromeIndexCached(translationFile.path, parsedOverlay, fileMtime);
-            const text = this.extractTextFromOverlays(pageOverlays, libraryHeading, chromeIndex, skipSemantic);
-
-            if (text) {
-                this.structuredTextCache.set(cacheKey, {
-                    text, mtime: fileMtime,
-                    version: PDF_CACHE_VERSION,
-                });
-            } else {
-                // [S2-A / KM-9 — fix] Пустое извлечение — тоже негативная запись:
-                // та же семантика возврата (null), минус шторм перечитываний.
-                this.cacheNegativeWrites++;
-                this.structuredTextCache.set(cacheKey, {
-                    text: null, mtime: fileMtime,
-                    version: PDF_CACHE_VERSION,
-                });
-            }
-            return text;
-
-        } catch (e) {
-            this.logDebug('getTranslationForPage failed:', e);
-            return null;
-        }
+        const pages = await this.getTranslationForPages(
+            translationFile, [pageNumber], pdfFile, libraryHeading, skipSemantic, execution);
+        return pages.get(pageNumber) ?? null;
     }
 
-    /**
-     * Bulk variant: extract translated text for MANY pages with a SINGLE parse.
-     */
+    /** Every page/window/heading variant reuses the same raw overlay parse. */
     async getTranslationForPages(
         translationFile: TFile,
         pages: number[],
         pdfFile?: TFile,
         libraryHeading?: string,
         skipSemantic: boolean = false,
+        execution?: SearchExecution,
     ): Promise<Map<number, string>> {
+        execution?.check();
         const out = new Map<number, string>();
-        const plugin = this.getPlugin();
-        if (!plugin || !pages || pages.length === 0) return out;
-
+        if (!pages?.length) return out;
         try {
-            const fileMtime = translationFile.stat.mtime;
-            let resolvedPdfFile = pdfFile;
-            if (!resolvedPdfFile) {
-                resolvedPdfFile = await this.resolvePdfFromFrontmatter(translationFile);
-            }
-            if (!resolvedPdfFile) return out;
-
-            // [NOTE] Cache key использует headingSuffix + semanticSuffix — разные
-            // heading/skipSemantic дают разный extraction. Ранее write-ключ в этой
-            // функции НЕ включал semanticSuffix (P0-bug из аудита). Теперь
-            // унифицировано: и lookup, и write используют один формат.
-            // [S2-A / KH-4 — fix] Полный заголовок в ключе (см. getTranslationForPage).
-            const headingSuffix = libraryHeading ? `#h=${libraryHeading}` : '';
-            const semanticSuffix = skipSemantic ? '#ss' : '';
-            const toParse: number[] = [];
-            for (const p of pages) {
-                const cacheKey = `${translationFile.path}#${p}${headingSuffix}${semanticSuffix}`;
-                const cached = this.structuredTextCache.get(cacheKey);
-                if (cached && cached.mtime === fileMtime
-                    && cached.version === PDF_CACHE_VERSION) {
-                    if (typeof cached.text === 'string' && cached.text) {
-                        out.set(p, cached.text);
-                    } else {
-                        // [S2-A / KM-9 — fix] Негативный хит: страница легитимно
-                        // пуста → исключаем из toParse БЕЗ перечитывания файла.
-                        // cached.text === null при валидном mtime/version — иначе
-                        // null неотличим от «не смотрели».
-                        this.cacheNegativeHits++;
-                    }
-                } else {
-                    toParse.push(p);
-                }
-            }
-
-            if (toParse.length === 0) return out;
-
-            const content = await this.app.vault.read(translationFile);
-            const parsed = plugin.storage.parseMarkdownOverlay(content, resolvedPdfFile);
-            if (!parsed?.pageOverlays) return out;
-
-            const chromeIndex = this.buildChromeIndexCached(translationFile.path, parsed, fileMtime);
-
-            for (const p of toParse) {
-                const ov = parsed.pageOverlays[p];
-                if (ov && Array.isArray(ov) && ov.length > 0) {
-                    const text = this.extractTextFromOverlays(ov, libraryHeading, chromeIndex, skipSemantic);
-                    if (text && text.trim()) {
-                        out.set(p, text);
-                        // [FIX] Унифицированный cache-key с semanticSuffix.
-                        this.structuredTextCache.set(
-                            `${translationFile.path}#${p}${headingSuffix}${semanticSuffix}`,
-                            { text, mtime: fileMtime, version: PDF_CACHE_VERSION }
-                        );
-                    } else {
-                        // [S2-A / KM-9 — fix] Пустое извлечение — негативная запись.
-                        this.cacheNegativeWrites++;
-                        this.structuredTextCache.set(
-                            `${translationFile.path}#${p}${headingSuffix}${semanticSuffix}`,
-                            { text: null, mtime: fileMtime, version: PDF_CACHE_VERSION }
-                        );
-                    }
-                } else {
-                    // [S2-A / KM-9 — fix] Страницы без оверлеев — негативная запись.
-                    this.cacheNegativeWrites++;
-                    this.structuredTextCache.set(
-                        `${translationFile.path}#${p}${headingSuffix}${semanticSuffix}`,
-                        { text: null, mtime: fileMtime, version: PDF_CACHE_VERSION }
-                    );
-                }
-            }
-            // [S2-A / KM-9] Телеметрия негативного кеша (по образцу соседних debug-строк).
-            if (this.cacheNegativeHits > 0 || this.cacheNegativeWrites > 0) {
-                this.logDebug('structuredTextCache negative entries (KM-9):', {
-                    negativeHits: this.cacheNegativeHits,
-                    negativeWrites: this.cacheNegativeWrites,
-                });
+            const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(translationFile, pdfFile, execution));
+            if (!loaded) return out;
+            const { doc, parsed, pdfKey } = loaded;
+            const store = getTranslationDocumentStore(this.app);
+            const chromeIndex = this.buildChromeIndexCached(doc, parsed, pdfKey);
+            for (const page of new Set(pages)) {
+                execution?.check();
+                if (execution?.needsYield()) await execution.yield();
+                const key = JSON.stringify(['text', pdfKey, page, libraryHeading ?? '', skipSemantic]);
+                const text = store.view(doc, this.extractionCacheOwner, key, () => {
+                    const overlays = parsed.pageOverlays[page];
+                    if (!Array.isArray(overlays) || !overlays.length) return null;
+                    const text = this.extractTextFromOverlays(overlays, libraryHeading, chromeIndex, skipSemantic);
+                    return text?.trim() ? text : null;
+                }, text => (text?.length ?? 0) * 2);
+                if (text) out.set(page, text);
             }
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             this.logDebug('getTranslationForPages failed:', e);
         }
         return out;
+    }
+
+    private async loadOverlayDocument(translationFile: TFile, pdfFile?: TFile, execution?: SearchExecution): Promise<{
+        doc: TranslationDocument; parsed: ParsedOverlay; pdfKey: string;
+    } | null> {
+        execution?.check();
+        const plugin = this.getPlugin();
+        if (!plugin) return null;
+        const resolvedPdf = pdfFile ?? await awaitSearch(execution, () => this.resolvePdfFromFrontmatter(translationFile));
+        if (!resolvedPdf) return null;
+        const store = getTranslationDocumentStore(this.app);
+        const doc = await store.get(translationFile, execution?.signal);
+        execution?.check();
+        // Parser identity and PDF identity affect raw overlays, heading/settings do not.
+        const pdfKey = JSON.stringify([overlayParserKey(plugin.storage), resolvedPdf.path, resolvedPdf.stat.mtime, resolvedPdf.stat.size]);
+        const parser = plugin.storage.parseMarkdownOverlay;
+        const parsed = await awaitSearch(execution, () => store.view(doc, parser, pdfKey,
+            content => {
+                const parsed = parser.call(plugin.storage, content, resolvedPdf);
+                if (!parsed?.pageOverlays) throw new Error('Overlay parser returned no page data');
+                return parsed;
+            },
+            () => doc.content.length * 4));
+        if (!parsed?.pageOverlays) return null;
+        return { doc, parsed, pdfKey };
     }
 
     // =========================================================================
@@ -708,6 +606,7 @@ export class PdfTranslationHelper {
         page: number,
         pdfFile?: TFile,
         headingText: string = '',
+        execution?: SearchExecution,
     ): Promise<{ t: number } | null> {
         try {
             // Validate inputs.
@@ -739,31 +638,9 @@ export class PdfTranslationHelper {
                 return null;
             }
 
-            // 3. Load translation file + parse overlays (same pattern as
-            //    getTranslationForPage, but without structuredTextCache —
-            //    getHeadingPosition is called rarely and the result depends
-            //    on headingText which is per-call).
-            const content = await this.app.vault.read(translationFile);
-
-            // [PR-20] Explicit TFile | null | undefined widening — matches the
-            // pattern in getTranslationForPage / getTranslationForPages but
-            // avoids the `TFile | null not assignable to TFile | undefined`
-            // strict-mode TS error (the same error exists pre-existing in
-            // getTranslationForPage line 396 and getTranslationForPages line
-            // 454, but is harmless in Obsidian's actual build environment).
-            let resolvedPdfFile: TFile | null | undefined = pdfFile;
-            if (!resolvedPdfFile) {
-                resolvedPdfFile = await this.resolvePdfFromFrontmatter(translationFile);
-            }
-            if (!resolvedPdfFile) {
-                DebugLogger.pdf.debug('getHeadingPosition: cannot resolve PDF file', {
-                    page, transFile: translationFile.path,
-                });
-                return null;
-            }
-
-            const parsedOverlay = plugin.storage.parseMarkdownOverlay(content, resolvedPdfFile);
-            if (!parsedOverlay?.pageOverlays) return null;
+            const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(translationFile, pdfFile, execution));
+            if (!loaded) return null;
+            const { doc, parsed: parsedOverlay, pdfKey } = loaded;
 
             const pageOverlays = parsedOverlay.pageOverlays[page];
             if (!pageOverlays || !Array.isArray(pageOverlays) || pageOverlays.length === 0) {
@@ -778,8 +655,7 @@ export class PdfTranslationHelper {
             //    — same chrome/references/single-letter filtering as the main
             //    extraction pipeline. Ensures heading matching sees the same
             //    items that extractSemanticBlock would.
-            const fileMtime = translationFile.stat.mtime;
-            const chromeIndex = this.buildChromeIndexCached(translationFile.path, parsedOverlay, fileMtime);
+            const chromeIndex = this.buildChromeIndexCached(doc, parsedOverlay, pdfKey);
             const { items } = this.buildNormalizedItems(pageOverlays, chromeIndex);
             if (items.length === 0) {
                 DebugLogger.pdf.debug('getHeadingPosition: no normalized items after filter', {
@@ -902,6 +778,8 @@ export class PdfTranslationHelper {
 
             return { t: topItem.item.t };
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
+            execution?.check();
             DebugLogger.pdf.debug('getHeadingPosition: failed', {
                 page,
                 headingText: headingText?.slice(0, 50),
@@ -1052,16 +930,12 @@ export class PdfTranslationHelper {
      * manages the cache.
      */
     private buildChromeIndexCached(
-        transFilePath: string,
-        parsedOverlay: ParsedOverlay,
-        fileMtime: number,
+        doc: TranslationDocument, parsedOverlay: ParsedOverlay, pdfKey: string,
     ): Set<string> {
-        const cached = this.chromeIndexCache.get(transFilePath);
-        if (cached && cached.mtime === fileMtime) return cached.chromeTexts;
-
-        const chromeTexts = buildChromeIndex(transFilePath, parsedOverlay, fileMtime);
-        this.chromeIndexCache.set(transFilePath, { chromeTexts, mtime: fileMtime });
-        return chromeTexts;
+        return getTranslationDocumentStore(this.app).view(doc, this.extractionCacheOwner,
+            JSON.stringify(['chrome', pdfKey]),
+            () => buildChromeIndex(doc.path, parsedOverlay, doc.mtime),
+            texts => { let bytes = 0; for (const text of texts) bytes += text.length * 2 + 64; return bytes; });
     }
 
     /**

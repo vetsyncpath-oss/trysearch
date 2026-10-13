@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryCursorNavigator.ts — навигация по курсору: stepInBook /
 //  stepInBodyShelf / gatherContinue / переключение книги и полки.
@@ -14,7 +15,7 @@
 
 import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { buildMapRescueQueryPack, evaluateMapRescue, phraseIntersectPages } from '../TextUtils';
+import { buildMapRescueQueryPack, evaluateMapRescue } from '../TextUtils';
 import type { LibraryBundle, LibraryCursor, ShelfEntry, LibraryDeepOptions, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import { LIBRARY_CURSOR_VERSION, newCursorId } from './LibraryRetrieverTypes';
 import type { QueryState } from './LibraryQueryState';
@@ -48,6 +49,7 @@ export class LibraryCursorNavigator {
         bundle: LibraryBundle, prevCursor: LibraryCursor,
         qs: QueryState, // состояние запроса
     ): Promise<LibraryBundle> {
+        qs.execution?.check();
         // Разложен на 3 под-шага: резолв PDF-ссылки → глава/страница → сборка.
         if (!prevCursor.shelf || targetIndex < 0 || targetIndex >= prevCursor.shelf.length) {
             bundle.source = 'none'; bundle.hits = []; bundle.cursor = prevCursor;
@@ -58,7 +60,7 @@ export class LibraryCursorNavigator {
         const target = shelf[targetIndex];
 
         // Под-шаг 1: резолв PDF-ссылки.
-        const { link, pdfFile, transFile } = await this.switchResolvePdf(target, opts);
+        const { link, pdfFile, transFile } = await awaitSearch(qs.execution, () => this.switchResolvePdf(target, opts));
         if (!link || !pdfFile || !transFile) {
             return this.host.bodyContour.useOutlineNoteAsFallback(
                 target, link, opts, bundle, shelf, prevCursor, targetIndex
@@ -66,7 +68,7 @@ export class LibraryCursorNavigator {
         }
 
         // Под-шаг 2: диапазон главы + первая непустая страница.
-        const pageResult = await this.switchResolveChapter(target, link, transFile, pdfFile, opts, prevCursor, qs);
+        const pageResult = await awaitSearch(qs.execution, () => this.switchResolveChapter(target, link, transFile, pdfFile, opts, prevCursor, qs));
         if (!pageResult) {
             return this.host.bodyContour.useOutlineNoteAsFallback(
                 target, link, opts, bundle, shelf, prevCursor, targetIndex
@@ -84,15 +86,16 @@ export class LibraryCursorNavigator {
     private async switchResolvePdf(
         target: ShelfEntry, opts: LibraryGatherOptions,
     ): Promise<{ link: { linktext: string; page: number; raw: string } | null; pdfFile: TFile | null; transFile: TFile | null }> {
+        opts.execution?.check();
         const contentCache = new Map<string, string>();
         let link: { linktext: string; page: number; raw: string } | null = null;
 
         if (target.pdfLinktext && target.page !== undefined && target.rawCite) {
             link = { linktext: target.pdfLinktext, page: target.page, raw: target.rawCite };
         } else {
-            link = await this.host.extractPdfLink(
+            link = await awaitSearch(opts.execution, () => this.host.extractPdfLink(
                 target.outlinePath, target.heading, target.headingRaw || '', contentCache
-            );
+            ));
             if (link) {
                 target.pdfLinktext = link.linktext;
                 target.page = link.page;
@@ -106,7 +109,7 @@ export class LibraryCursorNavigator {
         const pdfFile = this.host.resolvePdfFileCached(link.linktext, target.outlinePath);
         if (!(pdfFile instanceof TFile)) return { link, pdfFile: null, transFile: null };
 
-        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        const transFile = await awaitSearch(opts.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, opts.execution));
         return { link, pdfFile, transFile };
     }
 
@@ -118,13 +121,14 @@ export class LibraryCursorNavigator {
         prevCursor: LibraryCursor,
         qs: QueryState, // состояние запроса
     ): Promise<{ firstPage: number; focusPage?: number; pageText: string; from: number; to: number; chapterPages: number[]; kind: string; articleChunkIndex: number | undefined } | null> {
+        qs.execution?.check();
         const contentCache = new Map<string, string>();
-        const range = await this.host.shelfAssembly.chapterPageRange(target.outlinePath, link, contentCache, target.heading);
+        const range = await awaitSearch(qs.execution, () => this.host.shelfAssembly.chapterPageRange(target.outlinePath, link, contentCache, target.heading));
         // getAvailablePages асинхронный: контент-фолбэк внутри ждёт cachedRead.
-        const availArr = await this.host.pdfHelper.getAvailablePages(transFile);
+        const availArr = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile, qs.execution));
         const avail = new Set(availArr);
 
-        const kind = await this.host.detectLibraryFileKind(target.outlinePath, link, availArr.length, contentCache, qs);
+        const kind = await awaitSearch(qs.execution, () => this.host.detectLibraryFileKind(target.outlinePath, link, availArr.length, contentCache, qs));
         let from: number, to: number;
         let articleChunkIndex: number | undefined;
         let chapterPages: number[];
@@ -142,10 +146,10 @@ export class LibraryCursorNavigator {
             let boundaryCorrectedTo: number | undefined;
             if (range?.nextHeading && pdfFile && transFile) {
                 try {
-                    const nextCheck = await this.host.shelfAssembly.checkNextChapterStart(range, transFile, pdfFile);
+                    const nextCheck = await awaitSearch(qs.execution, () => this.host.shelfAssembly.checkNextChapterStart(range, transFile, pdfFile));
                     extendedPages = nextCheck.extendedPages;
                     boundaryCorrectedTo = nextCheck.correctedTo;
-                } catch (e) { /* не критично */ }
+                } catch (e) { qs.execution?.check(); /* не критично */ }
             }
             const result = this.host.shelfAssembly.buildChapterPagesFromRange(range, link, avail, extendedPages, boundaryCorrectedTo);
             from = result.from; to = result.to; chapterPages = result.chapterPages;
@@ -169,22 +173,28 @@ export class LibraryCursorNavigator {
         // Базовой страницей становится лучшая фокус-страница (паритет с
         // deep-победителем: mapFocus → bodyPageBoost → first), остальной
         // фокус идёт догрузкой к additional-страницам.
-        const focusPagesAll = await this.resolveSwitchFocusPages(
+        const focusPagesAll = await awaitSearch(qs.execution, () => this.resolveSwitchFocusPages(
             prevCursor, target, transFile, pdfFile, chapterPages,
-        );
+        ));
 
         let firstPage = chapterPages[0];
         let pageText: string | null = null;
         let focusPage: number | undefined;
         for (const p of focusPagesAll) {
-            const txt = await this.host.pdfHelper.getTranslationForPage(transFile, p, pdfFile);
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
+            const txt = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(transFile, p, pdfFile, undefined, undefined, qs.execution));
             if (txt && txt.trim()) {
                 firstPage = p; pageText = txt; focusPage = p; break;
             }
         }
         if (!pageText) {
             for (const p of chapterPages) {
-                const txt = await this.host.pdfHelper.getTranslationForPage(transFile, p, pdfFile);
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                const txt = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(transFile, p, pdfFile, undefined, undefined, qs.execution));
                 if (txt && txt.trim()) { firstPage = p; pageText = txt; break; }
             }
         }
@@ -201,10 +211,13 @@ export class LibraryCursorNavigator {
         if (prevCursor.additionalConcepts && prevCursor.additionalConcepts.length > 0 && chapterPages.length > 1) {
             const additionalTerms = prevCursor.additionalConcepts.flatMap(c => c.terms);
             if (additionalTerms.length > 0) {
-                const bestPages = await this.host.deep.findBestPagesForTerms(
+                const bestPages = await awaitSearch(qs.execution, () => this.host.deep.findBestPagesForTerms(
                     transFile, chapterPages, additionalTerms, pdfFile, target.heading,
-                );
+                ));
                 for (const p of bestPages) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     if (p !== firstPage && !additionalPages.includes(p)) additionalPages.push(p);
                 }
             }
@@ -214,11 +227,14 @@ export class LibraryCursorNavigator {
             .slice(0, SWITCH_ADDITIONAL_PAGES_CAP);
         if (additionalPages.length > 0) {
             // Догружаем additional/фокус-страницы и объединяем с первой.
-            const pageTextMap = await this.host.pdfHelper.getTranslationForPages(
+            const pageTextMap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                 transFile, [firstPage, ...additionalPages].sort((a, b) => a - b), pdfFile, target.heading,
-            );
+             undefined, qs.execution));
             const parts: string[] = [];
             for (const p of [firstPage, ...additionalPages].sort((a, b) => a - b)) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const txt = pageTextMap.get(p);
                 if (!txt || !txt.trim()) continue;
                 parts.push(`--- стр. ${p} ---\n${txt}`);
@@ -251,8 +267,7 @@ export class LibraryCursorNavigator {
      *   (b) eager-карта (topicPages из BodySearchCache v5): строки окна главы
      *       × evaluateMapRescue (пакет запроса из cursor-концептов +
      *       uncoveredTokens) — тиры T1/T2 дают matched pages;
-     *   (c) termPages: phrase-intersect многословных main-фраз (все слова
-     *       фразы на одной странице) — «задержка мочи»;
+     *   (c) termPages + проверка реального текста многословных main-фраз;
      *   (d) body-скан findBestPagesForTerms по непокрытым токенам (редкие
      *       дискриминаторы: «солидная»).
      * Все каналы try/catch — сбой любого не роняет switch (старое поведение).
@@ -316,19 +331,15 @@ export class LibraryCursorNavigator {
                             }
                         }
                     }
-                    // (c) phrase-intersect многословных main-фраз по termPages.
-                    if (pack && entry.termPages && typeof entry.termPages.get === 'function') {
-                        const minPage = Math.min(...chapterPages);
-                        const maxPage = Math.max(...chapterPages);
-                        for (const words of pack.phrases) {
-                            if (!words || words.length < 2) continue;
-                            try {
-                                const pages = phraseIntersectPages(
-                                    entry.termPages as Map<string, number[]>,
-                                    words, minPage - 1, maxPage + 1,
-                                );
-                                if (pages && pages.length > 0) addIfInChapter(pages[0]);
-                            } catch { /* фраза — non-fatal */ }
+                    // (c) Actual phrase evidence, not just same-page word postings.
+                    if (pack && chapterPages.length > 0 && typeof bsc.getConceptPageEvidence === 'function') {
+                        const phraseConcepts = pack.phrases.filter(words => words.length >= 2)
+                            .map(words => ({ terms: [words.join(' ')] }));
+                        const evidence = await bsc.getConceptPageEvidence(
+                            transFile.path, phraseConcepts, Math.min(...chapterPages), Math.max(...chapterPages),
+                        );
+                        if (evidence.verified) {
+                            for (const pages of evidence.perConceptPages) for (const page of pages) addIfInChapter(page);
                         }
                     }
                 }
@@ -421,6 +432,7 @@ export class LibraryCursorNavigator {
     public async gatherContinue(
         cursor: LibraryCursor, opts: LibraryGatherOptions, bundle: LibraryBundle,
     ): Promise<LibraryBundle> {
+        opts.execution?.check();
         const dir: 1 | -1 = opts.deep?.direction ?? 1;
 
         // Obsidian-search курсоры не имеют PDF — next/prev не поддерживается:
@@ -456,7 +468,8 @@ export class LibraryCursorNavigator {
         cursor: LibraryCursor, opts: LibraryGatherOptions, bundle: LibraryBundle,
         dir: 1 | -1,
     ): Promise<LibraryBundle> {
-        const result = await this.stepInBook(cursor, opts, bundle, dir);
+        opts.execution?.check();
+        const result = await awaitSearch(opts.execution, () => this.stepInBook(cursor, opts, bundle, dir));
 
         // Если stepInBook что-то нашёл — возвращаем как есть.
         if (result.hits.length > 0) return result;
@@ -494,11 +507,12 @@ export class LibraryCursorNavigator {
         cursor: LibraryCursor, opts: LibraryGatherOptions,
         bundle: LibraryBundle, dir: 1 | -1,
     ): Promise<LibraryBundle> {
+        opts.execution?.check();
         // Пустой/stale availablePages (например, outline .md отредактирован
         // после создания курсора) — пересчитываем диапазон главы.
         if (cursor.availablePages.length === 0
             || (cursor.currentPage && !cursor.availablePages.includes(cursor.currentPage))) {
-            const recomputed = await this.host.summary.recomputeChapterRange(cursor);
+            const recomputed = await awaitSearch(opts.execution, () => this.host.summary.recomputeChapterRange(cursor));
             if (recomputed && recomputed.availablePages.length > 0) {
                 DebugLogger.lib?.info?.('stepInBook: recomputed chapter range (cursor had stale/empty availablePages)', {
                     oldLen: cursor.availablePages.length,
@@ -523,7 +537,7 @@ export class LibraryCursorNavigator {
                 chapterTo: cursor.chapterTo,
                 currentPage: cursor.currentPage,
             });
-            const recomputed = await this.host.summary.recomputeChapterRange(cursor);
+            const recomputed = await awaitSearch(opts.execution, () => this.host.summary.recomputeChapterRange(cursor));
             if (recomputed && recomputed.availablePages.length > 0) {
                 cursor = { ...cursor, ...recomputed };
             }
@@ -540,7 +554,7 @@ export class LibraryCursorNavigator {
         const { candidates, willBeyond } = this.stepSelectPages(cursor, dir);
 
         // Под-шаг 3: загрузка первой непустой страницы.
-        const loadResult = await this.stepLoadPage(cursor, candidates, willBeyond, maxChars, dir);
+        const loadResult = await awaitSearch(opts.execution, () => this.stepLoadPage(cursor, candidates, willBeyond, maxChars, dir));
         if (loadResult.bundle) return loadResult.bundle;
 
         // Под-шаг 4: сборка результата и обновление курсора.
@@ -776,6 +790,7 @@ export class LibraryCursorNavigator {
         // UI-вход (switch-to-index из ChatView): свежее состояние запроса
         // (SE-снапшот на старте, без трейса).
         const qs = this.host.newQueryState();
+        qs.execution = opts.execution;
         if (cursor.isBodyShelf) {
             return this.host.bodyContour.gatherBodySwitchToIndex(cursor, targetIndex, opts, qs);
         }

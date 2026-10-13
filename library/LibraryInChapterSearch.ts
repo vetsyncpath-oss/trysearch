@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryInChapterSearch.ts — in-chapter контур: поиск слов внутри открытой
 //  главы (BM25 page-level), дозагрузка страниц по словам, кеш текста глав.
@@ -50,6 +51,7 @@ export class LibraryInChapterSearch {
     public async gatherWithinCursorMultiPage(
         cursor: LibraryCursor, query: string, opts: LibraryDeepOptions = {},
     ): Promise<LibraryBundle> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         const bundle: LibraryBundle = { note: null, hits: [], source: 'none', alternatives: [] };
         const q = (query || '').trim();
@@ -94,7 +96,7 @@ export class LibraryInChapterSearch {
                 transFile, cursor.availablePages, pdfFile,
                 this.host.headingForExtraction(cursor.heading),
             );
-            this.populateChapterCache(cursor, textMap);
+            this.populateChapterCache(cursor, textMap, cacheGeneration);
         }
 
         // 3. Первая страница — всегда (текущая или первая доступная).
@@ -118,6 +120,16 @@ export class LibraryInChapterSearch {
                 additionalPages: bestPages,
                 pagesToLoad,
             });
+        }
+
+        // A cache hit may contain only one previously opened page.
+        const missingPages = pagesToLoad.filter(page => !textMap.has(page));
+        if (missingPages.length > 0) {
+            const loaded = await this.host.pdfHelper.getTranslationForPages(
+                transFile, missingPages, pdfFile, this.host.headingForExtraction(cursor.heading),
+            );
+            textMap = new Map([...textMap, ...loaded]);
+            this.populateChapterCache(cursor, textMap, cacheGeneration);
         }
 
         // 5. Конкатенация страниц (по возрастанию — естественный порядок чтения).
@@ -191,7 +203,8 @@ export class LibraryInChapterSearch {
      * обновляется (touch), при переполнении выселяется старейший по порядку
      * вставки (Map хранит порядок вставки).
      */
-    public populateChapterCache(cursor: LibraryCursor, textMap: Map<number, string>): void {
+    public populateChapterCache(cursor: LibraryCursor, textMap: Map<number, string>, generation: number): void {
+        if (generation !== this.host.chapterCacheGeneration) return;
         if (!textMap || textMap.size === 0) return;
         const newKey = this.chapterCacheKey(cursor);
         // [H-4 FIX / ВОЛНА 3] Существующая запись читается ДО LRU-delete и
@@ -238,6 +251,7 @@ export class LibraryInChapterSearch {
      * на pill. null — любая неудача.
      */
     async loadSinglePage(cursor: LibraryCursor, page: number): Promise<string | null> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
 
         // 1. Кеш текста главы.
@@ -270,7 +284,7 @@ export class LibraryInChapterSearch {
         // cursor-scoped-поиск / buildChapterMapInBackground для той же
         // страницы получат cache hit вместо повторной загрузки.
         if (text && text.trim()) {
-            this.populateChapterCache(cursor, new Map([[page, text]]));
+            this.populateChapterCache(cursor, new Map([[page, text]]), cacheGeneration);
         }
 
         return text || null;
@@ -316,6 +330,8 @@ export class LibraryInChapterSearch {
         query: string,
         qs: QueryState, // состояние запроса (создано в searchWithinChapter)
     ): Promise<{ found: boolean; page?: number; pageText?: string; allMatchingPages?: number[] }> {
+        qs.execution?.check();
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) {
             return { found: false };
@@ -328,14 +344,15 @@ export class LibraryInChapterSearch {
         //    между поиском и retrieval.
         let concepts: Concept[] = [];
         try {
-            concepts = await buildConcepts(
+            concepts = await awaitSearch(qs.execution, () => buildConcepts(
                 q,
                 this.host.aliasState,
                 this.host.classifierCache,
                 this.host.plugin,
                 { useVaultContext: true, useIntentResolver: true },
-            );
+            ));
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('searchWithinChapter: buildConcepts failed, falling back to plain tokens', {
                 query: q.slice(0, 60),
                 error: e instanceof Error ? e.message : String(e),
@@ -364,7 +381,7 @@ export class LibraryInChapterSearch {
         if (!this.host.ensurePdfHelper()) return { found: false };
         const pdfFile = this.host.resolvePdfFileCached(cursor.pdfLinktext, cursor.outlinePath);
         if (!(pdfFile instanceof TFile)) return { found: false };
-        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
         if (!transFile) return { found: false };
 
         try {
@@ -373,7 +390,7 @@ export class LibraryInChapterSearch {
             // chapterPages — расширяем поиск на ±10 страниц вокруг главы (не на
             // всю книгу — дорого).
             // getAvailablePages асинхронен (content-fallback ждёт cachedRead).
-            const allBookPages = (await this.host.pdfHelper.getAvailablePages(transFile)).slice().sort((a, b) => a - b);
+            const allBookPages = (await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile, qs.execution))).slice().sort((a, b) => a - b);
             const chapterPagesSet = new Set(cursor.availablePages);
             const hasMorePages = allBookPages.some(p => !chapterPagesSet.has(p));
 
@@ -399,12 +416,15 @@ export class LibraryInChapterSearch {
                     .filter(p => !(pageTextMap.get(p) ?? '').trim());
                 if (missingPages.length > 0) {
                     try {
-                        const loaded = await this.host.pdfHelper.getTranslationForPages(
+                        const loaded = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                             transFile, missingPages, pdfFile,
                             this.host.headingForExtraction(cursor.heading),
-                        );
+                         undefined, qs.execution));
                         let mergedPages = 0;
                         for (const [p, txt] of loaded) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             if ((txt ?? '').trim() && !(pageTextMap.get(p) ?? '').trim()) {
                                 pageTextMap.set(p, txt);
                                 mergedPages++;
@@ -416,6 +436,7 @@ export class LibraryInChapterSearch {
                             });
                         }
                     } catch (e) {
+                        qs.execution?.check();
                         // деградация: сканируем кешированное подмножество
                         DebugLogger.lib?.warn?.('searchWithinChapter: дозагрузка частичного кеша не удалась (non-fatal)', {
                             missing: missingPages.length,
@@ -424,11 +445,11 @@ export class LibraryInChapterSearch {
                     }
                 }
             } else {
-                pageTextMap = await this.host.pdfHelper.getTranslationForPages(
+                pageTextMap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                     transFile, cursor.availablePages, pdfFile,
                     this.host.headingForExtraction(cursor.heading),
-                );
-                this.populateChapterCache(cursor, pageTextMap);
+                 undefined, qs.execution));
+                this.populateChapterCache(cursor, pageTextMap, cacheGeneration);
             }
 
             // Скорим ВСЕ подходящие страницы (не только лучшую): возвращаем
@@ -468,7 +489,7 @@ export class LibraryInChapterSearch {
                             transPath = (this.host.plugin as any)?.pdfToMdMap?.get(cursor.pdfPath) ?? null;
                         }
                         if (transPath) {
-                            const entry = await bodySearchCache.get(transPath);
+                            const entry = await awaitSearch(qs.execution, () => bodySearchCache.get(transPath));
                             termPages = entry?.termPages ?? null;
                             N = entry?.pagesCount ?? 0;
                         }
@@ -495,8 +516,14 @@ export class LibraryInChapterSearch {
                         termPages = new Map();
                         N = allBookPages.length > 0 ? allBookPages.length : pageTextMap.size;
                         for (const [pNo, pTxt] of pageTextMap) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             const lower = pTxt.toLowerCase();
                             for (const term of expandedTerms) {
+                                qs.execution?.check();
+                                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                 if (term.length < 3) continue;
                                 const key = foldYo(term.toLowerCase());
                                 if (wbContainsStem(lower, term)) {
@@ -530,6 +557,7 @@ export class LibraryInChapterSearch {
                         } as import('./BodySearchScoring').ScoringFileEntry;
                     }
                 } catch (e) {
+                    qs.execution?.check();
                     DebugLogger.lib?.debug?.('searchWithinChapter: BM25 setup failed (fallback local)', {
                         error: e instanceof Error ? e.message : String(e),
                     });
@@ -555,7 +583,7 @@ export class LibraryInChapterSearch {
                     );
                     requiredRoles = chapterRoles.filter(r => r.required);
                 }
-            } catch { /* градация не имеет права ломать поиск — flat-семантика */ }
+            } catch { qs.execution?.check(); /* градация не имеет права ломать поиск — flat-семантика */ }
             let requiredGateRejected = 0;
             /** [§11.3-6] Присутствие концепта роли на странице (стем). */
             const rolePresent = (role: ChapterConceptRole, lowerText: string): boolean =>
@@ -619,6 +647,7 @@ export class LibraryInChapterSearch {
                         }
                         return flat;
                     } catch (e) {
+                        qs.execution?.check();
                         // Падаем на локальный скоринг — BM25 не имеет права
                         // ломать поиск. [FIX P1-1 / OVERHAUL] Больше НЕ молча:
                         // счётчик фолбэка с warn-логом — до фикса канал падал
@@ -644,6 +673,9 @@ export class LibraryInChapterSearch {
             // без слова вида (R1: «морская свинка обязана проверяться»)
             // не попадает в выдачу, даже если скорится высоко.
             for (const p of cursor.availablePages) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const txt = pageTextMap.get(p);
                 if (!txt || !txt.trim()) continue;
                 if (requiredRoles.length > 0) {
@@ -709,11 +741,14 @@ export class LibraryInChapterSearch {
                         extendedPages: extendedPages.length,
                         range: `${from}..${to}`,
                     });
-                    const extendedMap = await this.host.pdfHelper.getTranslationForPages(
+                    const extendedMap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                         transFile, extendedPages, pdfFile,
                         this.host.headingForExtraction(cursor.heading),
-                    );
+                     undefined, qs.execution));
                     for (const p of extendedPages) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         const txt = extendedMap.get(p);
                         if (!txt || !txt.trim()) continue;
                         // [KM-17 / P0-c — вариант Б по спеке §6.4] Расширенные
@@ -783,6 +818,7 @@ export class LibraryInChapterSearch {
 
             return { found: false };
         } catch (e) {
+            qs.execution?.check();
             debug?.debug?.('searchWithinChapter: failed', {
                 query: q.slice(0, 60),
                 error: e instanceof Error ? e.message : String(e),
@@ -805,6 +841,7 @@ export class LibraryInChapterSearch {
         cursor: LibraryCursor,
         pages: number[],
     ): Promise<Map<number, string>> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const out = new Map<number, string>();
         if (!cursor || !pages || pages.length === 0) return out;
         if (!this.host.ensurePdfHelper()) return out;
@@ -822,7 +859,7 @@ export class LibraryInChapterSearch {
             }
             // Пополняем кеш текста главы.
             if (out.size > 0) {
-                this.populateChapterCache(cursor, out);
+                this.populateChapterCache(cursor, out, cacheGeneration);
             }
         } catch (e) {
             DebugLogger.lib?.debug?.('loadMultiplePages failed', {

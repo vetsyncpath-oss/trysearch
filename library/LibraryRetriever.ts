@@ -1,3 +1,4 @@
+import { SearchExecutionRegistry, awaitSearch } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
 import { LibraryExtendedPass } from './LibraryExtendedPass';
@@ -729,7 +730,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         heading: string,
         headingPage: number,
         linktext?: string | null,
-    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5' } | null> {
+    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5'; verified: boolean; evidenceTo?: number } | null> {
         // Основной путь — существующий chapterPageRange (переводческий плагин:
         // границы по PDF-структуре, точнее outline-эвристики).
         if (linktext) {
@@ -755,7 +756,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (range && Number.isFinite(range.from)) {
                     // [S2-B / KH-6] range — ChapterRange (toInclusive — всегда
                     // число, инклюзивная конвенция).
-                    return { from: range.from, to: range.toInclusive, fallback: 'chapter-range' };
+                    return { from: range.from, to: range.toInclusive, fallback: 'chapter-range',
+                        verified: range.fallback !== true && !!range.nextHeading,
+                        evidenceTo: range.nextHeading ? Math.min(range.toInclusive, range.nextHeading.page - 1) : undefined };
                 }
             } catch { /* fallthrough to outline heuristic */ }
         }
@@ -791,13 +794,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         : headingPage + 30;
                     // Последняя глава → конец доступных страниц (+30 — эвристика
                     // типичной главы; уточнение в Ф5 через termPages).
-                    return { from: headingPage, to, fallback: 'chapter-range' };
+                    return { from: headingPage, to, fallback: 'chapter-range', verified: false };
                 }
             }
         } catch { /* fallthrough */ }
         // PR-21-фолбэк: окно «вперёд 5 стр.» — консервативная оценка без outline.
         if (headingPage > 0) {
-            return { from: headingPage, to: headingPage + 5, fallback: 'forward-5' };
+            return { from: headingPage, to: headingPage + 5, fallback: 'forward-5', verified: false };
         }
         return null;
     }
@@ -853,6 +856,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      * ДО входа в gatherInner, чтобы покрыть все пути выхода.
      */
     public beginTrace(input: TFile | string, opts: LibraryGatherOptions): TraceCollector | null {
+        opts.execution?.check();
         try {
             const se = this.getSearchEngineSnapshot();
             const want = se.debugScoreTrace === true || opts.collectTrace === true;
@@ -868,11 +872,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // (б) конкурентные БЕСТРЕЙСОВЫЕ запросы (видит только счётчик).
             const hasActiveTraces = this._activeTraces.size > 0;
             if (hasActiveTraces || this._activeGathers > 0) trace.overlapped = true;
-            for (const other of this._activeTraces) other.overlapped = true;
+            for (const other of this._activeTraces) {
+                opts.execution?.check();
+                other.overlapped = true;
+            }
             this._activeTraces.add(trace);
             this._trace = trace;
             return trace;
         } catch {
+            opts.execution?.check();
             return null; // трейс не имеет права ломать поиск
         }
     }
@@ -932,6 +940,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         entry: QueryModeVector['entry'],
         opts?: LibraryGatherOptions,
     ): QueryModeVector {
+        qs.execution?.check();
         const se = qs.se;
         let bodySearchReady = false;
         try {
@@ -939,7 +948,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             if (bsc && typeof bsc.getStatus === 'function') {
                 bodySearchReady = bsc.getStatus()?.ready === true;
             }
-        } catch { /* диагностика не имеет права падать */ }
+        } catch { qs.execution?.check(); /* диагностика не имеет права падать */ }
         return {
             entry,
             flags: {
@@ -1148,7 +1157,10 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      * [C-2] Invalidate chapter text cache.
      * Called when a .translations.md file is modified (vault modify listener).
      */
+    public chapterCacheGeneration = 0;
+
     public invalidateChapterCache(): void {
+        this.chapterCacheGeneration++;
         this._cachedChapterText.clear();
         DebugLogger.lib?.debug?.('invalidateChapterCache: cleared all chapter text cache entries');
     }
@@ -1429,6 +1441,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     private validateGatherPreconditions(
         opts: LibraryGatherOptions,
     ): { shouldReturn: boolean; bundle?: LibraryBundle; api?: LibraryPluginLike | null } {
+        opts.execution?.check();
         const bundle: LibraryBundle = { note: null, hits: [], source: 'none', alternatives: [] };
 
         if (opts.cursor) {
@@ -1444,7 +1457,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         }
 
         const api = this.libraryApi();
-        if (!api) {
+        if (!api && opts.forceBodySearch !== true) {
             // [Э0.1 / R-7b] optional-chaining: единственный нечейн'нутый вызов
             // канала на фоне сотен lib?.warn?. — при неинициализированном
             // [Lib] кидал исключение прямо в предусловии.
@@ -1495,7 +1508,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      *   S6 Презентация — groupAndSelectByBook (book-first, Ф6) →
      *      resolvePdfAndAlternatives → gatherDeep (полка с секциями и тегами).
      */
+    private searchExecutions = new SearchExecutionRegistry();
+
+    public cancelSearch(channel?: string): void { this.searchExecutions.cancel(channel); }
+
     async gather(input: TFile | string, opts: LibraryGatherOptions = {}): Promise<LibraryBundle> {
+        const execution = this.searchExecutions.begin(opts.cancellationKey, opts.signal);
+        opts = { ...opts, signal: execution.signal, execution };
         // [FIX C1.2 / OVERHAUL = noteGatherViaBasename, ВП-4] TFile-вход
         // мапится на basename заметки и идёт обычным строковым конвейером —
         // публичный контракт gather(TFile | string) (RetrieverInterfaces:33)
@@ -1537,6 +1556,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         // полей и их сбросы/finally удалены: свежий qs на каждый вызов —
         // перекрывающиеся запросы не затирают состояние друг друга (R-4/R-5).
         const qs: QueryState = {
+            execution,
             se: this.getSearchEngineSnapshot(),
             trace,
             domains: null,
@@ -1553,7 +1573,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         trace?.setMode(this.buildQueryModeVector(qs, opts.cursor ? 'continue' : 'gather', opts));
         // [F8 FIX / ВОЛНА 7] Счётчик активных gather(): честный подсчёт
         // конкурентности для бестрейсовых запросов (see beginTrace).
-            const bundle0 = await this.gatherInner(input, opts, qs);
+            const bundle0 = await awaitSearch(execution, () => this.gatherInner(input, opts, qs));
             // [ВОЛНА 6 / RS] Точка схождения всех путей (rs-rescue-wave6-spec
             // §2): пост-rescue полку видит endTrace (воронка честна) и
             // deferred-пасс (двойного расширения нет). Guard обёртки — первая
@@ -1583,7 +1603,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         // deepComparisonConsolidation читает его и НЕ
                         // консолидирует comparison повторно (раунд 1 уже
                         // слил вторую главу — дубль-слияние в одном трейсе).
-                        rescueQs = { ...qs, extendedPassTried: false, deferredCtx: null };
+                        rescueQs = { ...qs, extendedPassTried: false, deferredCtx: null,
+                            parentBodyContinuation: undefined, deferredPassScheduled: false };
                         (rescueQs as any).rescueRound = roundOpts.rescueRound === true;
                         return this.gatherInner(input, roundOpts, rescueQs);
                     });
@@ -1595,6 +1616,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (rescueQs && bundle !== bundle0) {
                     qs.extendedPassTried = rescueQs.extendedPassTried;
                     qs.deferredCtx = rescueQs.deferredCtx;
+                    qs.parentBodyContinuation = rescueQs.parentBodyContinuation;
                     // [FIX P3-39 / OVERHAUL] Концепты победителя: терминальный
                     // zero-hit слой ниже ищет по qs.resolvedConcepts — прежде
                     // оставались концепты ПРОИГРАВШЕГО раунда 1 (LLM-термины
@@ -1690,6 +1712,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     });
                 }
             }
+            execution.check();
+            DebugLogger.lib?.debug?.('Search execution complete', execution.stats());
             this.endTrace(trace, bundle);
             // [HOTFIX-11] Дополнительный шанс при малой полке: НЕ await —
             // ответ по найденным кандидатам уже можно отдавать; расширение
@@ -1701,6 +1725,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             this.extendedPass.maybeLaunchDeferredExtendedPass(qs, bundle);
             return bundle;
         } catch (e) {
+            DebugLogger.lib?.debug?.(execution.signal.aborted ? 'Search cancelled' : 'Search failed', execution.stats());
             this.endTrace(trace, null, e);
             throw e;
         } finally {
@@ -1715,7 +1740,26 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     //  при <N результатов на полке, БЕЗ блокировки ответа.
     // ══════════════════════════════════════════════════════════════════════
 
+    public prepareSearchPlan(concepts: Concept[], qs: QueryState): void {
+        qs.execution?.check();
+        let statistics = null;
+        try {
+            statistics = (this.plugin as any).bodySearchCache?.getDfCorpus?.() ?? null;
+        } catch (error) {
+            qs.execution?.check();
+            DebugLogger.lib?.debug?.('Search statistics unavailable; using cold-start plan', { error: String(error) });
+        }
+        qs.plan = buildSearchPlan(concepts, statistics);
+        qs.trace?.funnel?.({
+            planDriver: qs.plan.driver ? `${qs.plan.driver.concept.source}@${qs.plan.driver.r.toFixed(4)}` : 'none',
+            planHard: qs.plan.R_hard.length,
+            planSoft: qs.plan.R_soft.length,
+            planColdStart: qs.plan.coldStart ? 1 : 0,
+        });
+    }
+
     private async gatherInner(input: TFile | string, opts: LibraryGatherOptions, qs: QueryState): Promise<LibraryBundle> {
+        qs.execution?.check();
         const endGroup = DebugLogger.lib.group(`gather() — input="${(typeof input === 'string' ? input : input?.basename || '').slice(0, 60)}"`, true);
         const t0 = Date.now();
         try {
@@ -1731,113 +1775,17 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             const { shouldReturn, bundle: preBundle, api } = this.validateGatherPreconditions(opts);
             if (shouldReturn) {
                 if (opts.cursor && opts.cursor.cursorVersion === LIBRARY_CURSOR_VERSION) {
-                    return await this.cursorNav.gatherContinue(opts.cursor, opts, { note: null, hits: [], source: 'none', alternatives: [] });
+                    return await awaitSearch(qs.execution, () => this.cursorNav.gatherContinue(opts.cursor, opts, { note: null, hits: [], source: 'none', alternatives: [] }));
                 }
                 return preBundle ?? { note: null, hits: [], source: 'none', alternatives: [] };
             }
 
             const bundle: LibraryBundle = { note: null, hits: [], source: 'none', alternatives: [] };
 
-            // [Stage 6A / FORCE-DEEP-SEARCH] Skip Phase 1 (library search) —
-            // go directly to tryBodyFallback (TranslationIndex.findRareTerms).
-            // Используется кнопкой «🔍 Force Deep Search» в footer actionbar,
-            // когда обычный library search вернул нерелевантные результаты
-            // (или ничего) и пользователь явно просит глубокий поиск по
-            // содержимому PDF.
-            //
-            // Логика:
-            //   1. resolveGatherInput — нужны concepts + scoreTokens для body
-            //      search (tryBodyFallback их использует).
-            //   2. executeLibrarySearch ПРОПУСКАЕТСЯ — экономит 200-500ms
-            //      поиска по outline notes.
-            //   3. tryBodyFallback как обычно — findRareTerms по translation
-            //      files, build shelf из BodyMatch'ей.
-            //   4. Если body fallback что-то нашёл — return bodyBundle (с
-            //      searchPath='body', курсором из body matches). Если null —
-            //      return пустой bundle (source='none').
-            //
-            // Взаимодействие с forceLibraryMode: если оба true — forceBodySearch
-            // побеждает (пользователь явно запросил body path). tryBodyFallback
-            // внутри проверяет forceLibraryMode и возвращает null, поэтому если
-            // forceLibraryMode=true и forceBodySearch=true, мы получим null от
-            // tryBodyFallback и вернём пустой bundle. Чтобы этого не было,
-            // очищаем forceLibraryMode при вызове tryBodyFallback.
-            if (opts.forceBodySearch === true) {
-                qs.trace?.pass('forceBodySearch'); // [PHASE 0 / G0] счётчик пассов
-                const tStForceResolve = qs.trace?.mark(); // [PHASE 0 / G0]
-                const { note, concepts, scoreTokens } = await this.intake.resolveGatherInput(input, opts, qs);
-                bundle.note = note;
-                qs.trace?.measure('resolveInput', tStForceResolve); // [PHASE 0 / G0]
-                DebugLogger.lib.info('gather: forceBodySearch — skipping Phase 1, calling tryBodyFallback directly', {
-                    conceptsCount: concepts.length,
-                    hasCursor: !!opts.cursor,
-                });
-                // [FIX 1] Body search должен искать по MAIN concepts в первую очередь.
-                // tryBodyFallback передаёт concepts в findRareTerms, который ищет
-                // по ALL concept terms. Фильтруем: сначала main, если нет — all.
-                const mainConcepts = concepts.filter(c => c.isMain);
-                const searchConcepts = mainConcepts.length > 0 ? mainConcepts : concepts;
-                // Очищаем forceLibraryMode — иначе tryBodyFallback сразу вернёт null.
-                const bodyOpts: LibraryGatherOptions = { ...opts, forceLibraryMode: false };
-                // [DS-1 FIX] Use tryDomainThenBodyFallback instead of direct tryBodyFallback —
-                // enables domain exploding for Force Deep Search. Domain scoping narrows
-                // search from "all .translations.md" to "dermatology files only" (etc.),
-                // falling through to full vault-wide if domain returns nothing.
-                const tStForceBody = qs.trace?.mark(); // [PHASE 0 / G0]
-                // [Ф3 / III.4.3] forceBodySearch — runBodyFallback с force-семантикой
-                // (после Ф4: всегда полный обход — superset-гарантия и для ручного
-                // глубокого поиска; до Ф4 — прежний domain→body порядок DS-1).
-                const bodyBundle = await this.extendedPass.runBodyFallback(searchConcepts, bodyOpts, bundle, scoreTokens, 'forceBodySearch-main-concepts', qs);
-                qs.trace?.measure('forceBodyFallback', tStForceBody); // [PHASE 0 / G0]
-                if (bodyBundle) {
-                    // [FIX 1] Если есть additionalConcepts — re-rank body matches by additional
-                    // [Ф4 / III.5.7 — F5-ревизия] Шестая мини-формула (shelf re-sort по
-                    // additional-в-heading) УДАЛЯЕТСЯ за domainPriorityMode: её сигнал
-                    // покрывается L1 presence additional-концептов (Ф5) — иначе
-                    // «унификация» оставила бы мини-формулу живой. Флаг OFF → базовый
-                    // re-sort дословно.
-                    if (qs.se.domainPriorityMode !== true) {
-                        const additionalConcepts = concepts.filter(c => !c.isMain);
-                        if (additionalConcepts.length > 0 && bodyBundle.cursor?.shelf) {
-                            const addTerms = additionalConcepts.flatMap(c => c.terms).map(t => t.toLowerCase());
-                            // Re-sort shelf: entries with additional word in heading first
-                            bodyBundle.cursor.shelf.sort((a, b) => {
-                                const aMatch = addTerms.some(t => (a.heading || '').toLowerCase().includes(t)) ? 1 : 0;
-                                const bMatch = addTerms.some(t => (b.heading || '').toLowerCase().includes(t)) ? 1 : 0;
-                                return bMatch - aMatch;
-                            });
-                        }
-                    } else {
-                        DebugLogger.lib?.debug?.('[Ф4] forceBodySearch: shelf re-sort снят (сигнал → L1 в Ф5)');
-                    }
-                    return bodyBundle;
-                }
-                // [FIX 1] Если main не нашёл — попробовать ALL concepts.
-                // [HOTFIX-16 / В3] Семантика второго прохода ПОСЛЕ фикса:
-                // additional-концепты больше НЕ замещают отсутствующие главные
-                // (passesBodyConceptFilter считает только main). Проход остаётся
-                // полезным как RE-RANK: расширенный список концептов меняет
-                // BM25-признаки (candidate pages, coverage, TF) — страницы,
-                // где есть и главные, и дополнительные термины, ранжируются
-                // выше. Если ни одна страница не содержит ВСЕ главные концепты —
-                // оба прохода честно пусты (AND-семантика декларации), мусор
-                // «алопеция+зуд+собака» при mains={...,эозинофилы} не вернётся.
-                if (mainConcepts.length > 0 && mainConcepts.length < concepts.length) {
-                    DebugLogger.lib.info('gather: forceBodySearch — main concepts no results, trying all concepts (AND-on-main preserved)', {});
-                    const tStForceBody2 = qs.trace?.mark(); // [PHASE 0 / G0]
-                    // [Ф3 / III.4.3] force-семантика — runBodyFallback (см. комментарий выше).
-                    const bodyBundle2 = await this.extendedPass.runBodyFallback(concepts, bodyOpts, bundle, scoreTokens, 'forceBodySearch-all-concepts', qs);
-                    qs.trace?.measure('forceBodyFallbackAllConcepts', tStForceBody2); // [PHASE 0 / G0]
-                    if (bodyBundle2) return bodyBundle2;
-                }
-                DebugLogger.lib.info('gather: forceBodySearch — body fallback returned null (no matches)', {});
-                return bundle;
-            }
-
             // [STREAMLINE-2.2] Resolve input
             const tStResolveInput = qs.trace?.mark(); // [PHASE 0 / G0] тайминг стадии
             const { note, tokens, concepts, scoreTokens, noteTags, noteAliases, noteSearchTerms, wBook, maxHits, resolvePdf } =
-                await this.intake.resolveGatherInput(input, opts, qs);
+                await awaitSearch(qs.execution, () => this.intake.resolveGatherInput(input, opts, qs));
             bundle.note = note;
             qs.trace?.measure('resolveInput', tStResolveInput); // [PHASE 0 / G0]
             // [Ф4 / III.5.1 — S0] Домен запроса на разборе (QueryPlan-домен):
@@ -1870,43 +1818,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // трейс — JSON-снимок для golden/дебага, только при collectTrace).
             qs.trace?.setRoles(qs.roleTelemetry ?? undefined);
 
-            // ── [P0-b / Спринт 1 §10.2 / шаг 2 архитектуры §8] S0.5 Планировщик ──
-            // rare-first перепланирование: драйвер = argmin r по dfCorpus (KH-2
-            // P0-a — пререквизит честной статистики), R/R_hard/R_soft,
-            // minConcepts = |R_hard| (арбитр допуска вместо mainCount — R1:
-            // «main задаёт только точку входа»); coldStart → class-эвристика.
-            // Потребители: каскад (phase1SearchTerms — species не выбрасывается),
-            // body-контур (pre-AND файлов + full-AND v2), трейс (шаг 10:
-            // драйвер/r/источник выбора/файлов отброшено pre-AND).
-            try {
-                const bsc = (this.plugin as any).bodySearchCache;
-                const dfc = typeof bsc?.getDfCorpus === 'function' ? bsc.getDfCorpus() : null;
-                qs.plan = buildSearchPlan(concepts, dfc);
-                qs.trace?.funnel?.({
-                    planDriver: qs.plan.driver
-                        ? `${qs.plan.driver.concept.source}@${qs.plan.driver.r.toFixed(4)}` : 'none',
-                    planHard: qs.plan.R_hard.length,
-                    planSoft: qs.plan.R_soft.length,
-                    planColdStart: qs.plan.coldStart ? 1 : 0,
-                });
-                DebugLogger.lib?.info?.('[P0-b] S0.5 план rare-first', {
-                    driver: qs.plan.driver ? {
-                        source: qs.plan.driver.concept.source,
-                        class: qs.plan.driver.concept.class,
-                        r: Number(qs.plan.driver.r.toFixed(4)),
-                        unindexed: qs.plan.driver.unindexed,
-                    } : null,
-                    hard: qs.plan.R_hard.map(p => `${p.concept.source}(${p.concept.class})`),
-                    soft: qs.plan.R_soft.map(p => `${p.concept.source}(r=${p.r.toFixed(3)})`),
-                    minConcepts: qs.plan.minConcepts,
-                    anchorHint: qs.plan.anchorHint?.concept.source ?? null,
-                    coldStart: qs.plan.coldStart,
-                });
-            } catch (e) {
-                DebugLogger.lib?.debug?.('[P0-b] S0.5 план не построен (non-fatal — прежний конвейер)', {
-                    error: e instanceof Error ? e.message : String(e),
-                });
-            }
+            this.prepareSearchPlan(concepts, qs);
             // [Ф7 / III.8.1 — S0] Сигналы якорной заметки (A2: теги; A3: [[Book.pdf]]
             // outlinks). Активная заметка чаще всего нерелевантна запросу — бусты
             // мягкие, с потолком anchorBoostCap и трейсом источника (R1-митигация).
@@ -1916,6 +1828,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     const outlinks: string[] = [];
                     const cache = this.app.metadataCache.getFileCache(opts.anchorFile);
                     for (const l of cache?.links ?? []) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         if (l.link && /\.pdf$/i.test(l.link)) outlinks.push(l.link);
                     }
                     qs.anchorInfo = { tags, outlinks };
@@ -1924,10 +1839,23 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         tags: tags.slice(0, 6), pdfOutlinks: outlinks.slice(0, 6),
                     });
                 } catch (e) {
+                    qs.execution?.check();
                     DebugLogger.lib?.debug?.('[Ф7] anchor-сбор failed (non-fatal)', {
                         error: e instanceof Error ? e.message : String(e),
                     });
                 }
+            }
+
+            // Force Deep shares the full query plan and bypasses only the outline pass.
+            if (opts.forceBodySearch === true) {
+                qs.trace?.pass('forceBodySearch');
+                const started = qs.trace?.mark();
+                const result = await awaitSearch(qs.execution, () => this.extendedPass.runBodyFallback(
+                    concepts, { ...opts, forceLibraryMode: false }, bundle,
+                    scoreTokens, 'forceBodySearch', qs,
+                ));
+                qs.trace?.measure('forceBodyFallback', started);
+                return result ?? bundle;
             }
 
             // [ВОЛНА 18-d / COMPARISON-ROUNDS] Сравнение — особое состояние +
@@ -1944,12 +1872,12 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 && opts.rescueRound !== true
                 && !opts.cursor) {
                 try {
-                    const cmpBundle = await this.comparisonSearch.gatherComparisonRounds(
+                    const cmpBundle = await awaitSearch(qs.execution, () => this.comparisonSearch.gatherComparisonRounds(
                         input, opts, qs, {
                             api: api!, note, tokens, concepts, scoreTokens, noteTags,
                             noteAliases, noteSearchTerms, wBook, maxHits, resolvePdf,
                         },
-                    );
+                    ));
                     // [S2-D / KM-18] Контракт null расширен: null теперь и
                     // «оба раунда пусты» (не только guard-сбой) — вызывающий
                     // проваливается в стандартный путь ниже: каскад по ПОЛНОМУ
@@ -1958,6 +1886,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     // (паритет последнего шанса, инвариант 11 Спринта 2).
                     if (cmpBundle) return cmpBundle;
                 } catch (e) {
+                    qs.execution?.check();
                     DebugLogger.lib?.warn?.('[Relation] cmp: rounds pipeline failed — fallback to single-round path', {
                         error: e instanceof Error ? e.message : String(e),
                     });
@@ -1966,9 +1895,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
             // [STREAMLINE-2.3] Execute search — multi-pass с fallback hierarchy.
             const tStMultiPass = qs.trace?.mark(); // [PHASE 0 / G0]
-            const { results, shouldReturn: searchEmpty, searchFailed } = await this.cascade.executeMultiPassSearch(
+            const { results, shouldReturn: searchEmpty, searchFailed } = await awaitSearch(qs.execution, () => this.cascade.executeMultiPassSearch(
                 api!, note, tokens, noteAliases, noteSearchTerms, opts, concepts, input, qs
-            );
+            ));
             qs.trace?.measure('multiPassSearch', tStMultiPass); // [PHASE 0 / G0]
             qs.trace?.funnel({ pluginResults: Array.isArray(results) ? results.length : 0 }); // [PHASE 0 / G0] воронка
             // [KM-10 / P0-d / Спринт 1 §3.1] Сбой плагина (searchFailed) — НЕ
@@ -1985,10 +1914,10 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     stormGate: qs.searchFailedOnce === true,
                 });
                 if (qs.searchFailedOnce === true) {
-                    const stormBundle = await this.extendedPass.runBodyFallback(
+                    const stormBundle = await awaitSearch(qs.execution, () => this.extendedPass.runBodyFallback(
                         concepts, { ...opts, forceLibraryMode: false }, bundle, scoreTokens,
                         'cascade-search-failed-storm', qs,
-                    );
+                    ));
                     return stormBundle ?? bundle;
                 }
                 qs.searchFailedOnce = true;
@@ -2014,7 +1943,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (concepts.length >= 1) {
                     const zeroReason = searchFailed === true
                         ? 'cascade-search-failed' : 'gather-step3-zero-results';
-                    const chain = await this.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, zeroReason, qs);
+                    const chain = await awaitSearch(qs.execution, () => this.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, zeroReason, qs));
                     if (chain.extendedCandidates.length > 0) {
                         // Расширенный пасс дал кандидатов → конвейер продолжается
                         // с ними (collect по пустым results пропускается ниже).
@@ -2043,7 +1972,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 // [STREAMLINE-2.4] Collect candidates (with heading chains + coverage)
                 // [FORCE-LIBRARY] Передаём forceLibraryMode для ослабленных penalties.
                 const tStCollect = qs.trace?.mark(); // [PHASE 0 / G0]
-                candidates = await this.collector.collectCandidates(results, scoreTokens, noteTags, concepts, wBook, opts.forceLibraryMode === true, qs);
+                candidates = await awaitSearch(qs.execution, () => this.collector.collectCandidates(results, scoreTokens, noteTags, concepts, wBook, opts.forceLibraryMode === true, qs));
                 qs.trace?.measure('collectCandidates', tStCollect); // [PHASE 0 / G0]
                 qs.trace?.funnel({ candidates: candidates.length }); // [PHASE 0 / G0] воронка
             }
@@ -2062,9 +1991,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
             // [STREAMLINE-2.5] Filter body-matches + body fallback
             const tStFilter = qs.trace?.mark(); // [PHASE 0 / G0]
-            const { candidates: filteredCandidates, fallbackBundle } = await this.collector.filterAndFallbackCandidates(
+            const { candidates: filteredCandidates, fallbackBundle } = await awaitSearch(qs.execution, () => this.collector.filterAndFallbackCandidates(
                 candidates, concepts, opts, bundle, scoreTokens, qs
-            );
+            ));
             qs.trace?.measure('filterAndFallback', tStFilter); // [PHASE 0 / G0]
             if (fallbackBundle) return fallbackBundle;
             candidates = filteredCandidates;
@@ -2093,14 +2022,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 && !opts.cursor
                 && !opts.forceBook) {
                 try {
-                    const articleBundle = await this.articleSearch.gatherArticleShelf(
+                    const articleBundle = await awaitSearch(qs.execution, () => this.articleSearch.gatherArticleShelf(
                         input, opts, qs, candidates, {
                             api: api!, note, tokens, scoreTokens, noteTags,
                             concepts, wBook, maxHits, resolvePdf,
                         },
-                    );
+                    ));
                     if (articleBundle) return articleBundle;
                 } catch (e) {
+                    qs.execution?.check();
                     DebugLogger.lib?.warn?.('[Article] routine failed — fallback to status quo', {
                         error: e instanceof Error ? e.message : String(e),
                     });
@@ -2111,7 +2041,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             if (opts.deepMode) {
                 const tStDeep = qs.trace?.mark(); // [PHASE 0 / G0]
                 try {
-                    return await this.deep.gatherDeep(input, opts, candidates, scoreTokens, noteTags, bundle, concepts, qs);
+                    return await awaitSearch(qs.execution, () => this.deep.gatherDeep(input, opts, candidates, scoreTokens, noteTags, bundle, concepts, qs));
                 } finally {
                     qs.trace?.measure('gatherDeep', tStDeep); // [PHASE 0 / G0]
                 }
@@ -2143,7 +2073,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
             // [STREAMLINE-2.7] Resolve PDF + build hits + alternatives
             const tStResolvePdf = qs.trace?.mark(); // [PHASE 0 / G0]
-            await this.shelfAssembly.resolvePdfAndAlternatives(selected, unselected, resolvePdf, scoreTokens, bundle);
+            await awaitSearch(qs.execution, () => this.shelfAssembly.resolvePdfAndAlternatives(selected, unselected, resolvePdf, scoreTokens, bundle));
             qs.trace?.measure('resolvePdfAndAlternatives', tStResolvePdf); // [PHASE 0 / G0]
             // [PHASE 0 / G0] финальные счётчики воронки
             qs.trace?.funnel({
@@ -2243,11 +2173,12 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         availPagesCount: number, cache: Map<string, string>,
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<'book' | 'article'> {
+        qs.execution?.check();
         // [Ф2 / kindAwareCollection] Флаг ON → kind-кэш (каскад V2, Док. 5,
         // I.5.2): двойной детект исчезает, эвристика не зависит от полноты
         // перевода. Флаг OFF → базовый вызов дословно (обратимость G2).
         if (qs.se.kindAwareCollection === true) {
-            const r = await this.resolveFileKindCached(filePath, link, availPagesCount);
+            const r = await awaitSearch(qs.execution, () => this.resolveFileKindCached(filePath, link, availPagesCount));
             return r.kind;
         }
         return detectLibraryFileKindHelper(this.app, filePath, link, availPagesCount, cache);
@@ -2321,6 +2252,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
     /** [Э3.3] Делегат → LibraryBodyContour.gatherBodySwitchToIndex (перенос, карта §5.1); тип возврата выводится. */
     public async gatherBodySwitchToIndex(cursor: LibraryCursor, targetIndex: number, opts: LibraryDeepOptions = {}, qs: QueryState = this.newQueryState(),) {
+        qs.execution?.check();
         return this.bodyContour.gatherBodySwitchToIndex(cursor, targetIndex, opts, qs);
     }
 

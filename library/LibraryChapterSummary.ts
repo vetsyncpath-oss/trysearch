@@ -377,6 +377,7 @@ export class LibraryChapterSummary {
         cursor: LibraryCursor,
         opts: { pageMaxChars?: number; maxPagesThreshold?: number; maxChapterChars?: number } = {},
     ): Promise<LibraryBundle> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         // Конвейер из 3 подшагов: ресурсы → страницы → сборка.
         const debug = DebugLogger.lib;
         const bundle: LibraryBundle = { note: null, hits: [], source: 'none', cursor };
@@ -415,7 +416,7 @@ export class LibraryChapterSummary {
         // Заполнить кеш текста глав (populateChapterCache): последующие
         // курсорные операции не перечитывают translation-файл для тех же
         // страниц. Живые потребители кеша — MultiPage / searchWithinChapter.
-        this.host.inChapter.populateChapterCache(effectiveCursor, pageTextMap);
+        this.host.inChapter.populateChapterCache(effectiveCursor, pageTextMap, cacheGeneration);
 
         // Подшаг 3: сборка бандла с токен-бюджетом.
         const result = this.summaryAssemble(effectiveCursor, opts, pages, pageTextMap, bundle);

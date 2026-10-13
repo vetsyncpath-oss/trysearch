@@ -99,6 +99,7 @@ export class LibraryChapterMapIndex {
      * готовит первый ответ — к моменту follow-up вопроса карта уже готова.
      */
     async buildChapterMapInBackground(cursor: LibraryCursor): Promise<void> {
+        const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         // [W2 / OVERHAUL v3] МГНОВЕННОЕ заполнение из eager-кеша (topicPages
         // BodySearchCache v5): пилюли «ещё в главе» рендерятся сразу, без
@@ -143,7 +144,7 @@ export class LibraryChapterMapIndex {
                     transFile, cursor.availablePages, pdfFile,
                     this.host.headingForExtraction(cursor.heading),
                 );
-                this.host.inChapter.populateChapterCache(cursor, textMap);
+                this.host.inChapter.populateChapterCache(cursor, textMap, cacheGeneration);
             }
 
             // Ключевые слова — по каждой странице.

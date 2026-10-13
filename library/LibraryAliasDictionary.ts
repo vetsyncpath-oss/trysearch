@@ -1,3 +1,4 @@
+import { abbreviationAliases } from '../TextUtils';
 // ============================================================================
 //  LibraryAliasDictionary.ts
 //
@@ -91,6 +92,8 @@ export interface DomainDef {
 
 export interface AliasEntry {
     aliases: string[];
+    /** Optional explicit acronym list; [] disables uppercase inference for this entry. */
+    abbreviations?: string[];
     class?: ConceptClass;
     synonyms?: string[];
     /** [DOMAIN v3] Domain key (string) or keys (string[] for multi-domain).
@@ -142,6 +145,7 @@ export interface AliasState {
      * отбрасывался Stage 3 Pass 2 во всех последующих запросах сессии
      * (тёплая деградация golden: comb-5/kind-1/edge-x/…). */
     aliasMetadata?: Map<string, {
+        abbreviations?: string[];
         class?: ConceptClass;
         synonyms?: string[];
         /** [DOMAIN v3] Domain key(s) — string or string[] for multi-domain. */
@@ -2049,6 +2053,7 @@ export async function loadTranslationsFile(
                             // подсказка категории вместо 'generic'.
                             state.aliasMetadata!.set(lower, {
                                 class: resolveDictionaryClass(undefined, category),
+                                abbreviations: abbreviationAliases([term, ...rawValue]),
                             });
                         }
                     }
@@ -2091,6 +2096,9 @@ export async function loadTranslationsFile(
                     // деградирует до 'generic' (вес 0.5, isMain=false).
                     state.aliasMetadata!.set(lower, {
                         class: resolveDictionaryClass(rawValue.class, category),
+                        abbreviations: Array.isArray(rawValue.abbreviations)
+                            ? rawValue.abbreviations.filter((a: unknown): a is string => typeof a === 'string').map((a: string) => a.toLowerCase().trim()).filter(Boolean)
+                            : abbreviationAliases([term, ...(Array.isArray(rawValue.aliases) ? rawValue.aliases : []), ...(Array.isArray(rawValue.synonyms) ? rawValue.synonyms : [])]),
                         synonyms: Array.isArray(rawValue.synonyms) ? rawValue.synonyms : undefined,
                         domain,
                         parents: Array.isArray(rawValue.parents) ? rawValue.parents : undefined,
@@ -2129,6 +2137,7 @@ export async function loadTranslationsFile(
             state.aliasCache.set(lower, entry.aliases);
             state.aliasMetadata!.set(lower, {
                 class: entry.class ?? 'generic',
+                abbreviations: abbreviationAliases([term, ...entry.aliases, ...(entry.synonyms ?? [])]),
                 synonyms: entry.synonyms,
                 // [DOMAIN v3] domain (string | string[]) + parents (optional override).
                 // domainTags/domainChapterPatterns resolved from domainRegistry.

@@ -306,6 +306,9 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
+    chapterEvidence?: import('./ChapterSearch').ChapterEvidence;
+    queryEvidence?: import('./SearchEvidence').QueryEvidence;
     outlinePath: string;
     bookName: string;
     heading: string;
@@ -461,6 +464,8 @@ export interface ShelfEntry {
 }
 
 export interface LibraryDeepOptions {
+    /** @internal Shared search lifecycle for fallback/navigation. */
+    execution?: import('./SearchExecution').SearchExecution;
     pageMaxChars?: number;
     pageOffset?: number;
     nextBookOnOverflow?: boolean;
@@ -498,6 +503,12 @@ export interface AltSource {
 }
 
 export interface LibraryGatherOptions {
+    /** Abort the current request; cancellation rejects with AbortError. */
+    signal?: AbortSignal;
+    /** Calls in the same channel supersede each other. Independent callers use different keys. */
+    cancellationKey?: string;
+    /** @internal Shared lifecycle propagated to round/helper calls. */
+    execution?: import('./SearchExecution').SearchExecution;
     maxHits?: number;
     resolvePdf?: boolean;
     extraTerms?: string[];
@@ -657,6 +668,8 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
+    queryEvidence?: import('./SearchEvidence').QueryEvidence;
     filePath: string;
     noteName: string;
     heading: string;

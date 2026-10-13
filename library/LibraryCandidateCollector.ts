@@ -1,3 +1,8 @@
+import { awaitSearch } from './SearchExecution';
+import { chapterBounds } from './ChapterSearch';
+import { countParentConceptsInText } from './LibraryScoring';
+import { inspectSearchEvidence, supportedResultCount, type AliasEvidence } from './SearchEvidence';
+import { termPagesGet } from '../TextUtils';
 // ============================================================================
 //  LibraryCandidateCollector.ts — сборка кандидатов библиотечного поиска
 //  (этап S2 конвейера gather).
@@ -153,6 +158,7 @@ export type ScoredCandidateData = {
     // умирает в дропе №1. Диагностика (score-chain лог + funnel-счётчик);
     // глава уже решена score'ом на этапе построения.
     channelEvidenceFloor?: number;
+    aliasEvidence?: AliasEvidence[];
     // Штраф видового несоответствия — хранится на кандидате для
     // трейс-декомпозиции (SearchTrace.harvestCandidates читает через
     // any-cast). Диагностическое поле: итог уже посчитан applySoftPenalties.
@@ -192,6 +198,7 @@ export class LibraryCandidateCollector {
         qs: QueryState, // состояние запроса (настройки, трейс, контекст)
         trace?: TraceCollector | null, // трейс раунда родителей (иначе qs.trace)
     ): Promise<Candidate[]> {
+        qs.execution?.check();
         // Точка инструметрации: переданный трейс (раунд родителей) либо
         // qs.trace (основной конвейер).
         const tr = trace !== undefined ? trace : qs.trace;
@@ -217,6 +224,9 @@ export class LibraryCandidateCollector {
         const mainClasses: ConceptClass[] = [];
         const mainClassesSeen = new Set<string>();
         for (const c of concepts) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (isMainConcept(c) && !mainClassesSeen.has(c.class)) {
                 mainClassesSeen.add(c.class);
                 mainClasses.push(c.class);
@@ -233,35 +243,52 @@ export class LibraryCandidateCollector {
         const customDomainTagMapping = (this.host.plugin as any)?.settings?.customDomainTagMapping;
         const domainKeys = new Set<string>();
         for (const c of concepts) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!isMainConcept(c)) continue;
             if (!c.domain) continue;
             const domains = Array.isArray(c.domain) ? c.domain : [c.domain];
             for (const d of domains) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if (d) domainKeys.add(d);
             }
         }
         const domainTags: string[] = [];
         for (const d of domainKeys) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const tags = getEffectiveDomainTags(
                 d, this.host.aliasState?.domainRegistry, customDomainTagMapping,
             );
-            for (const t of tags) domainTags.push(t);
+            for (const t of tags) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                domainTags.push(t);
+            }
         }
 
         // Sub-step 1: построение кандидатов из результатов поиска.
-        const candidates = await this.collectBuildCandidates(
+        const candidates = await awaitSearch(qs.execution, () => this.collectBuildCandidates(
             results, scoreTokens, noteTags, concepts, wBook, forceLibraryMode,
             headingsByFile, chainMemo,
             getBookTags, mainClasses, domainTags,
             qs,
             trace,
-        );
+        ));
 
         // Трейс-воронка: доля кандидатов новых каналов (filename/list/callout-*).
         if (tr && candidates.length > 0) {
             const NEW_CHANNEL_KINDS = new Set(['filename', 'list', 'callout-title', 'callout-body']);
             let newChannel = 0;
-            for (const c of candidates) if (NEW_CHANNEL_KINDS.has(c.matchKind)) newChannel++;
+            for (const c of candidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                if (NEW_CHANNEL_KINDS.has(c.matchKind)) newChannel++;
+            }
             tr.funnel({ newChannelCandidates: newChannel });
         }
         tr?.funnel({ candidatesBuilt: candidates.length }); // посылки S2 (билд + дедуп)
@@ -272,12 +299,15 @@ export class LibraryCandidateCollector {
         // пост-поиском в deep-резолвах).
         if (qs.se.kindAwareCollection === true && candidates.length > 0) {
             const uniquePaths = [...new Set(candidates.map(c => c.filePath))];
-            await Promise.all(uniquePaths.map(async p => {
-                try { await this.host.resolveFileKindCached(p, null, 0); }
-                catch { /* kind не имеет права ломать сбор кандидатов */ }
-            }));
+            await awaitSearch(qs.execution, () => Promise.all(uniquePaths.map(async p => {
+                try { await awaitSearch(qs.execution, () => this.host.resolveFileKindCached(p, null, 0)); }
+                catch { qs.execution?.check(); /* kind не имеет права ломать сбор кандидатов */ }
+            })));
             let withKind = 0;
             for (const c of candidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const k = this.host.kindCache.get(c.filePath)?.kind;
                 if (k) { c.kind = k; withKind++; }
             }
@@ -292,10 +322,13 @@ export class LibraryCandidateCollector {
         // очередь не строится, bodyCheckPass работает по базовой семантике
         // (только штрафники 0.7).
         let pyramidQueue: Set<Candidate> | null = null;
+        // Parent headings are retrieval routes. Original-query body proof is done
+        // once by ParentBodySearch, not by three expanded-parent body passes here.
+        const parentRouteOnly = !!qs.parentRoundConcepts?.length;
         // [F2 FIX / ВОЛНА 3] Ранк L0 (область видимости — как у pyramidQueue:
         // объявлен до if-блока, присваивается при построении ordered).
         let l0Rank: Map<Candidate, number> | undefined;
-        if (qs.se.pyramidVerification === true && candidates.length > 0) {
+        if (!parentRouteOnly && qs.se.pyramidVerification === true && candidates.length > 0) {
             const topN = Math.max(5, Math.min(50, Math.round(qs.se.pyramidTopN)));
             // [FIX P2-7 / OVERHAUL] «Жёсткий потолок» очереди — ЧЕСТНЫЙ:
             // прежде maxQueue = Math.max(topN, pyramidMaxQueue) — topN работал
@@ -328,8 +361,15 @@ export class LibraryCandidateCollector {
             const tagged = ordered.filter(isTagged);
             const untagged = ordered.filter(c => !isTagged(c));
             const queue = new Set<Candidate>();
-            for (const c of tagged.slice(0, maxQueue)) queue.add(c); // теги вытесняют хвост
+            for (const c of tagged.slice(0, maxQueue)) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                queue.add(c);
+            } // теги вытесняют хвост
             for (const c of untagged) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if (queue.size >= maxQueue) break;
                 queue.add(c);
             }
@@ -337,6 +377,9 @@ export class LibraryCandidateCollector {
             // verified-first tie-break в компараторе опускает их ниже равных).
             let unverifiedCount = 0;
             for (const c of candidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if (!queue.has(c)) {
                     (c as Candidate & ScoredCandidateData).unverified = true;
                     unverifiedCount++;
@@ -356,20 +399,24 @@ export class LibraryCandidateCollector {
         // Body-проверка: кандидаты с дискриминативным матчем, но без main —
         // проверка тела через BodySearchCache (апгрейд штрафа при находке).
         // [F2 FIX] l0Rank передаётся вниз (см. построение выше).
-        await this.bodyCheckPass(candidates, concepts, qs, pyramidQueue, trace, l0Rank);
+        if (!parentRouteOnly) {
+            await awaitSearch(qs.execution, () => this.bodyCheckPass(candidates, concepts, qs, pyramidQueue, trace, l0Rank));
 
-        // [W1 / A1 — OVERHAUL v3] termPages-гражданство ВНЕ пирамиды: те же
-        // additional-only кандидаты, что не покрыты bodyCheckPass[V2] (вне
-        // очереди пирамиды, либо из outline-заметок — не .translations.md).
-        // ДО coverage-фильтра: main, найденный в теле главы, снимает
-        // additional-only дроп без floor-штрафа.
-        await this.a1TermPagesCitizenship(candidates, concepts, qs, pyramidQueue, tr);
+            // [W1 / A1 — OVERHAUL v3] termPages-гражданство ВНЕ пирамиды: те же
+            // additional-only кандидаты, что не покрыты bodyCheckPass[V2] (вне
+            // очереди пирамиды, либо из outline-заметок — не .translations.md).
+            // ДО coverage-фильтра: main, найденный в теле главы, снимает
+            // additional-only дроп без floor-штрафа.
+            await awaitSearch(qs.execution, () => this.a1TermPagesCitizenship(candidates, concepts, qs, pyramidQueue, tr));
 
-        // [W2 / B1 — OVERHAUL v3] Map-rescue (тиры T1/T2/T3) + mapText для
-        // species-каскада. ПОСЛЕ A1: гражданство приоритетнее (main в теле
-        // снимает additional-only без floor); ДО coverage-фильтра: вердикты
-        // читает дроп №3 (sync-контекст не может в async-кеш).
-        await this.b1MapRescuePass(candidates, concepts, qs, tr);
+            // [W2 / B1 — OVERHAUL v3] Map-rescue (тиры T1/T2/T3) + mapText для
+            // species-каскада. ПОСЛЕ A1: гражданство приоритетнее (main в теле
+            // снимает additional-only без floor); ДО coverage-фильтра: вердикты
+            // читает дроп №3 (sync-контекст не может в async-кеш).
+            await awaitSearch(qs.execution, () => this.b1MapRescuePass(candidates, concepts, qs, tr));
+        } else {
+            DebugLogger.lib?.debug?.('parents: expanded body passes skipped', { candidates: candidates.length });
+        }
 
         // Sub-step 2: coverage-фильтр.
         const filtered = this.collectCoverageFilter(candidates, concepts, forceLibraryMode, qs, tr);
@@ -414,6 +461,7 @@ export class LibraryCandidateCollector {
         qs: QueryState, // состояние запроса (настройки, трейс, контекст)
         trace?: TraceCollector | null, // трейс раунда родителей (иначе qs.trace)
     ): Promise<Candidate[]> {
+        qs.execution?.check();
         // Точка инструметрации: переданный трейс либо qs.trace.
         const tr = trace !== undefined ? trace : qs.trace;
         const candidates: Candidate[] = [];
@@ -426,6 +474,9 @@ export class LibraryCandidateCollector {
         // Флаг OFF → фильтр дословно базовый (обратимость).
         const channelsOpen = qs.se.matchKindChannels === true;
         for (const r of results) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const matches = (r?.matches ?? []).filter((m: any) =>
                 m?.kind === 'heading' || m?.kind === 'callout' ||
                 m?.kind === 'body' || m?.kind === 'frontmatter' ||
@@ -444,13 +495,16 @@ export class LibraryCandidateCollector {
                         const cache = this.host.app.metadataCache.getFileCache(file);
                         fileHeadings = cache?.headings ?? [];
                     }
-                } catch (e) { DebugLogger.lib?.debug?.('headings cache failed', { error: e instanceof Error ? e.message : String(e) }); }
+                } catch (e) { qs.execution?.check(); DebugLogger.lib?.debug?.('headings cache failed', { error: e instanceof Error ? e.message : String(e) }); }
                 headingsByFile.set(r.filePath, fileHeadings);
             } else if (r.filePath) {
                 fileHeadings = headingsByFile.get(r.filePath)!;
             }
 
             for (const m of matches) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const candidate = this.collectBuildOneCandidate(
                     r, m, scoreTokens, noteTags, concepts, wBook, forceLibraryMode,
                     fileHeadings, chainMemo,
@@ -466,6 +520,9 @@ export class LibraryCandidateCollector {
         if (tr && candidates.length > 0) {
             let floored = 0;
             for (const c of candidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 if ((c as Candidate & ScoredCandidateData).channelEvidenceFloor) floored++;
             }
             if (floored > 0) tr.funnel({ channelEvidenceFloor: floored });
@@ -484,6 +541,9 @@ export class LibraryCandidateCollector {
         if (channelsOpen && candidates.length > 0) {
             const byKey = new Map<string, Candidate>();
             for (const c of candidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const key = `${c.filePath}::${(c.heading || '').toLowerCase()}`;
                 const prev = byKey.get(key);
                 if (!prev || computeMatchKindBoost(c.matchKind) > computeMatchKindBoost(prev.matchKind)) {
@@ -520,6 +580,7 @@ export class LibraryCandidateCollector {
         domainTags: string[],
         qs: QueryState, // состояние запроса (юниты порядка, непокрытые токены)
     ): Candidate | null {
+        qs.execution?.check();
         let heading = String(m.label ?? '').trim();
         const sectionText = String(m.sectionContent ?? '').trim();
         const headingRaw = String(m.headingRaw ?? '');
@@ -552,6 +613,24 @@ export class LibraryCandidateCollector {
                 if (headingIdx >= 0) chain = this.host.chapterMap.buildHeadingChain(fileHeadings, headingIdx);
                 chainMemo.set(memoKey, chain);
             }
+        }
+
+        const evidenceFields = [
+            { field: 'heading', text: heading, topic: true },
+            { field: 'headingChain', text: chain.join(' '), topic: true },
+            { field: 'sectionContent', text: sectionText },
+        ];
+        if (m.kind === 'frontmatter') {
+            const file = this.host.app?.vault?.getAbstractFileByPath(r.filePath);
+            const fm = file instanceof TFile ? this.host.app.metadataCache.getFileCache(file)?.frontmatter : null;
+            if (fm) evidenceFields.push({ field: 'frontmatter', text: JSON.stringify(fm) });
+        }
+        const sourceEvidence = inspectSearchEvidence(evidenceFields, concepts);
+        if (concepts.length > 0 && sourceEvidence.matches.length === 0) {
+            DebugLogger.lib?.debug?.('candidate: rejected unconfirmed provider match', {
+                heading, kind: m.kind, reason: 'no-source-alias-match',
+            });
+            return null;
         }
 
         // Теги книги — через кеш getBookTags (см. collectCandidates):
@@ -706,6 +785,7 @@ export class LibraryCandidateCollector {
         // ВНИЗУ полки. chapterEvidence остаётся честным (0): пол — только в
         // score, полка/трейс не показывают фантомное «совпало токенов».
         const channelEvidenceFloor = !(chapterEvidence > 0)
+            && sourceEvidence.matches.length > 0
             && CHANNEL_EVIDENCE_FLOOR_KINDS.has(String(m?.kind ?? ''))
             ? CHANNEL_EVIDENCE_FLOOR : 0;
         const effectiveEvidence = chapterEvidence > 0
@@ -916,6 +996,8 @@ export class LibraryCandidateCollector {
         }
 
         return {
+            queryEvidence: sourceEvidence.queryEvidence,
+            aliasEvidence: sourceEvidence.matches,
             filePath: r.filePath, noteName: r.noteName,
             heading, headingRaw, sectionText,
             bookPrior, chapterEvidence, score: finalScore,
@@ -989,6 +1071,7 @@ export class LibraryCandidateCollector {
         trace?: TraceCollector | null, // трейс раунда родителей (иначе qs.trace)
         l0Rank?: Map<Candidate, number>, // [F2 FIX / ВОЛНА 3] ранг L0 для честного top-M
     ): Promise<void> {
+        qs.execution?.check();
         // Точка инструметрации: переданный трейс либо qs.trace.
         const tr = trace !== undefined ? trace : qs.trace;
         const se = qs.se;
@@ -1010,7 +1093,13 @@ export class LibraryCandidateCollector {
         const parentConcepts: Concept[] = [];
         const seenParents = new Set<string>();
         for (const mc of mainConcepts) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             for (const p of mc.parents ?? []) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const name = String(p ?? '').trim().toLowerCase();
                 if (!name || seenParents.has(name)) continue; // (а) дедуп
                 seenParents.add(name);
@@ -1020,7 +1109,7 @@ export class LibraryCandidateCollector {
                     source: name,                          // нормализованный источник
                     class: aliasEntry?.class ?? 'anatomy', // (б) реальный класс
                     isMain: false, weight: 1,
-                    terms: [name, ...aliases], parents: [],
+                    terms: [name, ...aliases], abbreviations: aliasEntry?.abbreviations ?? [], parents: [],
                     synonyms: aliasEntry?.synonyms ?? [],  // (в) обязательное поле
                 });
             }
@@ -1033,6 +1122,9 @@ export class LibraryCandidateCollector {
         // мёртвым для L1 даже после C-1 (двойное подтверждение S2/B-6).
         const queueItems: Array<{ candidate: Candidate & ScoredCandidateData; transPath: string; headingPage: number; linktext?: string | null }> = [];
         for (const c of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!pyramidQueue.has(c)) continue; // вне очереди → unverified (L0 пометил)
             if (!c.filePath || !c.filePath.endsWith('.translations.md')) continue;
             const pdfLink = extractPdfWikilink(c.heading);
@@ -1055,6 +1147,9 @@ export class LibraryCandidateCollector {
                 const beyond = queueItems.splice(topNL1);
                 let beyondCount = 0;
                 for (const item of beyond) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     if (item.candidate.unverified !== true) {
                         item.candidate.unverified = true;
                         beyondCount++;
@@ -1076,6 +1171,9 @@ export class LibraryCandidateCollector {
 
         const byTransPath = new Map<string, typeof queueItems>();
         for (const item of queueItems) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!byTransPath.has(item.transPath)) byTransPath.set(item.transPath, []);
             byTransPath.get(item.transPath)!.push(item);
         }
@@ -1088,6 +1186,9 @@ export class LibraryCandidateCollector {
         const l2Order: Array<{ candidate: Candidate & ScoredCandidateData; presence: InChapterPresenceEntry[]; coPage: boolean; idfApprox: boolean; mainFound: boolean }> = [];
 
         for (const [transPath, group] of byTransPath) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             // [FREEZE-FIX Ф2 / AUDIT_DEEP_FREEZE §7] Macrotask-yield между
             // группами файлов: bodySearchCache.get при cache-miss делает
             // on-demand rebuildFile (чтение+парсинг+индексация целого файла
@@ -1095,11 +1196,12 @@ export class LibraryCandidateCollector {
             // без дыхания раунд родителей гонит эти чанки цепочкой микрозадач
             // (cachedRead/кеш-хиты не отдают управление рендеру). Результаты
             // не меняет (только тайминг); работает и в синхронной цепочке.
-            await yieldToEventLoop();
+            await awaitSearch(qs.execution, () => yieldToEventLoop());
             let entry: any = null;
             try {
-                entry = await bodySearchCache.get(transPath);
+                entry = await awaitSearch(qs.execution, () => bodySearchCache.get(transPath));
             } catch (e) {
+                qs.execution?.check();
                 DebugLogger.lib?.warn?.('bodyCheckPass v2: cache.get failed', {
                     transPath: transPath.split('/').pop(),
                     error: e instanceof Error ? e.message : String(e),
@@ -1108,27 +1210,35 @@ export class LibraryCandidateCollector {
             if (!entry?.termPages) {
                 // Cache-miss: верификация недоступна → unverified, 0.7 сохранён.
                 cacheMiss += group.length;
-                for (const item of group) (item.candidate as any).unverified = true;
+                for (const item of group) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+                    (item.candidate as any).unverified = true;
+                }
                 continue;
             }
             const totalPages: number = entry.pagesCount ?? 0;
 
             for (const item of group) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const c = item.candidate;
                 c.bodyChecked = true;
-                // Окно L1: getChapterRange ±1; без outline — базовое [h-1, h+31].
+                // Подтверждённая граница главы; без неё проверяется только страница-якорь.
                 // [N4 FIX / ВОЛНА 0] 4-м аргументом передаётся linktext (см. тип
                 // очереди выше) — основной путь точных границ больше не мёртв.
-                const chapterRange = await this.host.getChapterRange(
+                const chapterRange = await awaitSearch(qs.execution, () => this.host.getChapterRange(
                     c.filePath, c.heading, item.headingPage, item.linktext,
-                ).catch(() => null);
-                let rangeStart: number, rangeEnd: number;
-                if (chapterRange) {
-                    rangeStart = Math.max(1, chapterRange.from - 1);
-                    rangeEnd = chapterRange.to + 1;
-                } else {
-                    rangeStart = item.headingPage - 1;
-                    rangeEnd = item.headingPage + 31; // [h-1, h+31] — базовое окно
+                ).catch(() => null));
+                const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
+                const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
+                    transPath, checkConcepts, rangeStart, rangeEnd,
+                 qs.execution).catch(() => null));
+                if (!evidence?.verified) {
+                    c.unverified = true;
+                    c.bodyChecked = false;
+                    continue;
                 }
 
                 // L1: presence + IDF по каждому концепту (per-alias aggregate).
@@ -1136,22 +1246,13 @@ export class LibraryCandidateCollector {
                 const perConceptPages: Set<number>[] = [];
                 let matchedMain: Concept | null = null;
                 const headingLow = cleanHeadingForScoring(c.heading).toLowerCase();
-                let idfApprox = false;
+                let idfApprox = checkConcepts.some(c => c.terms.some(t => /\s/.test(t)) || !!c.abbreviations?.length);
 
-                for (const concept of checkConcepts) {
-                    const conceptPages = new Set<number>();
-                    for (const alias of concept.terms) {
-                        const aliasLower = alias.toLowerCase();
-                        if (aliasLower.length < 3) continue;
-                        let pages: number[] | undefined = entry.termPages.get(aliasLower);
-                        if (!pages && aliasLower.includes(' ')) {
-                            pages = phraseIntersectPages(entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                        }
-                        if (!pages) continue;
-                        for (const p of pages) {
-                            if (p >= rangeStart && p <= rangeEnd) conceptPages.add(p);
-                        }
-                    }
+                for (const [ci, concept] of checkConcepts.entries()) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                    const conceptPages = new Set<number>(evidence.perConceptPages[ci]);
                     perConceptPages.push(conceptPages);
                     // Union-DF: документная частота — по ВСЕМ алиасам концепта
                     // (union страниц ВСЕГО документа), а не по первому алиасу
@@ -1165,20 +1266,26 @@ export class LibraryCandidateCollector {
                     {
                         const unionPages = new Set<number>();
                         for (const alias of concept.terms) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+
                             const aliasLower = alias.toLowerCase();
                             if (aliasLower.length < 3) continue;
-                            const pages = entry.termPages.get(aliasLower)
+                            const pages = termPagesGet(entry.termPages, aliasLower)
                                 ?? (aliasLower.includes(' ')
                                     ? phraseIntersectPages(entry.termPages, aliasLower.split(/\s+/), 1, Number.MAX_SAFE_INTEGER)
                                     : undefined);
-                            if (pages) for (const p of pages) unionPages.add(p);
+                            if (pages) for (const p of pages) {
+                                           qs.execution?.check();
+                                           if (qs.execution?.needsYield()) await qs.execution.yield();
+                                           unionPages.add(p);
+                                       }
                         }
                         df = unionPages.size;
                     }
                     if (conceptPages.size === 0 && df === 0) idfApprox = true;
                     const idf = idfFile(df, totalPages);
-                    const inHeading = concept.terms.some(t =>
-                        t.length >= 3 && wbContainsStem(headingLow, t.toLowerCase()));
+                    const inHeading = checkConceptsCoverage(headingLow, [concept]).perConcept[0];
                     presence.push({ idf, present: conceptPages.size > 0, inHeading });
                     if (isMainConcept(concept) && conceptPages.size > 0 && !matchedMain) {
                         matchedMain = concept;
@@ -1209,7 +1316,14 @@ export class LibraryCandidateCollector {
                     // matchedConceptsList, и computeSoftFilterPenalty вернёт 1.0).
                     const allMatchingPages = new Set<number>();
                     for (const s of perConceptPages.slice(0, mainConcepts.length)) {
-                        for (const p of s) allMatchingPages.add(p);
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                        for (const p of s) {
+                            qs.execution?.check();
+                            if (qs.execution?.needsYield()) await qs.execution.yield();
+                            allMatchingPages.add(p);
+                        }
                     }
                     c.bodyMatchCount = allMatchingPages.size;
                     const existing = c.matchedConceptsList ?? [];
@@ -1239,6 +1353,9 @@ export class LibraryCandidateCollector {
                 (l0Rank.get(a.candidate) ?? Infinity) - (l0Rank.get(b.candidate) ?? Infinity));
         }
         for (const item of l2Order.slice(0, topM)) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const ics = computeInChapterScore(item.presence, item.coPage, lambda, mu, nu);
             item.candidate.inChapterScore = ics;
             item.candidate.inChapterVerified = true;
@@ -1251,6 +1368,9 @@ export class LibraryCandidateCollector {
         // Счётчик l2TailScored в трейсе; дельта ожидаема только у multi-книга
         // запросов с длинной очередью пирамиды (funnel.pyramidQueue > topM).
         for (const item of l2Order.slice(topM)) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!item.mainFound) continue;
             const ics = computeInChapterScore(item.presence, item.coPage, lambda, mu, nu);
             item.candidate.inChapterScore = ics;
@@ -1301,6 +1421,7 @@ export class LibraryCandidateCollector {
         trace?: TraceCollector | null, // трейс раунда родителей (иначе qs.trace)
         l0Rank?: Map<Candidate, number>, // [F2 FIX / ВОЛНА 3] ранг L0 (передача в V2)
     ): Promise<void> {
+        qs.execution?.check();
         const bodySearchCache = (this.host.plugin as any).bodySearchCache as BodySearchCache | undefined;
         const cacheEnabled = this.host.plugin.settings?.bodySearchCacheEnabled !== false;
 
@@ -1313,7 +1434,7 @@ export class LibraryCandidateCollector {
         // getChapterRange ±1 (fallback [h-1, h+31]); IDF-веса. Затем L2
         // (inChapterScore) для top-M очереди.
         if (qs.se.pyramidVerification === true && pyramidQueue && pyramidQueue.size > 0) {
-            return await this.bodyCheckPassV2(candidates, concepts, pyramidQueue, bodySearchCache, qs, trace, l0Rank);
+            return await awaitSearch(qs.execution, () => this.bodyCheckPassV2(candidates, concepts, pyramidQueue, bodySearchCache, qs, trace, l0Rank));
         }
 
         // Кандидаты для проверки: дискриминативный матч есть, main — нет
@@ -1321,9 +1442,12 @@ export class LibraryCandidateCollector {
         const mainConcepts = concepts.filter(isMainConcept);
         if (mainConcepts.length === 0) return;  // нет main в запросе → проверять нечего
 
-        const needsCheck: Array<{ candidate: Candidate & ScoredCandidateData; transPath: string; headingPage: number }> = [];
+        const needsCheck: Array<{ candidate: Candidate & ScoredCandidateData; transPath: string; headingPage: number; linktext?: string }> = [];
 
         for (const c of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const sc = c as Candidate & ScoredCandidateData;
             const matched = sc.matchedConceptsList ?? [];
             // Только кандидаты с дискриминативным матчем БЕЗ main (провизор 0.7).
@@ -1345,7 +1469,7 @@ export class LibraryCandidateCollector {
             const pdfLink = extractPdfWikilink(c.heading);
             const headingPage = pdfLink?.page ?? 1;
 
-            needsCheck.push({ candidate: sc, transPath, headingPage });
+            needsCheck.push({ candidate: sc, transPath, headingPage, linktext: pdfLink?.linktext });
         }
 
         if (needsCheck.length === 0) return;
@@ -1358,6 +1482,9 @@ export class LibraryCandidateCollector {
         // Группировка по transPath — батч I/O (дедупликация).
         const byTransPath = new Map<string, typeof needsCheck>();
         for (const item of needsCheck) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!byTransPath.has(item.transPath)) byTransPath.set(item.transPath, []);
             byTransPath.get(item.transPath)!.push(item);
         }
@@ -1370,14 +1497,18 @@ export class LibraryCandidateCollector {
 
         // Батч: одна запись кеша на уникальный transPath.
         for (const [transPath, group] of byTransPath) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             // [FREEZE-FIX Ф2 / AUDIT_DEEP_FREEZE §7] То же дыхание между
             // группами файлов (on-demand rebuildFile в cache.get — см.
             // комментарий в bodyCheckPass v2 выше). Результаты не меняет.
-            await yieldToEventLoop();
+            await awaitSearch(qs.execution, () => yieldToEventLoop());
             let entry: any = null;
             try {
-                entry = await bodySearchCache.get(transPath);
+                entry = await awaitSearch(qs.execution, () => bodySearchCache.get(transPath));
             } catch (e) {
+                qs.execution?.check();
                 DebugLogger.lib?.warn?.('bodyCheckPass: cache.get failed', {
                     transPath: transPath.split('/').pop(),
                     error: e instanceof Error ? e.message : String(e),
@@ -1392,8 +1523,21 @@ export class LibraryCandidateCollector {
             }
 
             for (const item of group) {
-                const rangeStart = item.headingPage - 1;
-                const rangeEnd = item.headingPage + 31;  // [h-1, h+31] = 33 pages max
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                const chapterRange = await awaitSearch(qs.execution, () => this.host.getChapterRange(
+                    item.candidate.filePath, item.candidate.heading, item.headingPage, item.linktext,
+                ).catch(() => null));
+                const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
+                const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
+                    transPath, mainConcepts, rangeStart, rangeEnd,
+                 qs.execution).catch(() => null));
+                if (!evidence?.verified) {
+                    item.candidate.unverified = true;
+                    item.candidate.bodyChecked = false;
+                    continue;
+                }
 
                 // Диагностическая метка: тело реально проверялось (трейс/
                 // декомпозиция скоринга). Судьбу кандидата определяет правило
@@ -1405,34 +1549,17 @@ export class LibraryCandidateCollector {
                 const allMatchingPages = new Set<number>();
                 let matchedMain: Concept | null = null;
 
-                for (const concept of mainConcepts) {
-                    // Все алиасы концепта, страницы — в общий набор.
-                    const conceptPages = new Set<number>();
-                    for (const alias of concept.terms) {
-                        const aliasLower = alias.toLowerCase();
-                        if (aliasLower.length < 3) continue;
-                        let pages = entry.termPages.get(aliasLower);
-                        // Многословный алиас в однословном индексе не бывает —
-                        // пересечение пословных множеств страниц (строгий AND
-                        // в пределах окна главы).
-                        let aliasMode: 'token' | 'phrase-intersect' = 'token';
-                        if (!pages && aliasLower.includes(' ')) {
-                            pages = phraseIntersectPages(
-                                entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                            aliasMode = 'phrase-intersect';
-                        }
-                        if (!pages || pages.length === 0) continue;
-                        // Фильтр к окну главы + агрегация. (В phrase-intersect
-                        // пути фильтр уже отработал внутри хелпера; повторная
-                        // фильтрация безвредна и оставляет единый поток.)
-                        for (const p of pages) {
-                            if (p >= rangeStart && p <= rangeEnd) {
-                                conceptPages.add(p);
-                                allMatchingPages.add(p);
-                            }
-                        }
-                        if (aliasMode === 'phrase-intersect') phraseAliases++;
+                for (const [ci, concept] of mainConcepts.entries()) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                    const conceptPages = new Set<number>(evidence.perConceptPages[ci]);
+                    for (const page of conceptPages) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+                        allMatchingPages.add(page);
                     }
+                    phraseAliases += concept.terms.filter(t => /\s/.test(t)).length;
                     // Концепт совпал хотя бы на одной странице → matchedMain.
                     if (conceptPages.size > 0 && !matchedMain) {
                         matchedMain = concept;
@@ -1512,6 +1639,7 @@ export class LibraryCandidateCollector {
         // постфактум. Активный трейс пишет только синхронная ветка конвейера.
         tr?: TraceCollector | null,
     ): Promise<void> {
+        qs.execution?.check();
         const bodySearchCache = (this.host.plugin as any).bodySearchCache as BodySearchCache | undefined;
         const cacheEnabled = this.host.plugin.settings?.bodySearchCacheEnabled !== false;
         if (!cacheEnabled || !bodySearchCache || typeof bodySearchCache.get !== 'function') return;
@@ -1529,6 +1657,9 @@ export class LibraryCandidateCollector {
             linktext?: string | null;
         }> = [];
         for (const c of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const sc = c as Candidate & ScoredCandidateData;
             if (sc.bodyChecked === true) continue;      // уже верифицирован (legacy/V2)
             if (pyramidQueue?.has(c)) continue;         // в очереди — V2 обработал
@@ -1539,7 +1670,7 @@ export class LibraryCandidateCollector {
 
             // Translations-файл: общий резолвер (прямой путь или pdf-викилинк
             // + reverse-lookup кеша) — общий с b1MapRescuePass.
-            const resolved = await this.resolveCandidateTransPath(c, bodySearchCache);
+            const resolved = await awaitSearch(qs.execution, () => this.resolveCandidateTransPath(c, bodySearchCache));
             if (!resolved) continue; // книги без переводов — corpus boundary (честно пропускаем)
 
             pending.push({ c: sc, transPath: resolved.transPath, headingPage: resolved.headingPage, linktext: resolved.linktext });
@@ -1549,6 +1680,9 @@ export class LibraryCandidateCollector {
         // Батч по transPath — cache.get один раз на файл.
         const byTransPath = new Map<string, typeof pending>();
         for (const item of pending) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!byTransPath.has(item.transPath)) byTransPath.set(item.transPath, []);
             byTransPath.get(item.transPath)!.push(item);
         }
@@ -1557,10 +1691,14 @@ export class LibraryCandidateCollector {
         let checked = 0;
         let noEntry = 0;
         for (const [transPath, group] of byTransPath) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             let entry: any = null;
             try {
-                entry = await bodySearchCache.get(transPath);
+                entry = await awaitSearch(qs.execution, () => bodySearchCache.get(transPath));
             } catch (e) {
+                qs.execution?.check();
                 DebugLogger.lib?.warn?.('[W1/A1] cache.get failed', {
                     transPath: transPath.split('/').pop(),
                     error: e instanceof Error ? e.message : String(e),
@@ -1572,44 +1710,41 @@ export class LibraryCandidateCollector {
             }
 
             for (const item of group) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const c = item.c;
                 checked++;
-                // Окно главы: точные границы по PDF-структуре (linktext),
-                // fallback [h-1, h+31] — как в bodyCheckPass/V2.
-                const chapterRange = await this.host.getChapterRange(
+                // Общие границы и текстовая верификация — как в bodyCheckPass/V2.
+                const chapterRange = await awaitSearch(qs.execution, () => this.host.getChapterRange(
                     c.filePath, c.heading, item.headingPage, item.linktext,
-                ).catch(() => null);
-                let rangeStart: number, rangeEnd: number;
-                if (chapterRange) {
-                    rangeStart = Math.max(1, chapterRange.from - 1);
-                    rangeEnd = chapterRange.to + 1;
-                } else {
-                    rangeStart = item.headingPage - 1;
-                    rangeEnd = item.headingPage + 31;
+                ).catch(() => null));
+                const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
+                const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
+                    transPath, mainConcepts, rangeStart, rangeEnd,
+                 qs.execution).catch(() => null));
+                if (!evidence?.verified) {
+                    c.unverified = true;
+                    c.bodyChecked = false;
+                    continue;
                 }
 
-                // Агрегация страниц по main-концептам (как bodyCheckPass:
-                // per-concept множества; многословные алиасы — пословное
-                // пересечение phraseIntersectPages).
+                // Агрегация реально подтверждённых страниц по main-концептам.
                 let matchedMain: Concept | null = null;
                 let bodyMatchCount = 0;
-                for (const concept of mainConcepts) {
-                    const conceptPages = new Set<number>();
-                    for (const alias of concept.terms) {
-                        const aliasLower = alias.toLowerCase();
-                        if (aliasLower.length < 3) continue;
-                        let pages = entry.termPages.get(aliasLower);
-                        if (!pages && aliasLower.includes(' ')) {
-                            pages = phraseIntersectPages(
-                                entry.termPages, aliasLower.split(/\s+/), rangeStart, rangeEnd);
-                        }
-                        if (!pages || pages.length === 0) continue;
-                        for (const p of pages) {
-                            if (p >= rangeStart && p <= rangeEnd) conceptPages.add(p);
-                        }
+                const matchedPages = new Set<number>();
+                for (const [ci, concept] of mainConcepts.entries()) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
+                    const conceptPages = new Set<number>(evidence.perConceptPages[ci]);
+                    for (const page of conceptPages) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+                        matchedPages.add(page);
                     }
                     if (conceptPages.size > 0) {
-                        bodyMatchCount += conceptPages.size;
+                        bodyMatchCount = matchedPages.size;
                         if (!matchedMain) matchedMain = concept;
                     }
                 }
@@ -1702,6 +1837,7 @@ export class LibraryCandidateCollector {
         // финализированного трейса при фоновом раунде (класс U-8).
         tr?: TraceCollector | null,
     ): Promise<void> {
+        qs.execution?.check();
         const bodySearchCache = (this.host.plugin as any).bodySearchCache as BodySearchCache | undefined;
         const cacheEnabled = this.host.plugin.settings?.bodySearchCacheEnabled !== false;
         if (!cacheEnabled || !bodySearchCache || typeof bodySearchCache.get !== 'function') return;
@@ -1724,6 +1860,9 @@ export class LibraryCandidateCollector {
             additionalOnly: boolean;
         }> = [];
         for (const c of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const sc = c as Candidate & ScoredCandidateData;
             const matched = sc.matchedConceptsList ?? [];
             const additionalOnly = hasMain && matched.length > 0 && !matched.some(isMainConcept);
@@ -1736,7 +1875,7 @@ export class LibraryCandidateCollector {
                 if (!pre.mismatch) needMapText = true;
             }
             if (!additionalOnly && !needMapText) continue;
-            const resolved = await this.resolveCandidateTransPath(c, bodySearchCache);
+            const resolved = await awaitSearch(qs.execution, () => this.resolveCandidateTransPath(c, bodySearchCache));
             if (!resolved) continue;
             pending.push({ c: sc, ...resolved, additionalOnly });
         }
@@ -1745,6 +1884,9 @@ export class LibraryCandidateCollector {
         // Батч по transPath — cache.get один раз на файл.
         const byTransPath = new Map<string, typeof pending>();
         for (const item of pending) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!byTransPath.has(item.transPath)) byTransPath.set(item.transPath, []);
             byTransPath.get(item.transPath)!.push(item);
         }
@@ -1753,19 +1895,25 @@ export class LibraryCandidateCollector {
         const tierCounts = [0, 0, 0, 0];
         let mapTextFilled = 0;
         for (const [transPath, group] of byTransPath) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             let entry: any = null;
             try {
-                entry = await bodySearchCache.get(transPath);
-            } catch { entry = null; }
+                entry = await awaitSearch(qs.execution, () => bodySearchCache.get(transPath));
+            } catch { qs.execution?.check(); entry = null; }
             // v4-запись без topicPages (до ребилда v5) — тиры недоступны,
             // деградация без отказа (uncovered-спасение работает как прежде).
             if (!entry?.topicPages || typeof entry.topicPages.get !== 'function') continue;
 
             for (const item of group) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const c = item.c;
-                const chapterRange = await this.host.getChapterRange(
+                const chapterRange = await awaitSearch(qs.execution, () => this.host.getChapterRange(
                     c.filePath, c.heading, item.headingPage, item.linktext,
-                ).catch(() => null);
+                ).catch(() => null));
                 const rangeStart = chapterRange ? Math.max(1, chapterRange.from - 1) : item.headingPage - 1;
                 const rangeEnd = chapterRange ? chapterRange.to + 1 : item.headingPage + 31;
 
@@ -1777,9 +1925,15 @@ export class LibraryCandidateCollector {
                 const pillStems = (entry as any).pillStems as Map<string, string[]> | undefined;
                 const lines: Array<{ page: number; text: string; stems?: readonly string[] }> = [];
                 for (const [pageStr, texts] of entry.topicPages as Map<string, string[]>) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     const page = parseInt(pageStr, 10);
                     if (!Number.isFinite(page) || page < rangeStart || page > rangeEnd) continue;
                     for (const text of texts ?? []) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         lines.push({ page, text, stems: pillStems?.get(String(text).toLowerCase()) });
                     }
                 }
@@ -1858,6 +2012,7 @@ export class LibraryCandidateCollector {
         // финализированный трейс запроса (класс U-8).
         tr?: TraceCollector | null,
     ): Candidate[] {
+        qs.execution?.check();
         // [FIX P1-6 / OVERHAUL] Инвариант шкалы [0.01, 100] не зависит от
         // наличия концептов. Раньше пустые концепты (запрос из вне-словарных
         // термов — «центробласт») выходили ДО дропа №1, applySoftPenalties,
@@ -1916,10 +2071,20 @@ export class LibraryCandidateCollector {
             // кошки species) возвращает главы вроде «Гастроэнтерология собак и
             // кошек», совпавшие ТОЛЬКО по «кошек» — нерелевантный шум полки.
             // Решение: main в запросе + матч ТОЛЬКО species → DROP.
+            const parentScope = qs.parentRoundConcepts;
+            const parentRetrievalCandidate = !!parentScope?.length
+                && countParentConceptsInText([
+                    stripPdfWikilinks(c.heading),
+                    ...(sc.headingChain ?? []).map(h => stripPdfWikilinks(h)),
+                ].join(' '), parentScope) >= 1;
+            if (parentRetrievalCandidate) {
+                c.parentCandidate = true;
+                c.queryEvidence = 'related';
+            }
             const hasMainInQuery = concepts.some(isMainConcept); // единый предикат
             const hasOnlySpeciesMatch = matchedConcepts.length > 0
                 && matchedConcepts.every(m => m.class === 'species');
-            if (hasMainInQuery && hasOnlySpeciesMatch) {
+            if (hasMainInQuery && hasOnlySpeciesMatch && !parentRetrievalCandidate) {
                 DebugLogger.lib?.debug?.('candidate: dropped (species-only match, query has main concept)', {
                     heading: c.heading.slice(0, 60),
                     matchedClasses: matchedConcepts.map(m => m.class),
@@ -1947,7 +2112,7 @@ export class LibraryCandidateCollector {
             // Замечание: matchedConcepts видят ПОЛНЫЙ заголовок (вкл. викилинки)
             // и могут содержать фантомные мэтчи по PDF-имени файла — правило
             // выносит приговор независимо от источника совпадения.
-            if (hasMainInQuery && matchedConcepts.length > 0
+            if (hasMainInQuery && !parentRetrievalCandidate && matchedConcepts.length > 0
                 && !matchedConcepts.some(isMainConcept)) {
                 // Rescue-текст: заголовок (БЕЗ PDF-wikilinks — имя книги не
                 // считается), цепочка родителей (также очищенная), текст секции.
@@ -2304,6 +2469,8 @@ export class LibraryCandidateCollector {
             const rel = qs.queryRelation!;
             const tierSummary: Record<string, number> = {};
             for (const [label, n] of Object.entries(relationTierCounts)) {
+                qs.execution?.check();
+
                 if (n > 0) tierSummary[label] = n;
             }
             const tierKeys = Object.keys(tierSummary);
@@ -2367,6 +2534,7 @@ export class LibraryCandidateCollector {
         scoreTokens: string[],
         qs: QueryState, // состояние запроса (настройки, трейс)
     ): Promise<{ candidates: Candidate[]; fallbackBundle: LibraryBundle | null }> {
+        qs.execution?.check();
         // В force library mode НЕ уходим в body fallback: пользователь явно
         // запросил режим библиотеки — используем существующих кандидатов, даже
         // если это только body-мэтчи или 0 heading-мэтчей. Body fallback
@@ -2434,9 +2602,10 @@ export class LibraryCandidateCollector {
             ? opts.deferredExtendedPass === true
             : qs.se.deferredExtendedPass === true)
             && opts.deepMode === true;
+        const supportedCount = supportedResultCount(candidates);
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
-            candidatesCount: candidates.length,
+            candidatesCount: supportedCount,
             minCandidates: qs.se.unifiedExtendedPass === true ? minCandidates : 1,
             conceptsCount: concepts.length,
             forceLibraryMode: forceLibraryMode === true,
@@ -2463,20 +2632,28 @@ export class LibraryCandidateCollector {
             }
             DebugLogger.lib?.info?.('[Ф3/HF11] filterAndFallback: кандидатов 1..N-1 → расширенный пасс ОТЛОЖЕН (ответ стартует сразу, расширение подгрузится в полку)', {
                 candidatesCount: candidates.length,
+                supportedCount,
                 minCandidates,
                 minHits: minCandidates,
             });
         } else if (trigger === 'sync-chain') {
             DebugLogger.lib?.info?.('[Ф3] filterAndFallback: кандидатов ниже порога → query-level цепочка', {
                 candidatesCount: candidates.length,
+                supportedCount,
                 minCandidates: qs.se.unifiedExtendedPass === true ? minCandidates : 'OFF(0-only)',
                 deferredMode: deferredEnabled ? 'defer-on' : 'OFF',
             });
             // ЕДИНЫЙ вызов цепочки (расширенный пасс + body). Анти-двойной-
             // запуск: если пасс уже сработал в этом же запросе,
             // runExtendedPass вернёт null и цепочка пойдёт в domain/body.
-            const chain = await this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true });
+            const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true }));
             if (chain.extendedCandidates.length > 0) {
+                // Confirmed recovery replaces an unsupported primary pool. Relative
+                // score=100 in that old pool is not comparable to recovered topics.
+                if (supportedCount === 0 && supportedResultCount(chain.extendedCandidates) > 0) {
+                    candidates = [];
+                }
+
                 // Merge: существующие кандидаты + extended-кандидаты.
                 // [KM-6 / P0-d] Дедуп по (filePath, lowercase heading) — ключ
                 // полки; выживающий best-score-wins (после KC-2 обе партии в
@@ -2495,9 +2672,8 @@ export class LibraryCandidateCollector {
                     afterDedup: candidates.length,
                     duplicatesRemoved: beforeMerge - candidates.length,
                 });
-            } else if (chain.bodyBundle && candidates.length === 0) {
-                // Body fallback: ТОЛЬКО при 0 кандидатов (базовая семантика; при
-                // 1..N-1 каскадных кандидатах и пустом пассе — оставляем их).
+            } else if (chain.bodyBundle && supportedCount === 0) {
+                // With no supported topic, weak provider matches cannot veto body recovery.
                 qs.trace?.pass('bodyFallbackAfterExplosion'); // счётчик пассов
                 return { candidates: [], fallbackBundle: chain.bodyBundle };
             }

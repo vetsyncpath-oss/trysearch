@@ -1,3 +1,4 @@
+import { searchAliasCount } from '../TextUtils';
 // ============================================================================
 //  LibraryScoring.ts — [STAGE 2.4 OVERHAULED]
 //
@@ -473,8 +474,8 @@ export function computeRawChapterEvidence(
             for (const t of c.terms) {
                 const tl = t.toLowerCase();
                 if (tl.length < 3) continue;
-                maxH = Math.max(maxH, wbCountStem(headingLow, tl));
-                maxB = Math.max(maxB, wbCountStem(bodyLow, tl, 10));
+                maxH = Math.max(maxH, searchAliasCount(headingLow, tl, c.abbreviations));
+                maxB = Math.max(maxB, searchAliasCount(bodyLow, tl, c.abbreviations, 10));
             }
             perConceptHeadingScore += maxH;
             perConceptBodyScore += maxB;
@@ -489,9 +490,9 @@ export function computeRawChapterEvidence(
         headingScore = perConceptHeadingScore * (1 + dw * Math.min(perConceptHeadingScore, 2) / 2);
         bodyScore = perConceptBodyScore * (1 + dw * Math.min(perConceptBodyScore, 2) / 2);
         tokensInHeading = concepts.filter(c =>
-            c.terms.some(t => t.length >= 3 && wbContainsStem(headingLow, t.toLowerCase()))).length;
+            c.terms.some(t => t.length >= 3 && searchAliasCount(headingLow, t, c.abbreviations, 1) > 0)).length;
         tokensInBody = concepts.filter(c =>
-            c.terms.some(t => t.length >= 3 && wbContainsStem(bodyLow, t.toLowerCase()))).length;
+            c.terms.some(t => t.length >= 3 && searchAliasCount(bodyLow, t, c.abbreviations, 1) > 0)).length;
         // [HOTFIX-12 / TOKEN-STEM-ORDER — запрос пользователя 2026-09-11]
         // Непокрытые словарём токены запроса участвуют в evidence СО
         // стеммингом: «бактериального» (токен) находит «бактериальный» в

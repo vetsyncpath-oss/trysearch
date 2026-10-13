@@ -1,3 +1,5 @@
+import { searchAliasCount } from '../TextUtils';
+import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  LibraryBodySearchScoring.ts — [Ф2b / REWORK] Концентрационный скоринг
 //  body-конвейера за флагом deepSearchConcentrationMode.
@@ -31,7 +33,7 @@
 //  LibraryOutlineIndex.resolveConcentrationChapterForPdfPage (окно).
 // ============================================================================
 
-import { wbCountStem, dfCorpusEffective } from '../TextUtils';
+import { wbCountStem } from '../TextUtils';
 
 // ============================================================================
 //  Константы
@@ -64,16 +66,14 @@ export const CD_TF_CAP = 25;
 
 /** Минимальный контракт концепта для CD (подмножество Concept). */
 export interface CdConceptLike {
+    abbreviations?: string[];
     terms: string[];
     isMain?: boolean;
     class?: string;
 }
 
 /** Снапшот корпусного df (BodySearchCache.getDfCorpus); fail-open: null. */
-export interface CdDfCorpusSnapshot {
-    df: ReadonlyMap<string, number>;
-    corpusPages: number;
-}
+export interface CdDfCorpusSnapshot extends CorpusStatistics {}
 
 /** Результат CD-оценки страницы (диагностика + скор). */
 export interface CdPageScore {
@@ -93,6 +93,8 @@ export interface ConcentrationChapter {
     from: number;
     /** Последняя страница L-секции (до следующего заголовка уровня ≤ L). */
     to: number;
+    /** Last full page before the next chapter; absent for an estimated end. */
+    evidenceTo?: number;
     /** Заголовок L-секции (подзаголовок записи — chapterTitle). */
     chapterTitle: string;
     /** Заголовок записи: ближайшая пилюля окна [L, L+2] (Р4-2). */
@@ -149,7 +151,7 @@ export function concentrationPageScore(
         for (const alias of c.terms ?? []) {
             const a = String(alias ?? '').toLowerCase();
             if (!a || a.length < 3) continue;
-            const t = wbCountStem(textLower, a, CD_TF_CAP);
+            const t = searchAliasCount(textLower, a, c.abbreviations, CD_TF_CAP);
             if (t > tf) tf = t;
         }
 
@@ -164,13 +166,7 @@ export function concentrationPageScore(
             // из ε-gmean исключается (n_add уменьшается — множитель честно
             // пересчитывается по оставшимся).
             if (dfc && dfc.corpusPages > 0) {
-                let maxRatio = 0;
-                for (const alias of c.terms ?? []) {
-                    const a = String(alias ?? '').toLowerCase();
-                    if (!a || a.length < 3) continue;
-                    const r = dfCorpusEffective(dfc.df, a) / dfc.corpusPages;
-                    if (r > maxRatio) maxRatio = r;
-                }
+                const maxRatio = conceptFrequency(c.terms ?? [], dfc) / dfc.corpusPages;
                 if (maxRatio > CD_ANTI_NOISE_DF_RATIO) {
                     addNoiseExcluded++;
                     continue;
@@ -289,6 +285,7 @@ export function resolveConcentrationChapter(
         to = h.page as number;
         break;
     }
+    const evidenceTo = to == null ? undefined : to - 1;
     const lastKnownPage = withPages[withPages.length - 1].page as number;
     if (to == null || to < from) to = Math.max(from, Math.min(from + 30, lastKnownPage));
     if (to < anchorPage) to = anchorPage; // якорь всегда внутри (страховка)
@@ -309,6 +306,7 @@ export function resolveConcentrationChapter(
     return {
         from,
         to,
+        evidenceTo,
         chapterTitle,
         resolvedTopic,
         resolvedLevel: resolved.level,

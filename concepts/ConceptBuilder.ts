@@ -120,6 +120,7 @@ export { createEmptyClassifierCache };
 export interface Concept {
     /** Aliases (RU + EN after reverse lookup). Index 0 is the source term. */
     terms: string[];
+    abbreviations?: string[];
     /** Original word/phrase from query (preserves casing). */
     source: string;
     /** Auto-classified concept class (from ConceptClassifier 6-tier cascade). */
@@ -819,9 +820,9 @@ function enrichWithReverseAliases(concept: Concept, aliasState: AliasState): voi
  * discoverDomainHeadings). Параметр _domainRegistry не используется.
  */
 function resolveDomainMetadata(
-    aliasEntry: { domain?: string | string[]; parents?: string[] } | undefined,
+    aliasEntry: { domain?: string | string[]; parents?: string[]; abbreviations?: string[] } | undefined,
     _domainRegistry: Map<string, { tags: string[]; chapterPatterns: string[] }> | undefined,
-): { domain?: string | string[]; parents?: string[] } {
+): { domain?: string | string[]; parents?: string[]; abbreviations?: string[] } {
     // [v3.3 / Fix A-бис — найдено гейтом verify_v33 B6d] Прежний guard
     // `if (!aliasEntry?.domain) return {}` выбрасывал parents бес-domain
     // записей: НИ одна запись фолбэк-словаря не имеет domain — W4-патч
@@ -833,8 +834,8 @@ function resolveDomainMetadata(
     // (DOM-Q2), от наличия domain не зависит: возвращаем оба поля
     // независимо; пусто обоих — прежний {} (нулевое поведение).
     if (!aliasEntry) return {};
-    if (aliasEntry.domain === undefined && aliasEntry.parents === undefined) return {};
-    return { domain: aliasEntry.domain, parents: aliasEntry.parents };
+    if (aliasEntry.domain === undefined && aliasEntry.parents === undefined && !aliasEntry.abbreviations?.length) return {};
+    return { domain: aliasEntry.domain, parents: aliasEntry.parents, abbreviations: aliasEntry.abbreviations };
 }
 
 /**
@@ -1372,6 +1373,7 @@ export async function buildConcepts(
                     ? survivorByCanon.get(canon) : undefined;
                 if (!survivor || c === survivor) { mergedConcepts.push(c); continue; }
                 survivor.terms = [...new Set([...survivor.terms, ...c.terms])];
+                survivor.abbreviations = [...new Set([...(survivor.abbreviations ?? []), ...(c.abbreviations ?? [])])];
                 survivor.synonyms = [...new Set([
                     ...(survivor.synonyms ?? []), ...(c.synonyms ?? []),
                 ])];

@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryRescueStage.ts — LLM-страховка слабого покрытия (КОД-ВОЛНА 6 / RS)
 //
@@ -425,6 +426,7 @@ export class LibraryRescueStage {
         bundle0: LibraryBundle,
         runRound: (roundOpts: LibraryGatherOptions) => Promise<LibraryBundle>,
     ): Promise<LibraryBundle> {
+        qs.execution?.check();
         try {
             // ── Guard'ы §3.3 (все до вычисления формул) ──
             if (!qs || !qs.se || qs.se.rescueEnabled !== true) return bundle0;
@@ -476,13 +478,14 @@ export class LibraryRescueStage {
                 const inFlight = Promise.resolve(call(prompts.system, prompts.user));
                 // no-op catch: поражение гонки не роняет процесс поздним reject'ом.
                 inFlight.catch(() => { /* доживает серверно, ответ отброшен */ });
-                response = await Promise.race([
+                response = await awaitSearch(qs.execution, () => Promise.race([
                     inFlight,
                     new Promise<never>((_, rej) => {
                         f9Timer = setTimeout(() => rej(new Error('rescue-llm-timeout')), timeoutMs);
                     }),
-                ]);
+                ]));
             } catch (e) {
+                qs.execution?.check();
                 llmError = (e instanceof Error ? e.message : String(e));
                 llmAbandoned = llmError === 'rescue-llm-timeout';
             } finally {
@@ -512,7 +515,7 @@ export class LibraryRescueStage {
             // ── Карантинный раунд §3.4 (K24: runRound — замыкание обёртки) ──
             const tRound = qs.trace && typeof qs.trace.mark === 'function' ? qs.trace.mark() : undefined;
             const extra = Array.from(new Set([...((opts && opts.extraTerms) || []), ...terms]));
-            const bundle1 = await runRound({ ...opts, extraTerms: extra, rescueRound: true });
+            const bundle1 = await awaitSearch(qs.execution, () => runRound({ ...opts, extraTerms: extra, rescueRound: true }));
             if (qs.trace && typeof qs.trace.measure === 'function') qs.trace.measure('rescueRound', tRound);
             const coverage1 = computeCoverageScore(bundle1, qs.roleTelemetry);
             const ok = (coverage1 - coverage0) > RESCUE_MIN_COVERAGE_GAIN;
@@ -533,6 +536,7 @@ export class LibraryRescueStage {
             });
             return bundle;
         } catch {
+            qs.execution?.check();
             return bundle0; // I5: сбой RS не валит gather
         }
     }

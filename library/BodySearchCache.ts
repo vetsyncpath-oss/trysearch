@@ -1,3 +1,9 @@
+import { awaitSearch, isSearchCancelled } from './SearchExecution';
+import { getTranslationDocumentStore, StaleTranslationDocumentError } from '../pdf/TranslationDocumentStore';
+import type { TranslationDocument } from '../pdf/TranslationDocumentStore';
+import { verifyConceptPageEvidence, type ConceptPageEvidence } from './ChapterSearch';
+import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
+import { snapshotConceptDf, type CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  BodySearchCache.ts
 //
@@ -61,7 +67,7 @@
 
 import { App, TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, cutRuInflection, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
+import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, conceptPages, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
 import {
     scorePage,
     isLikelyIndexPage,
@@ -101,7 +107,7 @@ import { concentrationPageScore, type CdDfCorpusSnapshot } from './LibraryBodySe
 // Размер: ~+20-35% к termPages-части (стем-ключи) + ~+15-20% к topicPages
 // (pillStems). Сквозной ребилд при первом запуске — все три поля нужны
 // каждой записи (деградация без них — только легаси-семантика).
-export const BODY_SEARCH_CACHE_VERSION = 7;  // v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
+export const BODY_SEARCH_CACHE_VERSION = 8;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
 
 /** [S2-E / Р5-3 — Спринт 2] Кап журнала заголовков исключённых REFERENCES-страниц
  * (ручная проверка владельцем на ложные срабатывания — первые за сессию). */
@@ -282,7 +288,8 @@ export interface BuildProgress {
  * Options for searchInFiles().
  * Mirrors TranslationIndex.SearchOptions for backward compatibility.
  */
-export interface SearchOptions {
+export interface SearchOptions extends ChapterSearchOptions {
+    execution?: import('./SearchExecution').SearchExecution;
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -311,7 +318,15 @@ export interface SearchOptions {
  *
  * Mirrors BodySearch.BodyMatch interface (BodySearch.ts:64-88) for backward compat.
  */
+export interface BodySearchBatch {
+    matches: BodyMatch[];
+    conceptHitMask: boolean[];
+    aliasDiagnostics: { indexed: number; total: number };
+    cacheGeneration: number;
+}
+
 export interface BodyMatch {
+    chapterEvidence?: ChapterEvidence;
     transFilePath: string;
     pdfPath: string;
     page: number;
@@ -395,6 +410,7 @@ export class BodySearchCache {
     // Потребители: topics-pass df-префильтр (Р2-1), антишум additional и
     // страховка BM25 (Ф2b).
     private dfCorpus: Map<string, number> | null = null;
+    private corpusSnapshot: CorpusStatistics | null = null;
     private corpusPages: number = 0;
 
     private buildInProgress: boolean = false;
@@ -424,83 +440,37 @@ export class BodySearchCache {
     private rebuildTimer: number | null = null;
     private rebuildInFlight: boolean = false;
 
-    /**
-     * [PHASE 5-Г] LRU кэш разобранных страниц (.translations.md) для
-     * searchInFiles. ДО: каждый поиск перечитывал и перепарсивал до
-     * maxFilesToScan (50) файлов — ~50ms I/O на файл, ежезапросно. ТЕПЕРЬ:
-     * страницы последних 16 файлов держатся в памяти с mtime-валидацией
-     * (файл изменился → mtime не совпал → перечитываем; инвалидация по
-     * событиям не нужна — mtime-проверка дешевле и надёжнее).
-     */
-    private _pagesLru: Map<string, { mtime: number; pages: Map<number, { ru: string; en: string }> }> = new Map();
-    private static readonly PAGES_LRU_CAP = 16;
-
-    /** [PHASE 5-Г] Страницы файла с LRU-кэшем (mtime-валидация). */
-    private async getPagesMapCached(path: string): Promise<Map<number, { ru: string; en: string }> | null> {
+    /** Body pages share the raw document and bounded view lifetime with PDF extraction. */
+    private async getPagesMapCached(path: string, execution?: import('./SearchExecution').SearchExecution): Promise<Map<number, { ru: string; en: string }> | null> {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) return null;
-        const cached = this._pagesLru.get(path);
-        if (cached && cached.mtime === file.stat.mtime) {
-            // touch (LRU)
-            this._pagesLru.delete(path);
-            this._pagesLru.set(path, cached);
-            return cached.pages;
+        const store = getTranslationDocumentStore(this.app);
+        try {
+            const doc = await store.get(file, execution?.signal);
+            execution?.check();
+            return await awaitSearch(execution, () => this.getDocumentPages(doc));
+        } catch (error) {
+            if (isSearchCancelled(error)) throw error;
+            if (error instanceof StaleTranslationDocumentError) return null;
+            throw error;
         }
-        const content = await this.app.vault.cachedRead(file);
-        const pages = this.parsePagesSorted(content);
-        if (cached) this._pagesLru.delete(path);
-        this._pagesLru.set(path, { mtime: file.stat.mtime, pages });
-        while (this._pagesLru.size > BodySearchCache.PAGES_LRU_CAP) {
-            const oldest = this._pagesLru.keys().next().value as string | undefined;
-            if (oldest === undefined) break;
-            this._pagesLru.delete(oldest);
-        }
-        return pages;
     }
 
-    /**
-     * [KS-4 / KL-11 / P0-d / Спринт 1 §3.8] Явная эвикция pages-LRU по окну
-     * потребителя: из кеша разобранных страниц вытесняются файлы, НЕ входящие
-     * в keepPaths (записи за пределами окна курсора — первыми, LRU-порядок
-     * внутри). Вызывается при кап-усечении полки body-пути: память кеша
-     * отслеживает видимую полку, а не историю всех запросов сессии.
-     *
-     * @returns число вытесненных записей (телеметрия — в debug-лог вызывателя).
-     */
-    public trimPagesLru(keepPaths: ReadonlySet<string>): number {
-        let evicted = 0;
-        for (const path of [...this._pagesLru.keys()]) {
-            if (keepPaths.has(path)) continue;
-            this._pagesLru.delete(path);
-            evicted++;
-        }
-        if (evicted > 0) {
-            DebugLogger.cache?.debug?.('trimPagesLru: страницы вне окна полки вытеснены', {
-                evicted, kept: keepPaths.size, remaining: this._pagesLru.size,
+    private getDocumentPages(doc: TranslationDocument): Map<number, { ru: string; en: string }> {
+        return getTranslationDocumentStore(this.app).view(doc, BodySearchCache.prototype.parsePagesSorted, 'body-pages-v1',
+            content => this.parsePagesSorted(content), pages => {
+                let bytes = 0;
+                for (const page of pages.values()) bytes += (page.ru.length + page.en.length) * 2 + 96;
+                return bytes;
             });
-        }
-        return evicted;
+    }
+
+    public trimPagesLru(keepPaths: ReadonlySet<string>): number {
+        return getTranslationDocumentStore(this.app).trimToPaths(keepPaths);
     }
 
     /** Cache generation — bumped on invalidateFile/clear. In-flight searches capture gen at start. */
     private cacheGen: number = 0;
-
-    /** [ВОЛНА 20 / ZERO-HIT CASCADE — F5-диагностика] Снимок ПОСЛЕДНЕГО
-     * searchInFiles: сколько алиасов запроса (N) присутствуют в словарном
-     * termPages-индексе хотя бы одного файла (k). k=0 при пустом результате
-     * = слепая зона словарного индекса (терм невидим кешу — рецепт для
-     * словаря), k>0 при пустом = терм индексирован, но совпадений нет.
-     * Читается LibraryBodyContour-ом при 0 hits → qs.bodyCacheAliasDiag →
-     * тег причины zero-hit записи miss-report. Перезаписывается на каждом
-     * поиске — читатель обязан читать СРАЗУ после вызова (не хранит историю). */
-    public lastAliasDiag: { indexed: number; total: number } | null = null;
-
-    // [FIX P2-12 / OVERHAUL] Глобальная маска concept-хитов последнего
-    // searchInFiles (параллельна массиву входных концептов): true — у
-    // концепта есть ≥1 хит в termPages-индексе хотя бы одного файла.
-    // Потребитель — BodyContour.acquireBodyMatches: детектор СЛЕПОЙ ЗОНЫ
-    // кеша при НЕПУСТОМ результате (склонённые формы не в индексе).
-    public lastConceptHitMask: boolean[] | null = null;
 
     // [S2-E / Р5-3 — Спринт 2] Сессионная наблюдаемость REFERENCES-политики
     // 'exclude' (жёсткий гейт P0-b): сколько страниц-литературы исключено
@@ -775,6 +745,7 @@ export class BodySearchCache {
             // лениво при первом getDfCorpus (агрегат от предыдущего load
             // недействителен).
             this.dfCorpus = null;
+            this.corpusSnapshot = null;
             this.corpusPages = 0;
 
             DebugLogger.cache?.info?.('load: cache loaded', {
@@ -922,6 +893,15 @@ export class BodySearchCache {
         }
     }
 
+    /** Warm routing hints only: never load/rebuild an index to plan a body read. */
+    public peek(transPath: string): FileCacheEntry | null {
+        const entry = this.cache?.files.get(transPath);
+        if (!entry) return null;
+        const file = this.app.vault.getAbstractFileByPath(transPath);
+        if (!(file instanceof TFile) || file.stat.mtime !== entry.mtime) return null;
+        return entry;
+    }
+
     /**
      * Get cache entry for a translation file.
      * - Cache hit + mtime valid → return cached entry.
@@ -974,6 +954,29 @@ export class BodySearchCache {
         return cached;
     }
 
+    /** Verify indexed candidate pages against current text; stale reads are unverified. */
+    public async getConceptPageEvidence(
+        path: string, concepts: { terms: string[]; abbreviations?: string[] }[], from: number, to: number,
+        execution?: import('./SearchExecution').SearchExecution,
+    ): Promise<ConceptPageEvidence> {
+        const generation = this.cacheGen;
+        const epoch = this.getFileEpoch(path);
+        const entry = await awaitSearch(execution, () => this.get(path));
+        execution?.check();
+        // Empty postings do not prove absence in a dictionary-limited index.
+        // Avoid parsing a whole book when there are no indexed candidates.
+        if (!entry || !concepts.some(c => conceptPages(entry.termPages, c.terms, from, to).length > 0)) {
+            return { verified: false, perConceptPages: concepts.map(() => []) };
+        }
+        const pages = await this.getPagesMapCached(path, execution);
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (!entry || !pages || generation !== this.cacheGen || epoch !== this.getFileEpoch(path)
+            || !(file instanceof TFile) || entry.mtime !== file.stat.mtime) {
+            return { verified: false, perConceptPages: concepts.map(() => []) };
+        }
+        return verifyConceptPageEvidence(entry.termPages, concepts, pages, from, to);
+    }
+
     /**
      * [FIX-3.2 / Fix 9] Get pages where term appears (exact match in termPages index).
      * Used by findBestPagesForTerms for fast O(1) lookup instead of PDF scan.
@@ -991,7 +994,7 @@ export class BodySearchCache {
         // ключ «желчный» и термин молча терялся на уровне Layer 0.
         const termLower = foldYo(term.toLowerCase());
         if (termLower.length < 3) return [];
-        const pages = entry.termPages.get(termLower);
+        const pages = termPagesGet(entry.termPages, termLower);
         return pages ? [...pages] : [];
     }
 
@@ -1003,14 +1006,15 @@ export class BodySearchCache {
      * Лениво строит агрегат при первом вызове после load/clear (~10^6
      * операций на 233 файла — миллисекунды); далее поддерживается
      * инкрементально rebuildFile/точками удаления. Возвращает прямые
-     * ссылки — вызывающий НЕ мутирует Map.
+     * ссылки снимка — вызывающий НЕ мутирует Map. Снимок переиспользуется
+     * до изменения индекса; счётчики концептов мемоизированы.
      *
      * @returns null, если кеш ещё не загружен (потребители — fail-open).
      */
-    public getDfCorpus(): { df: ReadonlyMap<string, number>; corpusPages: number } | null {
+    public getDfCorpus(): CorpusStatistics | null {
         if (!this.cache) return null;
         if (!this.dfCorpus) this.rebuildDfCorpus();
-        return { df: this.dfCorpus!, corpusPages: this.corpusPages };
+        return this.corpusSnapshot ??= { df: new Map(this.dfCorpus!), corpusPages: this.corpusPages, conceptDf: snapshotConceptDf(this.cache.files.values()) };
     }
 
     /** Полный пересчёт dfCorpus по текущему this.cache (load/clear/инициализация). */
@@ -1032,6 +1036,7 @@ export class BodySearchCache {
                 pages += entry.pagesCount;
             }
         }
+        this.corpusSnapshot = null;
         this.dfCorpus = df;
         this.corpusPages = pages;
         DebugLogger.cache?.debug?.('dfCorpus: rebuilt', {
@@ -1046,6 +1051,7 @@ export class BodySearchCache {
      * пересчёт при первом getDfCorpus).
      */
     private applyDfDelta(entry: FileCacheEntry, sign: 1 | -1): void {
+        this.corpusSnapshot = null;
         if (!this.dfCorpus) return;
         // [KH-2 / P0-a / R4] симметрично rebuildDfCorpus: вклад страницы-литературы
         // не учитывается (иначе remove/add-дельта рассинхронизировалась бы с полным
@@ -1199,8 +1205,12 @@ export class BodySearchCache {
         }
 
         let content: string;
+        let document: TranslationDocument;
+        let pagesMap: Map<number, { ru: string; en: string }>;
         try {
-            content = await this.app.vault.cachedRead(file);
+            document = await getTranslationDocumentStore(this.app).get(file);
+            content = document.content;
+            pagesMap = this.getDocumentPages(document);
         } catch (e) {
             DebugLogger.cache?.warn?.('rebuildFile: failed to read file', {
                 transPath,
@@ -1210,7 +1220,8 @@ export class BodySearchCache {
         }
 
         try {
-            const entry = await this.buildFileIndex(transPath, content);
+            const entry = await this.buildFileIndex(transPath, content, pagesMap);
+            if (!getTranslationDocumentStore(this.app).isCurrent(document)) return null;
             if (!entry) {
                 // Build failed (no pages parsed) — remove from cache
                 // [Ф2a / Р2-1] dfCorpus: вычесть вклад старой записи (если была).
@@ -1520,8 +1531,8 @@ export class BodySearchCache {
                     failedCount++;
                     continue;
                 }
-                const content = await this.app.vault.cachedRead(file);
-                const pagesMap = this.parsePagesSorted(content);
+                const pagesMap = await this.getPagesMapCached(transPath);
+                if (!pagesMap) { failedCount++; continue; }
 
                 const termPages = new Map<string, number[]>();
 
@@ -1551,7 +1562,7 @@ export class BodySearchCache {
                         if (this.dictionarySet.has(token)) {
                             pushUnique(token, pageNum);
                         }
-                        const stemKey = cutRuInflection(token);
+                        const stemKey = searchTermKey(token);
                         if (stemKey.length >= 4 && this.stemDictSet?.has(stemKey)) {
                             pushUnique(stemKey, pageNum);
                         }
@@ -1587,6 +1598,7 @@ export class BodySearchCache {
             // [Ф2a / Р2-1] termPages всех записей перестроены — dfCorpus
             // недействителен, ленивая перестройка при следующем getDfCorpus.
             this.dfCorpus = null;
+            this.corpusSnapshot = null;
         }
 
         DebugLogger.cache?.info?.('rebuildTermPages: complete', {
@@ -1611,6 +1623,7 @@ export class BodySearchCache {
      * Phase 7: implementation (partial — clear memory here, disk in Phase 7).
      */
     async clear(): Promise<void> {
+        getTranslationDocumentStore(this.app).clear();
         this.cacheGen++;
         // [PHASE 1-Б / Д1] Global reset — prune per-file epochs as well
         // (the gen bump already aborts all in-flight rebuilds).
@@ -1762,14 +1775,22 @@ export class BodySearchCache {
      *                    = mainCount → строгий AND «все главные на странице».
      * @returns           BodyMatch[] sorted by score desc, max maxResults.
      */
-    async searchInFiles(
+    /** Compatibility API; orchestration uses the query-local batch metadata. */
+    async searchInFiles(transPaths: string[], concepts: any[], opts: SearchOptions = {}): Promise<BodyMatch[]> {
+        opts.execution?.check();
+        return (await awaitSearch(opts.execution, () => this.searchBatch(transPaths, concepts, opts))).matches;
+    }
+
+    async searchBatch(
         transPaths: string[],
         concepts: any[],
-        opts?: SearchOptions,
-    ): Promise<BodyMatch[]> {
-        if (!this.cache) await this.load();
+        opts: SearchOptions = {},
+    ): Promise<BodySearchBatch> {
+        opts.execution?.check();
+        if (!this.cache) await awaitSearch(opts.execution, () => this.load());
 
         const maxResults = opts?.maxResults ?? 40;
+        const chapterMode = opts.matchScope === 'chapter' && !!opts.resolveChapter && Array.isArray(opts.hardConceptIdx);
         // [Ф2b / Р3-1+Р7-1] Концентрационный режим: пер-файловый отбор (30
         // страниц/файл по BM25 — recall-канал; локальный IDF валиден внутри
         // файла) вместо глобального среза maxResults — G-агрегату bodyBuild
@@ -1796,7 +1817,7 @@ export class BodySearchCache {
                 transPaths: transPaths.length,
                 concepts: concepts.length,
             });
-            return [];
+            return { matches: [], conceptHitMask: concepts.map(() => false), aliasDiagnostics: { indexed: 0, total: 0 }, cacheGeneration: this.cacheGen };
         }
 
         // Capture cacheGen at start — if cache invalidated during search,
@@ -1811,12 +1832,13 @@ export class BodySearchCache {
             // (дёшево — in-memory/persisted записи; тяжёлое file I/O начинается
             // только в Phase B, и только для файлов с candidate pages).
             // Parallel: cache.get for each file
-            const entries = await Promise.all(
+            const entries = await awaitSearch(opts.execution, () => Promise.all(
                 transPaths.map(async (path) => {
                     try {
-                        const entry = await this.get(path);
+                        const entry = await awaitSearch(opts.execution, () => this.get(path));
                         return { path, entry };
                     } catch (e) {
+                        opts.execution?.check();
                         DebugLogger.cache?.warn?.('searchInFiles: cache.get failed', {
                             path: path.split('/').pop(),
                             error: e instanceof Error ? e.message : String(e),
@@ -1824,7 +1846,7 @@ export class BodySearchCache {
                         return { path, entry: null };
                     }
                 })
-            );
+            ));
 
             // Adaptive minConcepts: max(1, mainConceptsCount)
             // If query has 1 main concept → require at least 1 match.
@@ -1835,6 +1857,7 @@ export class BodySearchCache {
             // Convert concepts to ScoringConcept shape (subset of fields)
             const scoringConcepts: ScoringConcept[] = concepts.map(c => ({
                 terms: c.terms ?? [],
+                abbreviations: c.abbreviations,
                 source: c.source ?? '',
                 class: c.class ?? 'generic',
                 weight: c.weight ?? 1.0,
@@ -1864,13 +1887,16 @@ export class BodySearchCache {
             // [ВОЛНА 20 / F5-диагностика] k/N алиасов запроса в словарном
             // termPages-индексе: DISTINCT-алиасы (len ≥3) — N проверенных,
             // k — давших pages хотя бы в одном файле (нулевая цена — цикл по
-            // алиасам уже идёт; сташится в lastAliasDiag для терминала).
+            // алиасам уже идёт; сташится в aliasDiagnostics для терминала).
             const aliasesSeen = new Set<string>();
             const aliasesIndexed = new Set<string>();
             // [FIX P2-12 / OVERHAUL] OR-маска concept-хитов по всем файлам
-            // (параллельна concepts) — см. lastConceptHitMask.
+            // (параллельна concepts) — см. BodySearchBatch.conceptHitMask.
             const conceptHitGlobal: boolean[] = new Array(concepts.length).fill(false);
             for (const { path, entry } of entries) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (!entry) { filesNoEntry++; continue; }
 
                 // Skip files with empty pdfPath (broken frontmatter) —
@@ -1887,9 +1913,15 @@ export class BodySearchCache {
                 let addHits = 0;
                 let aliasHits = 0;
                 for (let ci = 0; ci < scoringConcepts.length; ci++) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     const concept = scoringConcepts[ci];
                     let conceptHit = false;
                     for (const alias of concept.terms) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         // [FIX P1-8 / OVERHAUL] foldYo на стороне лукапа:
                         // индекс сворачивает ё→е, запросы — нет (асимметрия
                         // «жёлочный»↔ключ «желчный»). Теперь обе стороны
@@ -1961,10 +1993,10 @@ export class BodySearchCache {
             // [ВОЛНА 20 / F5-диагностика] k/N алиасов в словарном индексе —
             // сташ сразу после Phase A (полный обход записей закончен) и в
             // complete-лог (R3 аудита: «нет в индексе» vs «нет в корпусе»).
-            this.lastAliasDiag = { indexed: aliasesIndexed.size, total: aliasesSeen.size };
+            const aliasDiagnostics = { indexed: aliasesIndexed.size, total: aliasesSeen.size };
             // [FIX P2-12 / OVERHAUL] Маска concept-хитов для частичного
             // фолбэка BodyContour (слепая зона при непустом результате).
-            this.lastConceptHitMask = conceptHitGlobal;
+
             // ── конец PHASE A ──────────────────────────────────────────────
 
             const matches: BodyMatch[] = [];
@@ -1983,12 +2015,15 @@ export class BodySearchCache {
             let dfcSnapshot: CdDfCorpusSnapshot | null = null;
             if (concentrationMode) {
                 const snap = this.getDfCorpus();
-                dfcSnapshot = snap && snap.corpusPages > 0 ? { df: snap.df, corpusPages: snap.corpusPages } : null;
+                dfcSnapshot = snap && snap.corpusPages > 0 ? snap : null;
             }
             // [Ф2b] Пер-файловый буфер: страницы одного файла перед отбором.
             let fileMatches: BodyMatch[] = [];
 
             for (const { path, entry } of scanList) {
+                opts.execution?.check();
+                if (opts.execution?.needsYield()) await opts.execution.yield();
+
                 if (!entry) continue;
 
                 // Collect candidate pages — pages containing at least 1 concept alias
@@ -2003,6 +2038,8 @@ export class BodySearchCache {
                 const aliasPagesOf = (conceptIdx: number): Set<number> => {
                     const out = new Set<number>();
                     for (const alias of scoringConcepts[conceptIdx].terms) {
+                        opts.execution?.check();
+
                         const aliasLower = foldYo(alias.toLowerCase());
                         if (aliasLower.length < 3) continue;
                         let pages = termPagesGet(entry.termPages, aliasLower);
@@ -2010,15 +2047,22 @@ export class BodySearchCache {
                             pages = phraseIntersectPages(
                                 entry.termPages, aliasLower.split(/\s+/), 1, Infinity, true);
                         }
-                        if (pages) for (const p of pages) out.add(p);
+                        if (pages) for (const p of pages) {
+                                       opts.execution?.check();
+                                       out.add(p);
+                                   }
                     }
                     return out;
                 };
                 let candidatePages: Set<number>;
                 if (typeof driverIdxOpt === 'number' && driverIdxOpt >= 0
-                    && driverIdxOpt < scoringConcepts.length && Array.isArray(hardIdxOpt)) {
+                    && driverIdxOpt < scoringConcepts.length && Array.isArray(hardIdxOpt)
+                    && hardIdxOpt.includes(driverIdxOpt) && !chapterMode) {
                     candidatePages = aliasPagesOf(driverIdxOpt);
                     for (const hi of hardIdxOpt) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         if (hi === driverIdxOpt) continue;
                         if (hi < 0 || hi >= scoringConcepts.length) continue;
                         const hp = aliasPagesOf(hi);
@@ -2028,7 +2072,13 @@ export class BodySearchCache {
                 } else {
                 candidatePages = new Set<number>();
                 for (const concept of scoringConcepts) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     for (const alias of concept.terms) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
                         // [FIX P1-8 / OVERHAUL] foldYo-паритет лукапа (см.
                         // aliasesSeen-фикс выше): ё-алиасы находят свёрнутые
                         // ключи termPages.
@@ -2050,11 +2100,23 @@ export class BodySearchCache {
                                 entry.termPages, aliasLower.split(/\s+/), 1, Infinity, true);
                         }
                         if (pages) {
-                            for (const p of pages) candidatePages.add(p);
+                            for (const p of pages) {
+                                opts.execution?.check();
+                                if (opts.execution?.needsYield()) await opts.execution.yield();
+                                candidatePages.add(p);
+                            }
                         }
                     }
                 }
                 } // [P0-b] конец else-ветви прежнего OR-объединения
+
+                if (chapterMode && typeof driverIdxOpt === 'number'
+                    && driverIdxOpt >= 0 && driverIdxOpt < scoringConcepts.length
+                    && hardIdxOpt?.includes(driverIdxOpt)) {
+                    candidatePages = await awaitSearch(opts.execution, () => chapterCandidatePages(
+                        entry.pdfPath, aliasPagesOf(driverIdxOpt), candidatePages, opts.resolveChapter!,
+                    opts.execution));
+                }
 
                 if (candidatePages.size === 0) continue;
 
@@ -2063,8 +2125,9 @@ export class BodySearchCache {
                 // поиски по тем же книгам больше не перечитывают файлы.
                 let pagesMap: Map<number, { ru: string; en: string }>;
                 try {
-                    pagesMap = (await this.getPagesMapCached(path))!;
+                    pagesMap = (await awaitSearch(opts.execution, () => this.getPagesMapCached(path)))!;
                 } catch (e) {
+                    opts.execution?.check();
                     DebugLogger.cache?.warn?.('searchInFiles: failed to read/parse file', {
                         path: path.split('/').pop(),
                         error: e instanceof Error ? e.message : String(e),
@@ -2087,12 +2150,15 @@ export class BodySearchCache {
 
                 // Scan candidate pages
                 for (const page of candidatePages) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+
                     totalPagesScanned++;
 
                     const pageData = pagesMap.get(page);
                     if (!pageData) continue;
 
-                    const combined = (pageData.ru + '\n' + pageData.en).toLowerCase();
+                    const combined = (pageData.ru + '\n\n' + pageData.en).toLowerCase();
                     if (!combined.trim()) continue;
 
                     // Coverage check (with stem matching)
@@ -2109,7 +2175,9 @@ export class BodySearchCache {
                     // ВСЕ концепты R_hard (план S0.5; R1: «main задаёт только
                     // точку входа»), ветка mainCount===0 (E5: additional-only)
                     // закрыта. hardConceptIdx не передан — прежний фильтр.
-                    if (Array.isArray(opts.hardConceptIdx)) {
+                    if (chapterMode) {
+                        if (coverage.matchedConcepts === 0) continue;
+                    } else if (Array.isArray(opts.hardConceptIdx)) {
                         if (!passesBodyConceptFilterV2(coverage, concepts, opts.hardConceptIdx)) {
                             pagesDroppedByMainOnly++;
                             continue;
@@ -2186,7 +2254,7 @@ export class BodySearchCache {
                     // (заявлена в CHANGES_E5 §дельта-лист): textPreview/textChars
                     // top-хитов body-запросов; скоринг/полки не затронуты.
                     const snippet = extractBestSnippet(
-                        pageData.ru.length > 50 ? pageData.ru : pageData.en,
+                        chapterMode ? combined : (pageData.ru.length > 50 ? pageData.ru : pageData.en),
                         concepts,
                         800,
                     );
@@ -2205,6 +2273,10 @@ export class BodySearchCache {
                         cdScore: cd ? cd.cd : undefined,
                         lenKb: cd ? Math.round(cd.lenKb * 10) / 10 : undefined,
                     });
+                }
+
+                if (chapterMode) {
+                    fileMatches = await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution));
                 }
 
                 // [Ф2b / Р7-1] Пер-файловый отбор: топ-30 страниц файла по
@@ -2263,7 +2335,7 @@ export class BodySearchCache {
                     ? top[0].cdScore.toFixed(3) : undefined,
             });
 
-            return top;
+            return { matches: top, conceptHitMask: conceptHitGlobal, aliasDiagnostics, cacheGeneration: startGen };
         } finally {
             endGroup?.();
         }
@@ -2298,6 +2370,7 @@ export class BodySearchCache {
         // Subscribe to invalidation callbacks
         const unsubscribe = translationIndex.onInvalidate((path: string) => {
             if (path === '*') {
+                getTranslationDocumentStore(this.app).clear();
                 // Wildcard — clear entire cache
                 DebugLogger.cache?.info?.('subscribeToInvalidation: wildcard invalidation, clearing cache', {});
                 this.cacheGen++;
@@ -2312,6 +2385,7 @@ export class BodySearchCache {
                     // статистику удалённых записей до первого ленивого rebuild
                     // (он происходит только при следующем getDfCorpus).
                     this.dfCorpus = null;
+                    this.corpusSnapshot = null;
                     this.corpusPages = 0;
                     this.markDirty();
                 }
@@ -2690,6 +2764,7 @@ export class BodySearchCache {
      *   автоматически через REBUILD_DEBOUNCE_MS.
      */
     invalidateFile(transPath: string): void {
+        getTranslationDocumentStore(this.app).invalidate(transPath);
         if (!this.cache) return;
         // [KH-2 / P0-a] Вычесть вклад записи из dfCorpus ДО удаления — иначе
         // отложенный rebuildFileInner не найдёт prev (files уже без записи) и
@@ -2755,6 +2830,7 @@ export class BodySearchCache {
      * writing — an in-flight rebuild can never resurrect a pruned entry.
      */
     private removeCacheEntry(transPath: string, reason: string): boolean {
+        getTranslationDocumentStore(this.app).invalidate(transPath);
         if (!this.cache) return false;
         // [Ф2a / Р2-1] Вычесть вклад удаляемой записи из dfCorpus ДО delete
         // (после — entry уже недоступен).
@@ -3022,6 +3098,7 @@ export class BodySearchCache {
         // [Ф2a / Р2-1] Пустой кеш — dfCorpus тоже пуст (ленивая перестройка
         // при первом getDfCorpus после загрузки реальных данных).
         this.dfCorpus = null;
+        this.corpusSnapshot = null;
         this.corpusPages = 0;
         return {
             version: BODY_SEARCH_CACHE_VERSION,
@@ -3253,7 +3330,7 @@ export class BodySearchCache {
         this.stemDictSet = new Set<string>();
         for (const dt of this.dictionarySet) {
             if (dt.includes(' ')) continue;
-            const stem = cutRuInflection(dt);
+            const stem = searchTermKey(dt);
             if (stem.length >= 4) this.stemDictSet.add(stem);
         }
 
@@ -3347,6 +3424,7 @@ export class BodySearchCache {
     private async buildFileIndex(
         transPath: string,
         content: string,
+        pagesMap: Map<number, { ru: string; en: string }> = this.parsePagesSorted(content),
     ): Promise<FileCacheEntry | null> {
         const file = this.app.vault.getAbstractFileByPath(transPath);
         if (!(file instanceof TFile)) {
@@ -3355,7 +3433,6 @@ export class BodySearchCache {
         }
 
         // Parse pages with overlay sorting by r.t
-        const pagesMap = this.parsePagesSorted(content);
         if (pagesMap.size === 0) {
             DebugLogger.cache?.warn?.('buildFileIndex: no pages parsed', { transPath });
             return null;
@@ -3440,7 +3517,7 @@ export class BodySearchCache {
                 // 25-52% (аудит). Точный ключ при этом остаётся точным для
                 // словарного токена (легаси-инвариант потребителей .get()).
                 // Основы <4 («кож» от «кожи») — граница П1, ручной словарь.
-                const stemKey = cutRuInflection(token);
+                const stemKey = searchTermKey(token);
                 if (stemKey.length >= 4 && this.stemDictSet?.has(stemKey)) {
                     pushUnique(termPages, stemKey, pageNum);
                 }

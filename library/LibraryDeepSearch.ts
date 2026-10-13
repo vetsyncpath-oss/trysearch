@@ -1,3 +1,4 @@
+import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
 //  5-шаговый конвейер (score → find link → body confirm → resolve
@@ -93,6 +94,7 @@ export class LibraryDeepSearch {
         concepts: Concept[] = [],
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<LibraryBundle> {
+        qs.execution?.check();
         // [REFACTOR LR-1] gatherDeep broken into 5 sub-methods.
         // Each step mutates the shared DeepSearchState object.
         const debug = DebugLogger.lib;
@@ -103,7 +105,7 @@ export class LibraryDeepSearch {
                 // [Ф3 / III.4.3] Вход gatherDeep — query-level точка цепочки
                 // (базовая линия: domain/body без explosion; при unifiedExtendedPass=ON
                 // — расширенный пасс первым, если ещё не пробовали).
-                const chain = await this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'gatherDeep-entry-no-candidates', qs);
+                const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'gatherDeep-entry-no-candidates', qs));
                 if (chain.extendedCandidates.length > 0) {
                     // Расширенный пасс дал кандидатов → deep-конвейер продолжается с ними.
                     candidates = chain.extendedCandidates;
@@ -147,23 +149,40 @@ export class LibraryDeepSearch {
         void this.deepScoreCandidates(state, qs);
 
         // Step 2: Find PDF link — loop through candidates.
-        const step2Result = await this.deepFindPdfLink(state, qs);
+        const step2Result = await awaitSearch(qs.execution, () => this.deepFindPdfLink(state, qs));
         if (step2Result) return step2Result;  // early return (fallback)
 
         // Step 2.5: Body confirmation for top-3 candidates.
-        await this.deepBodyConfirmation(state, qs);
+        await awaitSearch(qs.execution, () => this.deepBodyConfirmation(state, qs));
 
         // Steps 3+4: Resolve PDF + chapter range + build shelf.
-        const step34Result = await this.deepResolveChapterAndShelf(state, qs);
+        const step34Result = await awaitSearch(qs.execution, () => this.deepResolveChapterAndShelf(state, qs));
         if (step34Result) return step34Result;  // early return (fallback / switch book)
 
         // Step 5: Extract page content + build cursor.
-        return await this.deepExtractPage(state, qs);
+        const result = await awaitSearch(qs.execution, () => this.deepExtractPage(state, qs));
+        const proof = state.best?.originalBodyEvidence;
+        if (proof?.status === 'confirmed' && proof.current?.() !== false && state.best && state.link) {
+            for (const page of proof.pages) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                if (proof.current?.() === false) break;
+
+                if (result.hits.some(h => h.pdfName === state.link!.linktext && h.pdfPage === page.page
+                    && h.text?.includes(page.snippet))) continue;
+                result.hits.push({ noteName: state.best.noteName, filePath: state.best.filePath,
+                    heading: state.best.heading, source: 'section', text: page.snippet,
+                    pdfName: state.link.linktext, pdfPage: page.page,
+                    rawCite: this.host.makeCiteWithAlias(state.link.linktext, page.page) });
+            }
+        }
+        return result;
     }
 
     // ── Step 1: Score candidates with aliases-бустом ──────────────────────
 
-    private deepScoreCandidates(state: DeepSearchState, qs: QueryState): LibraryBundle | null { // [Э3.1] qs
+    private deepScoreCandidates(state: DeepSearchState, qs: QueryState): LibraryBundle | null {
+        qs.execution?.check(); // [Э3.1] qs
         const debug = DebugLogger.lib;
         const { candidates, bundle, concepts, opts } = state;
 
@@ -209,6 +228,8 @@ export class LibraryDeepSearch {
             } else {
                 // [FIX-2.3] Backward compat: no concepts provided → use noteAliases (old behavior).
                 for (const a of noteAliases) {
+                    qs.execution?.check();
+
                     if (a.length >= 3 && headingLow.includes(a.toLowerCase())) s *= 1.5;
                 }
             }
@@ -258,7 +279,8 @@ export class LibraryDeepSearch {
 
     // ── Step 2: extractPdfLink — перебираем кандидатов ────────────────────
 
-    private async deepFindPdfLink(state: DeepSearchState, qs: QueryState): Promise<LibraryBundle | null> { // [Э3.1] qs
+    private async deepFindPdfLink(state: DeepSearchState, qs: QueryState): Promise<LibraryBundle | null> {
+        qs.execution?.check(); // [Э3.1] qs
         const debug = DebugLogger.lib;
         const { opts, bundle, concepts, scored } = state;
 
@@ -268,12 +290,18 @@ export class LibraryDeepSearch {
 
         candidateLoop:
         while (true) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (!state.link || !state.best) {
                 for (const { c } of scored) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     if (triedCandidates.has(c)) continue;
-                    const candidateLink = await this.host.extractPdfLink(
+                    const candidateLink = await awaitSearch(qs.execution, () => this.host.extractPdfLink(
                         c.filePath, c.heading, c.headingRaw, state.contentCache
-                    );
+                    ));
                     if (candidateLink) {
                         // [Phase 2 / v24] Verify translation page is non-empty BEFORE accepting.
                         // Without this, candidate is accepted, then deepExtractPage fails with
@@ -289,7 +317,7 @@ export class LibraryDeepSearch {
                             triedCandidates.add(c);
                             continue;
                         }
-                        const transFileCheck = await this.host.pdfHelper.findTranslationFile(pdfFileCheck);
+                        const transFileCheck = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFileCheck, qs.execution));
                         if (!transFileCheck) {
                             skipLog.push({ heading: c.heading.slice(0, 50), reason: 'no-translation-file', page: candidateLink.page });
                             triedCandidates.add(c);
@@ -300,10 +328,10 @@ export class LibraryDeepSearch {
                         // Previously: candidate accepted with incomplete translation →
                         // deepExtractPage "pageText empty" → body search fallback.
                         // Now: skip candidate, try next one.
-                        const testPageText = await this.host.pdfHelper.getTranslationForPage(
+                        const testPageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                             transFileCheck, candidateLink.page, pdfFileCheck,
                             c.heading?.slice(0, 100),
-                        );
+                         undefined, qs.execution));
                         if (!testPageText || !testPageText.trim()) {
                             skipLog.push({ heading: c.heading.slice(0, 50), reason: 'page-text-empty', page: candidateLink.page });
                             debug.warn('deepFindPdfLink: candidate skipped — page text empty (incomplete translation)', {
@@ -344,7 +372,7 @@ export class LibraryDeepSearch {
                         debug.info('deep: no candidate has PDF link → TranslationIndex fallback', { conceptsCount: concepts.length });
                         // [Ф3 / III.4.3 — deep-recovery] runBodyFallback: расширенный
                         // пасс здесь семантически неверен — кандидаты есть, сломался резолв.
-                        const bodyBundle = await this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepFindPdfLink-no-pdf-link', qs);
+                        const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepFindPdfLink-no-pdf-link', qs));
                         if (bodyBundle) return bodyBundle;
                     }
                     const topCandidate = scored[0]?.c;
@@ -372,6 +400,7 @@ export class LibraryDeepSearch {
     // ── Step 2.5: Body confirmation для top-3 кандидатов ──────────────────
 
     private async deepBodyConfirmation(state: DeepSearchState, qs: QueryState): Promise<void> {
+        qs.execution?.check();
         const debug = DebugLogger.lib;
         const { concepts, scored, candidates } = state;
 
@@ -386,6 +415,9 @@ export class LibraryDeepSearch {
 
         const resolvedWithScore: Array<{ hit: typeof libHits[0] & { pdfName: string; pdfPage: number; rawCite: string }; originalScore: number }> = [];
         for (let i = 0; i < topN.length; i++) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             const c = topN[i].c;
             let hitLink = null;
             // [PR-4 FIX Critical C-1] Используем state.link для i=0 ТОЛЬКО если
@@ -399,7 +431,7 @@ export class LibraryDeepSearch {
             if (i === 0 && state.link && state.best && topN[0].c === state.best) {
                 hitLink = state.link;
             } else {
-                hitLink = await this.host.extractPdfLink(c.filePath, c.heading, c.headingRaw, state.contentCache);
+                hitLink = await awaitSearch(qs.execution, () => this.host.extractPdfLink(c.filePath, c.heading, c.headingRaw, state.contentCache));
             }
             if (hitLink) {
                 resolvedWithScore.push({
@@ -416,14 +448,25 @@ export class LibraryDeepSearch {
         // с pagesPerHit=5 даёт ровно [center−2 … center+2]). Границы глав
         // неточны на ±1–3 страницы (KH-6): окно 2 покрывает стык, не таща
         // чужой контент (TX3).
-        const confirmed = await this.host.bodyConfirmer.confirmHits(
-            resolvedWithScore.map(r => r.hit), concepts, { pagesPerHit: 5, windowChars: 800 }
-        );
+        let confirmed = await awaitSearch(qs.execution, () => this.host.bodyConfirmer.confirmHits(
+            resolvedWithScore.map(r => r.hit), concepts, { pagesPerHit: 5, windowChars: 800, execution: qs.execution }
+        ));
+
+        confirmed = confirmed.map(hit => {
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            const proof = candidate?.originalBodyEvidence;
+            if (proof?.status !== 'confirmed' || proof.current?.() === false || !proof.pages.length) return hit;
+            return { ...hit, bodyBoost: Math.max(2, hit.bodyBoost),
+                bodyPage: proof.pages[0].page, bodySnippet: proof.pages[0].snippet };
+        });
 
         // [Волна 8 / SHELF-CONTEXT] Сниппеты ВСЕХ подтверждённых кандидатов —
         // в мапу для step 4 (записи deep-полки получат matchExcerpt в tooltip).
         // Победитель — в т.ч. (state.bodySnippet остаётся для текста ответа).
         for (const hit of confirmed) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+
             if (hit.bodySnippet) {
                 state.confirmedSnippets.set(`${hit.filePath}::${hit.heading}`, hit.bodySnippet);
             }
@@ -436,9 +479,9 @@ export class LibraryDeepSearch {
 
         const reranked = confirmed.map((hit, i) => ({
             hit, originalScore: resolvedWithScore[i].originalScore,
-            finalScore: resolvedWithScore[i].originalScore * hit.bodyBoost,
+            finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
         }));
-        reranked.sort((a, b) => b.finalScore - a.finalScore);
+        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
@@ -446,20 +489,7 @@ export class LibraryDeepSearch {
             bodyBoost: reranked[0]?.hit.bodyBoost.toFixed(2),
         });
 
-        // [Ф2b / §4 «упраздняется за флагом»] Концентрационный режим:
-        // bodyBoost-мультипликатор (1 + min(1, weightedCoverage)) и swap
-        // V6/H-19 НЕ применяются — их работу выполняют G-агрегат и
-        // soft-AND-фильтр body-конвейера (deep-кандидаты уже заголовочно
-        // верифицированы каскадом; полку/якорь ранжирует G при body-фолбэке).
-        // Подтверждённые сниппеты/isReferences (дисплей) сохраняются — выше.
-        if (qs.se.deepSearchConcentrationMode === true) {
-            debug.info('[Ф2b] deep: концентрационный режим — bodyBoost-множитель и swap V6/H-19 упразднены', {
-                topHeading: state.best?.heading.slice(0, 50),
-                confirmed: confirmed.length,
-            });
-            return;
-        }
-
+        // Concentration changes numerical scoring, never whether body evidence matters.
         const winner = reranked[0];
         // [V6 FIX] Если top-1 (state.best) имеет bodyBoost=1.0 (нет body match —
         // например, translation отсутствует) И другой кандидат имеет bodyBoost > 1.0 —
@@ -500,9 +530,9 @@ export class LibraryDeepSearch {
                     c.filePath === actualWinner.hit.filePath && c.heading === actualWinner.hit.heading
                 );
                 if (newBest) {
-                    const newLink = await this.host.extractPdfLink(
+                    const newLink = await awaitSearch(qs.execution, () => this.host.extractPdfLink(
                         newBest.filePath, newBest.heading, newBest.headingRaw, state.contentCache
-                    );
+                    ));
                     if (newLink) {
                         state.best = newBest;
                         state.link = newLink;
@@ -537,7 +567,8 @@ export class LibraryDeepSearch {
 
     // ── Steps 3+4: Resolve PDF + chapter range + build shelf ──────────────
 
-    private async deepResolveChapterAndShelf(state: DeepSearchState, qs: QueryState): Promise<LibraryBundle | null> { // [Э3.1] qs
+    private async deepResolveChapterAndShelf(state: DeepSearchState, qs: QueryState): Promise<LibraryBundle | null> {
+        qs.execution?.check(); // [Э3.1] qs
         const debug = DebugLogger.lib;
         const { opts, bundle, concepts, best, link, scored } = state;
 
@@ -545,7 +576,7 @@ export class LibraryDeepSearch {
         // [BUGFIX LR-AUDIT-1] Guard against null pdfFile/transFile after TLR-3 reset.
         // After body-confirmation swap, state.pdfFile and state.transFile are null.
         // Re-resolve them here with proper null guards.
-        const range = await this.host.shelfAssembly.chapterPageRange(best!.filePath, link!, state.contentCache, best!.heading);
+        const range = await awaitSearch(qs.execution, () => this.host.shelfAssembly.chapterPageRange(best!.filePath, link!, state.contentCache, best!.heading));
         const pdfFile = this.host.resolvePdfFileCached(link!.linktext, best!.filePath);
         if (!(pdfFile instanceof TFile)) {
             debug.warn('deep: pdfFile not resolved after body-confirmation swap', {
@@ -553,17 +584,17 @@ export class LibraryDeepSearch {
             });
             if (concepts.length >= 1) {
                 // [Ф3 / III.4.3 — deep-recovery] runBodyFallback (резолв сломался, не поиск).
-                const bodyBundle = await this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-pdf-not-resolved', qs);
+                const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-pdf-not-resolved', qs));
                 if (bodyBundle) return bodyBundle;
             }
             return bundle;
         }
-        const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
         if (!transFile) {
             debug.warn('deep: transFile not found after body-confirmation swap');
             if (concepts.length >= 1) {
                 // [Ф3 / III.4.3 — deep-recovery] runBodyFallback.
-                const bodyBundle = await this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-trans-not-found', qs);
+                const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-trans-not-found', qs));
                 if (bodyBundle) return bodyBundle;
             }
             return bundle;
@@ -572,7 +603,7 @@ export class LibraryDeepSearch {
         state.transFile = transFile;
 
         // [FIX-0.4] getAvailablePages is now async (content fallback awaits cachedRead).
-        const availArr = await this.host.pdfHelper.getAvailablePages(transFile);
+        const availArr = await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile, qs.execution));
         state.availArr = availArr;
         state.avail = new Set(availArr);
 
@@ -591,7 +622,7 @@ export class LibraryDeepSearch {
             availableRange: availArr.length > 0 ? `${availArr[0]}..${availArr[availArr.length-1]}` : 'empty',
         });
 
-        const kind = await this.host.detectLibraryFileKind(best!.filePath, link!, availArr.length, state.contentCache, qs);
+        const kind = await awaitSearch(qs.execution, () => this.host.detectLibraryFileKind(best!.filePath, link!, availArr.length, state.contentCache, qs));
         state.kind = kind;
 
         if (kind === 'article') {
@@ -630,11 +661,14 @@ export class LibraryDeepSearch {
                 if (additionalTerms.length > 0 && state.transFile && state.pdfFile) {
                     const maxScan = 5; // max 5 pages forward
                     for (let p = state.from + 1; p <= state.from + maxScan; p++) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         try {
-                            const pageText = await this.host.pdfHelper.getTranslationForPage(
+                            const pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                                 state.transFile, p, state.pdfFile,
                                 state.best?.heading?.slice(0, 100),
-                            );
+                             undefined, qs.execution));
                             if (!pageText || !pageText.trim()) break;
 
                             // Check if additional word present (stem-aware)
@@ -650,6 +684,7 @@ export class LibraryDeepSearch {
                                 break; // stop at first page without additional word
                             }
                         } catch {
+                            qs.execution?.check();
                             break;
                         }
                     }
@@ -668,11 +703,11 @@ export class LibraryDeepSearch {
                 let boundaryCorrectedTo: number | undefined;
                 if (range?.nextHeading && pdfFile && transFile) {
                     try {
-                        const nextCheck = await this.host.shelfAssembly.checkNextChapterStart(range, transFile, pdfFile);
+                        const nextCheck = await awaitSearch(qs.execution, () => this.host.shelfAssembly.checkNextChapterStart(range, transFile, pdfFile));
                         extendedPages = nextCheck.extendedPages;
                         boundaryCorrectedTo = nextCheck.correctedTo;
                         state.preSubheadingExtendedPages = extendedPages;
-                    } catch (e) { /* non-fatal */ }
+                    } catch (e) { qs.execution?.check(); /* non-fatal */ }
                 }
                 const linkObj = { linktext: link!.linktext, page: link!.page, raw: link!.raw };
                 const rangeResult = this.host.shelfAssembly.buildChapterPagesFromRange(range, linkObj, state.avail, extendedPages, boundaryCorrectedTo);
@@ -703,10 +738,10 @@ export class LibraryDeepSearch {
             if (state.transFile && state.pdfFile && state.from > 0) {
                 debug.info('deep: trying direct page load', { page: state.from });
                 try {
-                    const directText = await this.host.pdfHelper.getTranslationForPage(
+                    const directText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                         state.transFile, state.from, state.pdfFile,
                         state.best?.heading?.slice(0, 100),
-                    );
+                     undefined, qs.execution));
                     if (directText && directText.trim().length > 0) {
                         debug.info('deep: direct page load succeeded', {
                             page: state.from, textChars: directText.length,
@@ -717,10 +752,10 @@ export class LibraryDeepSearch {
                         state.kind = 'book';
                         // Try to also load next page (chapter might span 2 pages)
                         if (state.to > state.from) {
-                            const nextText = await this.host.pdfHelper.getTranslationForPage(
+                            const nextText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                                 state.transFile, state.from + 1, state.pdfFile,
                                 state.best?.heading?.slice(0, 100),
-                            );
+                             undefined, qs.execution));
                             if (nextText && nextText.trim().length > 0) {
                                 state.pageText += '\n\n--- стр. ' + (state.from + 1) + ' ---\n' + nextText;
                                 state.actualPagesReturned.push(state.from + 1);
@@ -729,6 +764,7 @@ export class LibraryDeepSearch {
                         return null; // proceed to step 5 (deepExtractPage)
                     }
                 } catch (e) {
+                    qs.execution?.check();
                     debug.warn('deep: direct page load failed', { error: e instanceof Error ? e.message : String(e) });
                 }
             }
@@ -750,10 +786,10 @@ export class LibraryDeepSearch {
             // Only fallback to body search if NO heading match
             if (concepts.length >= 1) {
                 // [Ф3 / III.4.3 — deep-recovery] runBodyFallback.
-                const bodyBundle = await this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-no-heading-match', qs);
+                const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-no-heading-match', qs));
                 if (bodyBundle) return bodyBundle;
             }
-            return await this.host.obsidianFallback.tryObsidianSearchFallback(
+            return await awaitSearch(qs.execution, () => this.host.obsidianFallback.tryObsidianSearchFallback(
                 // [PHASE 2-В] Тот же гейт ненадёжного якоря: полный O(vault)
                 // markdown-скан по шумовому слову не оправдан. Явный
                 // forceBodySearch обходит гейт (см. tryDomainThenBodyFallback).
@@ -761,7 +797,7 @@ export class LibraryDeepSearch {
                 // isLowConfidenceMainAnchor в ConceptBuilder).
                 (isLowConfidenceMainAnchor(concepts) && !opts.forceBodySearch)
                     ? [] : concepts,
-                opts, bundle, qs);
+                opts, bundle, qs));
         }
 
         // Subheading expansion
@@ -778,10 +814,10 @@ export class LibraryDeepSearch {
                         if (targetIdx >= 0) {
                             let content = state.contentCache.get(best!.filePath);
                             if (content === undefined) {
-                                content = await this.host.app.vault.cachedRead(file);
+                                content = await awaitSearch(qs.execution, () => this.host.app.vault.cachedRead(file));
                                 state.contentCache.set(best!.filePath, content);
                             }
-                            const headingsWithPages = await this.host.chapterMap.extractHeadingsWithPages(headings, content, best!.filePath);
+                            const headingsWithPages = await awaitSearch(qs.execution, () => this.host.chapterMap.extractHeadingsWithPages(headings, content, best!.filePath));
                             const parentRange = this.host.chapterMap.findParentSectionRange(headingsWithPages, targetIdx, this.host.MAX_CHAPTER_SPAN);
                             if (parentRange && parentRange.fromPage < state.from) {
                                 const newFrom = parentRange.fromPage;
@@ -793,9 +829,15 @@ export class LibraryDeepSearch {
                                     state.chapterPages = [];
                                     // [PR-9 FIX] Same as main range — include all pages without avail filter.
                                     for (let p = state.from; p <= state.to; p++) {
+                                        qs.execution?.check();
+                                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                         state.chapterPages.push(p);
                                     }
                                     for (const ep of state.preSubheadingExtendedPages) {
+                                        qs.execution?.check();
+                                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                                         if (!state.chapterPages.includes(ep) && (state.avail.size === 0 || state.avail.has(ep))) {
                                             state.chapterPages.push(ep);
                                             if (ep > state.to) state.to = ep;
@@ -809,6 +851,7 @@ export class LibraryDeepSearch {
                 }
             }
         } catch (e) {
+            qs.execution?.check();
             debug?.warn?.('deep: subheading expansion failed (non-fatal)', { error: e });
         }
 
@@ -846,7 +889,7 @@ export class LibraryDeepSearch {
                         chain = this.host.chapterMap.buildHeadingChain(fileHeadings, headingIdx);
                     }
                 }
-            } catch (e) { DebugLogger.lib?.debug?.('non-fatal error suppressed', { error: e instanceof Error ? e.message : String(e) }); }
+            } catch (e) { qs.execution?.check(); DebugLogger.lib?.debug?.('non-fatal error suppressed', { error: e instanceof Error ? e.message : String(e) }); }
 
             // [Phase 1 / v24] Use cleaned heading for matchedTerms scoring —
             // leading chapter numbers shouldn't be tokenized as match candidates.
@@ -878,6 +921,8 @@ export class LibraryDeepSearch {
                 kind: c.kind,
                 // [Ф3 / III.4.5] Тег parentCandidate — метка на полке (только
                 // расширенный пасс ставит его; Ф5 — bypass L0-очереди).
+                originalBodyEvidence: c.originalBodyEvidence,
+                queryEvidence: c.queryEvidence,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 // [Ф7 / III.8.5] Теги priority (H1/H2) и anchorNote — рядом с
                 // domainPriority/noTranslation.
@@ -909,13 +954,13 @@ export class LibraryDeepSearch {
             state.shelf[state.currentIndex].hasTranslation = true;
         }
 
-        await this.host.shelfAssembly.preResolveShelfTranslations(state.shelf);
+        await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(state.shelf));
 
         if (offset >= state.chapterPages.length) {
             const nextIdx = this.host.cursorNav.findNextUnvisitedShelfIndex(state.shelf, state.currentIndex);
             if (opts.deep?.nextBookOnOverflow !== false && nextIdx >= 0) {
                 // [FIX-0.4] getAvailablePages is now async; precompute for cursor literal.
-                const _hasMoreInBook = (await this.host.pdfHelper.getAvailablePages(transFile!)).some(p => p > state.to);
+                const _hasMoreInBook = (await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile!, qs.execution))).some(p => p > state.to);
                 const provisionalCursor: LibraryCursor = {
                     outlinePath: best!.filePath, pdfLinktext: link!.linktext, pdfPath: pdfFile!.path,
                     chapterFrom: state.from, chapterTo: state.to, availablePages: state.chapterPages,
@@ -944,7 +989,7 @@ export class LibraryDeepSearch {
                     // [C-16 FIX] searchPath — 'library' для consistency с deepExtractPage.
                     searchPath: 'library',
                 };
-                return await this.host.cursorNav.gatherSwitchBook(nextIdx, opts, bundle, provisionalCursor, qs);
+                return await awaitSearch(qs.execution, () => this.host.cursorNav.gatherSwitchBook(nextIdx, opts, bundle, provisionalCursor, qs));
             }
         }
 
@@ -970,7 +1015,8 @@ export class LibraryDeepSearch {
 
     // ── Step 5: Extract page content + build cursor ───────────────────────
 
-    private async deepExtractPage(state: DeepSearchState, qs: QueryState): Promise<LibraryBundle> { // [Э3.1] qs
+    private async deepExtractPage(state: DeepSearchState, qs: QueryState): Promise<LibraryBundle> {
+        qs.execution?.check(); // [Э3.1] qs
         const debug = DebugLogger.lib;
         const { opts, bundle, best, link, concepts } = state;
 
@@ -1040,9 +1086,9 @@ export class LibraryDeepSearch {
                 from: state.from, to: state.to,
             });
 
-            const pageTextMap = await this.host.pdfHelper.getTranslationForPages(
+            const pageTextMap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                 state.transFile, state.chapterPages, state.pdfFile, libraryHeading,
-            );
+             undefined, qs.execution));
 
             const parts: string[] = [];
             let totalChars = 0;
@@ -1056,6 +1102,9 @@ export class LibraryDeepSearch {
             const sortedAsc = state.chapterPages.slice().sort((a, b) => a - b);
 
             for (const p of sortedAsc) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+
                 const txt = pageTextMap.get(p);
                 if (!txt || !txt.trim()) continue;
                 const partText = `--- стр. ${p} ---\n${txt}`;
@@ -1109,11 +1158,14 @@ export class LibraryDeepSearch {
                     maxChapterChars,
                 });
                 // Estimate: load all pages, check total chars
-                const pageTextMapEstimate = await this.host.pdfHelper.getTranslationForPages(
+                const pageTextMapEstimate = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                     state.transFile, state.chapterPages, state.pdfFile, libraryHeading,
-                );
+                 undefined, qs.execution));
                 let estimatedTotalChars = 0;
                 for (const txt of pageTextMapEstimate.values()) {
+                    qs.execution?.check();
+                    if (qs.execution?.needsYield()) await qs.execution.yield();
+
                     estimatedTotalChars += txt.length;
                 }
                 if (estimatedTotalChars <= maxChapterChars) {
@@ -1127,6 +1179,9 @@ export class LibraryDeepSearch {
                     actualPagesReturned = [];
                     const sortedAsc = state.chapterPages.slice().sort((a, b) => a - b);
                     for (const p of sortedAsc) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         const txt = pageTextMapEstimate.get(p);
                         if (!txt || !txt.trim()) continue;
                         const partText = `--- стр. ${p} ---\n${txt}`;
@@ -1180,13 +1235,13 @@ export class LibraryDeepSearch {
                     const searchPages = state.chapterPages.length === 1
                         ? [...state.chapterPages, state.from + 1]
                         : state.chapterPages;
-                    const bestPages = await this.findBestPagesForTerms(
+                    const bestPages = await awaitSearch(qs.execution, () => this.findBestPagesForTerms(
                         state.transFile!,
                         searchPages,
                         additionalTerms,
                         state.pdfFile!,
-                        libraryHeading,
-                    );
+                        libraryHeading, qs.execution,
+                    ));
                     // Spec A2: up to 3 pages, excluding first page (already in pagesToLoad)
                     let additionalPages = bestPages.filter(p => p !== state.from);
 
@@ -1267,18 +1322,21 @@ export class LibraryDeepSearch {
                 // Load pages
                 if (pagesToLoad.length === 1) {
                     // Single page (first only) — single-page load
-                    pageText = await this.host.pdfHelper.getTranslationForPage(
+                    pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                         state.transFile!, pagesToLoad[0], state.pdfFile!, libraryHeading,
-                    );
+                     undefined, qs.execution));
                     actualPagesReturned = [pagesToLoad[0]];
                 } else {
                     // Multiple pages (first + top-1 additional)
-                    const pageTextMap = await this.host.pdfHelper.getTranslationForPages(
+                    const pageTextMap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
                         state.transFile!, pagesToLoad, state.pdfFile!, libraryHeading,
-                    );
+                     undefined, qs.execution));
                     const parts: string[] = [];
                     actualPagesReturned = [];
                     for (const p of pagesToLoad.sort((a, b) => a - b)) {
+                        qs.execution?.check();
+                        if (qs.execution?.needsYield()) await qs.execution.yield();
+
                         const txt = pageTextMap.get(p);
                         if (!txt || !txt.trim()) continue;
                         parts.push(`--- стр. ${p} ---\n${txt}`);
@@ -1318,15 +1376,15 @@ export class LibraryDeepSearch {
                 });
                 if (concepts.length >= 1) {
                     // [Ф3 / III.4.3 — deep-recovery] runBodyFallback.
-                    const bodyBundle = await this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepExtractPage-empty-page-text', qs);
+                    const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepExtractPage-empty-page-text', qs));
                     if (bodyBundle) return bodyBundle;
                 }
-                return await this.host.obsidianFallback.tryObsidianSearchFallback(
+                return await awaitSearch(qs.execution, () => this.host.obsidianFallback.tryObsidianSearchFallback(
                     // [PHASE 2-В] Гейт ненадёжного якоря (см. выше).
                     // [FIX P1-10/C2.1 / OVERHAUL] Единый every-предикат.
                     (isLowConfidenceMainAnchor(concepts) && !opts.forceBodySearch)
                         ? [] : concepts,
-                    opts, bundle, qs);
+                    opts, bundle, qs));
             }
         }
 
@@ -1361,7 +1419,7 @@ export class LibraryDeepSearch {
         if (!bundle.searchPath) bundle.searchPath = 'library';
 
         // [FIX-0.4] getAvailablePages is now async; precompute for cursor literal.
-        const _hasMoreInBook = (await this.host.pdfHelper.getAvailablePages(state.transFile!)).some(p => p > state.to);
+        const _hasMoreInBook = (await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(state.transFile!, qs.execution))).some(p => p > state.to);
         bundle.cursor = {
             outlinePath: best!.filePath, pdfLinktext: link!.linktext, pdfPath: state.pdfFile!.path,
             chapterFrom: state.from, chapterTo: state.to, availablePages: state.chapterPages,
@@ -1458,6 +1516,7 @@ export class LibraryDeepSearch {
         bundle: LibraryBundle,
         maxChars: number,
     ): void {
+        qs.execution?.check();
         const rel = qs.queryRelation;
         if (!rel || rel.kind !== 'comparison' || qs.se.relationMode !== true) return;
         // [FIX M2.7 / OVERHAUL] rescueRound-гвард: rescue-раунд 2 для
@@ -1561,6 +1620,7 @@ export class LibraryDeepSearch {
             });
             qs.trace?.funnel({ cmpConsolidated: 1 });
         } catch (e) {
+            qs.execution?.check();
             DebugLogger.lib?.warn?.('[Relation] cmp: consolidation failed (answer unaffected)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -1603,7 +1663,9 @@ export class LibraryDeepSearch {
         terms: string[], // additional terms with aliases
         pdfFile: TFile,
         heading: string,
+        execution?: import('./SearchExecution').SearchExecution,
     ): Promise<number[]> {
+        execution?.check();
         // [REGRESSION-3 FIX] Restored v13 behavior: PDF text scan is the PRIMARY and
         // ONLY path. BodySearchCache.termPages (FIX-3.2) was added as Level 1 with
         // early-return, which broke PR-19 page selection because:
@@ -1629,10 +1691,11 @@ export class LibraryDeepSearch {
         // семантика per-page skip (все страницы пропущены), анти-кейс A-10.
         let pageTextMap: Map<number, string>;
         try {
-            pageTextMap = await this.host.pdfHelper.getTranslationForPages(
+            pageTextMap = await awaitSearch(execution, () => this.host.pdfHelper.getTranslationForPages(
                 transFile, chapterPages, pdfFile, heading,
-            );
+             undefined, execution));
         } catch {
+            execution?.check();
             debug?.warn?.('findBestPagesForTerms: bulk page load failed', {
                 pages: chapterPages.length,
             });
@@ -1640,6 +1703,9 @@ export class LibraryDeepSearch {
         }
 
         for (const page of chapterPages) {
+            execution?.check();
+            if (execution?.needsYield()) await execution.yield();
+
             const pageText = pageTextMap.get(page);
             if (!pageText || !pageText.trim()) continue;
 
