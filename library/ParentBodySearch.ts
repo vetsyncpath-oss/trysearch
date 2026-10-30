@@ -188,7 +188,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             if (missing.length) {
                 stats.pageLoads += missing.length; stats.batches++;
                 loaded = await awaitSearch(qs.execution, () => host.pdfHelper.getTranslationForPages(
-                    route.trans, missing, route.pdf, undefined, false, qs.execution));
+                    route.trans, missing, route.pdf, route.candidate.heading, false, qs.execution));
                 if (!route.current()) { discardStale(route); return; }
             }
             for (let i = 0; i < requested.length; i++) {

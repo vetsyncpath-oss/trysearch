@@ -1,3 +1,4 @@
+import type { SectionWindow } from '../pdf/PdfDocumentModel';
 import { SearchExecutionRegistry, awaitSearch } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
@@ -730,7 +731,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         heading: string,
         headingPage: number,
         linktext?: string | null,
-    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5'; verified: boolean; evidenceTo?: number } | null> {
+    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5'; verified: boolean; evidenceTo?: number; window?: SectionWindow } | null> {
         // Основной путь — существующий chapterPageRange (переводческий плагин:
         // границы по PDF-структуре, точнее outline-эвристики).
         if (linktext) {
@@ -752,11 +753,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     outlinePath,
                     { linktext, page: headingPage },
                     new Map<string, string>(),
+                    heading,
                 );
                 if (range && Number.isFinite(range.from)) {
                     // [S2-B / KH-6] range — ChapterRange (toInclusive — всегда
                     // число, инклюзивная конвенция).
                     return { from: range.from, to: range.toInclusive, fallback: 'chapter-range',
+                        window: { from: range.from, heading, end: range.nextHeading ? { page: range.nextHeading.page, heading: range.nextHeading.heading } : undefined },
                         verified: range.fallback !== true && !!range.nextHeading,
                         evidenceTo: range.nextHeading ? Math.min(range.toInclusive, range.nextHeading.page - 1) : undefined };
                 }

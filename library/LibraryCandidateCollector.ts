@@ -1234,7 +1234,7 @@ export class LibraryCandidateCollector {
                 const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
                 const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
                     transPath, checkConcepts, rangeStart, rangeEnd,
-                 qs.execution).catch(() => null));
+                 qs.execution, chapterRange?.window).catch(() => null));
                 if (!evidence?.verified) {
                     c.unverified = true;
                     c.bodyChecked = false;
@@ -1532,7 +1532,7 @@ export class LibraryCandidateCollector {
                 const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
                 const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
                     transPath, mainConcepts, rangeStart, rangeEnd,
-                 qs.execution).catch(() => null));
+                 qs.execution, chapterRange?.window).catch(() => null));
                 if (!evidence?.verified) {
                     item.candidate.unverified = true;
                     item.candidate.bodyChecked = false;
@@ -1722,7 +1722,7 @@ export class LibraryCandidateCollector {
                 const { from: rangeStart, to: rangeEnd } = chapterBounds(chapterRange, item.headingPage);
                 const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
                     transPath, mainConcepts, rangeStart, rangeEnd,
-                 qs.execution).catch(() => null));
+                 qs.execution, chapterRange?.window).catch(() => null));
                 if (!evidence?.verified) {
                     c.unverified = true;
                     c.bodyChecked = false;

@@ -123,7 +123,7 @@ test('heading position reuses overlays already parsed by page extraction',async(
  const f=fixture(),{h,parses}=helper(f);
  await h.getTranslationForPage(f.file,1,f.pdf);
  h.buildNormalizedItems=ov=>({items:ov.map(x=>({text:x.text,ot:'',t:0.2})),bodyFs:12});
- assert.deepEqual(await h.getHeadingPosition(f.file,1,f.pdf,'трихобластома'),{t:0.2});
+ assert.deepEqual(await h.getHeadingPosition(f.file,1,f.pdf,'трихобластома'),{t:0.2,hasPrecedingContent:false});
  assert.equal(f.reads(),1);assert.equal(parses(),1);
 });
 test('malformed parser response is retriable and not a cached absence',async()=>{

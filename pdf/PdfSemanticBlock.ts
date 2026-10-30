@@ -1,3 +1,4 @@
+import { findSectionAnchor } from './PdfDocumentModel';
 // ============================================================================
 //  PdfSemanticBlock.ts
 //
@@ -22,7 +23,7 @@ import { DebugLogger } from '../DebugLogger';
 import type { NormalizedItem, LayoutOptions } from './PdfTranslationHelperTypes';
 import {
     extractHeadingKeywords,
-    detectColumnsForSemantic,
+    orderForReading,
     detectHeadingFsByKmeans,
     detectHeadingByHeightHistogram,
     findHeadingByLevenshtein,
@@ -37,96 +38,18 @@ import {
 //  Local helpers (used only by extractSemanticBlock)
 // ============================================================================
 
-type HeadingPosition = 'left' | 'right' | 'full' | 'single' | 'unknown';
-
-/**
- * Classify heading position relative to columns.
- * Variant of PdfOverlayProcessing.classifyHeadingPosition — принимает
- * pre-computed columnGap и isMultiColumn вместо columns array.
- */
-function classifyHeadingPositionLocal(
-    heading: NormalizedItem,
-    columnGap: number,
-    isMultiColumn: boolean,
-): HeadingPosition {
-    // [BUGFIX PDF-AUDIT-4] Restored original column-relative thresholds.
-    // Was using absolute thresholds (l < 0.3, w > 0.5) which don't work
-    // for different page layouts. Original uses columnGap-relative logic.
-    if (!isMultiColumn) return 'single';
-    // Heading "above both columns" if starts in left column and width crosses gap.
-    if (heading.l < columnGap && heading.l + heading.w > columnGap + 0.1) {
-        return 'full';
-    }
-    if (heading.l < columnGap) {
-        return 'left';
-    }
-    return 'right';
-}
-
-/**
- * Collect body items for a section: items below `heading` in the same column
- * (or both columns if heading spans full width), up to `nextHeading` (exclusive).
- * [BUGFIX PDF-AUDIT-5] Restored original collectSectionBody logic:
- * - 'single' position returns all items between heading and nextHeading
- * - 'full' position returns all items below heading (both columns)
- * - 'left' position returns left column items + ALL right column items
- * - 'right' position returns only right column items
- */
+/** Slice the shared page reading order between concrete boundary blocks. */
 function collectSectionBodyLocal(
     heading: NormalizedItem,
     nextHeading: NormalizedItem | undefined,
     bodyItems: NormalizedItem[],
-    headingPosition: HeadingPosition,
-    columnGap: number,
-    isMultiColumn: boolean,
+    ordered: NormalizedItem[],
 ): NormalizedItem[] {
-    const headingT = heading.t;
-    const nextT = nextHeading?.t ?? 2.0;  // 2.0 = "infinity" (t is in 0..1)
-    const result: NormalizedItem[] = [];
-
-    if (headingPosition === 'single' || !isMultiColumn) {
-        // Single column: all body items between heading and nextHeading.
-        for (const it of bodyItems) {
-            if (it.t > headingT && it.t < nextT) result.push(it);
-        }
-        return result;
-    }
-
-    if (headingPosition === 'full') {
-        // Heading above both columns: body from both, t > heading.t.
-        for (const it of bodyItems) {
-            if (it.t > headingT && it.t < nextT) result.push(it);
-        }
-        return result;
-    }
-
-    // [FIX-1.4] Removed dead column filter — both branches pushed anyway.
-    // Comment said "Right column items also belong to this section" — current
-    // behavior is to include ALL items in time range, regardless of column.
-    if (headingPosition === 'left') {
-        for (const it of bodyItems) {
-            if (it.t > headingT && it.t < nextT) {
-                result.push(it);
-            }
-        }
-        return result;
-    }
-
-    if (headingPosition === 'right') {
-        // Right column heading → take only right column items.
-        for (const it of bodyItems) {
-            if (it.t > headingT && it.t < nextT && it.l >= columnGap) {
-                result.push(it);
-            }
-        }
-        return result;
-    }
-
-    // unknown — take all.
-    for (const it of bodyItems) {
-        if (it.t > headingT && it.t < nextT) result.push(it);
-    }
-    return result;
+    const start = ordered.indexOf(heading);
+    const end = nextHeading ? ordered.indexOf(nextHeading) : ordered.length;
+    const body = new Set(bodyItems);
+    return ordered.slice(start + 1, end < start ? ordered.length : end)
+        .filter(it => body.has(it) && it !== nextHeading);
 }
 
 // ============================================================================
@@ -199,180 +122,11 @@ export function extractSemanticBlock(
     let headings: NormalizedItem[] = [];
     let headingSource: 'library' | 'fontsize' | 'adaptive' | 'levenshtein' = 'fontsize';
 
-    if (libraryHeading && libraryHeading.trim()) {
-        // [P0-FIX-7 v4 / EXACT-MATCH] Найти item, максимально соответствующий
-        // полному libraryHeading. Раньше (v1-v3) разбивали heading на отдельные
-        // слова и искали items с ЛЮБЫМ из них — это давало false matches
-        // (page headers, body text mentions).
-        //
-        // ТЕПЕРЬ: используем full-heading match.
-        //   1. Очищаем libraryHeading от wikilink [[...|p.767]] и префиксов «N. »
-        //   2. Для каждого item считаем similarity ratio (общие слова / max слов)
-        //   3. Items с ratio >= 0.5 — candidates
-        //   4. Берём item с МАКСИМАЛЬНЫМ ratio как real heading
-        //   5. Если лучших несколько (одинаковый ratio) — берём верхний по t
-
-        // Очистить heading от wikilink и префиксов.
-        const cleanLibraryHeading = libraryHeading
-            .replace(/\[\[[^\]]*\]\]/g, '')  // wikilink [[...|p.767]]
-            .replace(/^\d+[\.\)]\s*/, '')     // «6. » или «6) »
-            .replace(/^#+\s*/, '')             // «## »
-            .replace(/\s+/g, ' ')
-            .trim();
-        const headingWords = extractHeadingKeywords(cleanLibraryHeading);
-        DebugLogger.pdf.debug('extractSemanticBlock: searching for library heading (exact-match)', {
-            libraryHeading: libraryHeading.slice(0, 80),
-            cleanHeading: cleanLibraryHeading.slice(0, 80),
-            keywords: headingWords,
-        });
-
-        if (headingWords.length === 0) {
-            DebugLogger.pdf.debug('extractSemanticBlock: no keywords extracted from libraryHeading, fallback to fs');
-        } else {
-            // Для каждого item: посчитать сколько heading words в нём содержатся.
-            const isLetter = (ch: string) => /[a-zа-яё0-9]/i.test(ch);
-            const countHeadingWordsInItem = (textLow: string): number => {
-                let count = 0;
-                for (const kw of headingWords) {
-                    const idx = textLow.indexOf(kw);
-                    if (idx < 0) continue;
-                    // Word-boundary check.
-                    const before = idx > 0 ? textLow[idx - 1] : ' ';
-                    const after = idx + kw.length < textLow.length ? textLow[idx + kw.length] : ' ';
-                    if (!isLetter(before) && !isLetter(after)) count++;
-                }
-                return count;
-            };
-
-            // [P0-FIX-25 / bilingual-heading] Искать headingWords и в text (RU),
-            // и в ot (EN). Library heading часто на английском (из outline-заметки),
-            // а translatedText — на русском. Без проверки ot exact-match не работает
-            // для BSAVA, Papich и других книг с EN→RU переводом.
-            const itemsWithSimilarity = items.map(it => {
-                const textLow = it.text.toLowerCase();
-                const otLow = (it.ot || '').toLowerCase();
-                const matchedInText = countHeadingWordsInItem(textLow);
-                const matchedInOt = otLow ? countHeadingWordsInItem(otLow) : 0;
-                const matchedCount = Math.max(matchedInText, matchedInOt);
-                // ratio = сколько heading words найдено / сколько всего heading words
-                const ratio = matchedCount / headingWords.length;
-                return { item: it, matchedCount, ratio };
-            }).filter(x => x.matchedCount > 0);
-
-            // Найти максимальный ratio.
-            if (itemsWithSimilarity.length > 0) {
-                // Сортируем по ratio (убывание), потом по t (возрастание).
-                itemsWithSimilarity.sort((a, b) =>
-                    b.ratio - a.ratio || a.item.t - b.item.t
-                );
-                const maxRatio = itemsWithSimilarity[0].ratio;
-                const topItem = itemsWithSimilarity[0];
-
-                // [P0-FIX-7 v4.1 / threshold-fix] Два подхода:
-                // 1. Если maxRatio >= 0.5 — high confidence, берем items с maxRatio.
-                // 2. Если maxRatio < 0.5 НО topItem значительно больше следующего
-                //    (ratio gap >= 0.1) — тоже берем topItem.
-                const SIMILARITY_THRESHOLD = 0.5;
-                const GAP_THRESHOLD = 0.1;
-
-                let useExactMatch = false;
-                let bestItems: NormalizedItem[] = [];
-
-                if (maxRatio >= SIMILARITY_THRESHOLD) {
-                    useExactMatch = true;
-                    bestItems = itemsWithSimilarity
-                        .filter(x => x.ratio === maxRatio)
-                        .map(x => x.item);
-                } else if (itemsWithSimilarity.length >= 2) {
-                    const secondRatio = itemsWithSimilarity[1].ratio;
-                    const gap = maxRatio - secondRatio;
-                    if (gap >= GAP_THRESHOLD) {
-                        useExactMatch = true;
-                        bestItems = [topItem.item];
-                        DebugLogger.pdf.debug('extractSemanticBlock: exact-match via gap (low ratio but clear winner)', {
-                            maxRatio: maxRatio.toFixed(2),
-                            secondRatio: secondRatio.toFixed(2),
-                            gap: gap.toFixed(2),
-                            threshold: SIMILARITY_THRESHOLD,
-                        });
-                    } else {
-                        DebugLogger.pdf.debug('extractSemanticBlock: ambiguous (low ratio, small gap), fallback to adaptive', {
-                            maxRatio: maxRatio.toFixed(2),
-                            secondRatio: secondRatio.toFixed(2),
-                            gap: gap.toFixed(2),
-                        });
-                    }
-                } else {
-                    useExactMatch = true;
-                    bestItems = [topItem.item];
-                    DebugLogger.pdf.debug('extractSemanticBlock: exact-match single candidate (low ratio)', {
-                        maxRatio: maxRatio.toFixed(2),
-                        threshold: SIMILARITY_THRESHOLD,
-                    });
-                }
-
-                if (useExactMatch && bestItems.length > 0) {
-                    // [BUGFIX SIM-1] Filter out body-paragraph items (fs < headingMinFs)
-                    // that match keywords but aren't real headings. Real headings have
-                    // fs >= bodyFs * 1.15 (uppercase section titles, drug headings, etc.).
-                    // Body paragraphs have fs ≈ bodyFs.
-                    // Without this filter, body paragraphs that describe a section
-                    // get promoted to headings → content loss.
-                    //
-                    // [PDF-ADAPTIVE-FS] Раньше был хардкод `fs >= 10` — это калибровка
-                    // под Papich (body fs=9.47, heading fs=10.96). Для книги с body fs=12
-                    // порог `fs >= 10` продвигает все body-абзацы в headings; для книги
-                    // с body fs=7 порог `fs >= 10` отбрасывает реальные headings.
-                    // Теперь: `fs >= headingMinFs` (адаптивно, см. headingFsThreshold).
-                    const headingOnly = bestItems.filter(it => it.fs >= headingMinFs);
-                    if (headingOnly.length > 0) {
-                        bestItems = headingOnly;
-                    }
-                    // [BUGFIX] Filter out cross-reference items ("X см. Y" / "X see Y")
-                    // that falsely match the search keyword but aren't real headings.
-                    // These items have small t (bottom of page) and contain "см." or "see".
-                    const filteredBest = bestItems.filter(it => {
-                        const textLow = it.text.toLowerCase();
-                        // [G2 FIX] Was /\\bсм\\.\\b|\\bsee\\b/i — \\b in a JS regex
-                        // literal is literal backslash+b, NOT a word boundary.
-                        // Cross-reference filter never matched → wrong headings.
-                        // Now: /\bсм\.\b|\bsee\b/i — proper word boundary.
-                        if (/\bсм\.\b|\bsee\b/i.test(textLow) && textLow.length < 80) {
-                            DebugLogger.pdf.debug('extractSemanticBlock: rejecting cross-reference as heading', {
-                                text: it.text.slice(0, 60),
-                                t: it.t.toFixed(2),
-                            });
-                            return false;
-                        }
-                        return true;
-                    });
-                    if (filteredBest.length > 0) {
-                        bestItems = filteredBest;
-                    }
-                    bestItems.sort((a, b) => a.t - b.t);
-                    headings = bestItems;
-                    headingSource = 'library';
-                    DebugLogger.pdf.debug('extractSemanticBlock: exact-match heading found', {
-                        maxRatio: maxRatio.toFixed(2),
-                        matchedCount: topItem.matchedCount,
-                        totalKeywords: headingWords.length,
-                        candidates: bestItems.length,
-                        first: {
-                            text: bestItems[0].text.slice(0, 60),
-                            t: bestItems[0].t.toFixed(2),
-                            fs: bestItems[0].fs,
-                        },
-                    });
-                } else {
-                    DebugLogger.pdf.debug('extractSemanticBlock: best similarity below threshold, fallback to keyword search', {
-                        maxRatio: maxRatio.toFixed(2),
-                        threshold: SIMILARITY_THRESHOLD,
-                    });
-                }
-            } else {
-                DebugLogger.pdf.debug('extractSemanticBlock: no items matched any keyword, fallback to fs');
-            }
-        }
+    if (libraryHeading?.trim()) {
+        const anchor = findSectionAnchor(items, libraryHeading);
+        if (!anchor) return '';
+        headings = [anchor];
+        headingSource = 'library';
     }
 
     // [PHASE 2.1 / boundary-fix] НЕ запускать adaptive fallback, если
@@ -399,6 +153,8 @@ export function extractSemanticBlock(
         headings = items
             .filter(it => {
                 if (it.fs >= fsThreshold) return true;
+                if (layoutOptions.fontFamilyHeadingSignal && /bold|black|heavy/i.test(it.ff ?? '') &&
+                    it.text.length < 200 && it.h < 0.06) return true;
                 if (hThreshold > 0 && it.h > hThreshold && it.h <= SINGLE_LINE_MAX_H) return true;
                 return false;
             })
@@ -473,42 +229,54 @@ export function extractSemanticBlock(
         })),
     });
 
-    // 2. Определить колонки по l-кластерам всех items (не только headings).
-    const columns = detectColumnsForSemantic(items);
-    const isMultiColumn = columns.length >= 2;
-    const columnGap = isMultiColumn
-        ? (columns[0].l + columns[columns.length - 1].l) / 2
-        : 1.0;
+    // Without a requested boundary, heading detection is formatting only.
+    // Never discard continuation text above the first heading or an empty final title.
+    if (!libraryHeadingProvided) {
+        const detected = new Set(headings);
+        return renderBodyWithMarkersAndParagraphs(orderForReading(items).map(it =>
+            detected.has(it) ? { ...it, text: `## ${it.text}` } : it), layoutOptions);
+    }
 
-    DebugLogger.pdf.debug('extractSemanticBlock: columns detected', {
-        count: columns.length,
-        columnGap: columnGap.toFixed(2),
-        columnLs: columns.map(c => c.l.toFixed(2)),
-    });
+    const orderedItems = orderForReading(items);
 
     // 3. Body items = все items, не являющиеся заголовками.
-    const headingTSet = new Set(headings.map(h => h.t));
-    const bodyItems = items.filter(it => !headingTSet.has(it.t));
+    const headingSet = new Set(headings);
+    const bodyItems = items.filter(it => !headingSet.has(it));
+    headings = orderedItems.filter(it => headingSet.has(it));
 
     // 4. Для каждого заголовка захватить контент.
     const blocks: string[] = [];
     for (let i = 0; i < headings.length; i++) {
         const heading = headings[i];
-        const nextHeading = headings[i + 1];  // undefined для последнего
+        let nextHeading = headings[i + 1];
+        if (libraryHeading) {
+            const after = orderedItems.slice(orderedItems.indexOf(heading) + 1);
+            // A following peer title terminates this section; smaller subheadings do not.
+            const titleSize = heading.headingFs ?? heading.fs;
+            const peer = after.find(it => {
+                const size = it.headingFs ?? it.fs;
+                const strongFont = layoutOptions.fontFamilyHeadingSignal &&
+                    /bold|black|heavy/i.test(it.ff ?? '') && /bold|black|heavy/i.test(heading.ff ?? '');
+                return !isSectionMarker(it.text) &&
+                    ((size >= Math.max(titleSize, headingMinFs) && size > (effectiveBodyFs ?? 0)) ||
+                     (strongFont && size >= titleSize && it.text.length < 200));
+            });
+            if (peer) nextHeading = peer;
+        }
 
         // Пропускаем page chrome.
         const headingText = heading.text.trim();
         if (/^Page\s+\d+$/i.test(headingText)) continue;
         if (/^\d{1,4}$/.test(headingText)) continue;  // голый номер страницы
 
-        // Определяем позицию заголовка.
-        const headingPosition = classifyHeadingPositionLocal(heading, columnGap, isMultiColumn);
+        const sectionBody = collectSectionBodyLocal(heading, nextHeading, bodyItems, orderedItems);
 
-        // Захватываем body items для этого заголовка.
-        const sectionBody = collectSectionBodyLocal(
-            heading, nextHeading, bodyItems, headingPosition, columnGap, isMultiColumn,
-        );
-
+        if (libraryHeadingProvided && sectionBody.length === 0) {
+            // A section may begin at the bottom of a page. Returning no text
+            // would trigger whole-page fallback and leak the previous chapter.
+            blocks.push(`## ${headingText}`);
+            continue;
+        }
         if (sectionBody.length === 0 && heading.text.length < 10) {
             continue;
         }
@@ -527,9 +295,7 @@ export function extractSemanticBlock(
 
         // Рендерим блок: заголовок + контент.
         const headingLine = `## ${headingText}`;
-        const sortedBody = sectionBody
-            .slice()
-            .sort((a, b) => a.t - b.t || a.l - b.l);
+        const sortedBody = sectionBody;
 
         // [PDF-LAYOUT-B5/B6] Section markers + paragraph detection.
         let bodyText: string;

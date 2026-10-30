@@ -1,3 +1,4 @@
+import { PDF_CACHE_VERSION } from '../pdf/PdfTranslationHelperTypes';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryInChapterSearch.ts — in-chapter контур: поиск слов внутри открытой
@@ -189,7 +190,7 @@ export class LibraryInChapterSearch {
      */
     public chapterCacheKey(cursor: LibraryCursor): string {
         const pages = cursor.availablePages.slice().sort((a, b) => a - b).join(',');
-        return `${cursor.pdfPath}#${pages}#${cursor.heading}`;
+        return `${PDF_CACHE_VERSION}#${cursor.pdfPath}#${pages}#${cursor.heading}`;
     }
 
 

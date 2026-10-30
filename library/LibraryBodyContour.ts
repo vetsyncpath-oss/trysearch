@@ -1459,7 +1459,7 @@ export class LibraryBodyContour {
             debug.warn('bodyFetchPage: pdfHelper not available');
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
+                heading: topHeading, text: 'Текст выбранного раздела недоступен; совпадение поиска не подтверждено.', page: top.page,
                 pdfPath: top.pdfPath,
             }, qs);
             // [BUGFIX TLR-6] Fixed missing await.
@@ -1480,7 +1480,7 @@ export class LibraryBodyContour {
             debug.warn('bodyFetchPage: pdfFile not found', { pdfPath: top.pdfPath });
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
+                heading: topHeading, text: 'Текст выбранного раздела недоступен; совпадение поиска не подтверждено.', page: top.page,
                 pdfPath: top.pdfPath,
             }, qs);
             return { pageText: null, pdfFile: null, transFile: null, allPages: [top.page] };
@@ -1491,7 +1491,7 @@ export class LibraryBodyContour {
             debug.warn('bodyFetchPage: transFile not found');
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
+                heading: topHeading, text: 'Текст выбранного раздела недоступен; совпадение поиска не подтверждено.', page: top.page,
                 pdfPath: top.pdfPath,
             }, qs);
             return { pageText: null, pdfFile, transFile: null, allPages: [top.page] };
@@ -1502,7 +1502,7 @@ export class LibraryBodyContour {
             debug.warn('bodyFetchPage: pageText empty', { page: top.page });
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
+                heading: topHeading, text: 'Текст выбранного раздела недоступен; совпадение поиска не подтверждено.', page: top.page,
                 pdfPath: top.pdfPath,
             }, qs);
             return { pageText: null, pdfFile, transFile, allPages: [top.page] };
@@ -1515,7 +1515,7 @@ export class LibraryBodyContour {
         })());
 
         const clippedText = this.host.clip(pageText, maxChars);
-        const finalText = `${top.snippet}\n\n[Полная страница стр. ${top.page}]\n${clippedText}`;
+        const finalText = `[Фрагмент источника, стр. ${top.page}]\n${clippedText}`;
         bundle.hits.push({
             noteName: topBookName, filePath: topOutlinePath, heading: topHeading,
             text: finalText, source: 'pdf', pdfName: top.pdfPath, pdfPage: top.page,

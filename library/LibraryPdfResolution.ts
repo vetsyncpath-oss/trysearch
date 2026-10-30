@@ -742,7 +742,7 @@ export async function checkNextChapterStart(
         );
         if (pos !== null) {
             headingFoundAnywhere = true;
-            if (pos.t < 0.15) {
+            if (pos.hasPrecedingContent === false || (pos.hasPrecedingContent === undefined && pos.t < 0.15)) {
                 // Заголовок в самом ВЕРХУ toInclusive → верх страницы уже
                 // принадлежит следующей главе → глава фактически кончается
                 // на toInclusive − 1. Корректирующий сигнал, БЕЗ расширения.
@@ -793,7 +793,7 @@ export async function checkNextChapterStart(
             );
             if (pos !== null) {
                 headingFoundAnywhere = true;
-                if (pos.t < 0.15) {
+                if (pos.hasPrecedingContent === false || (pos.hasPrecedingContent === undefined && pos.t < 0.15)) {
                     // Heading в самом верху → текущая глава заканчивается
                     // на предыдущей странице → STOP.
                     DebugLogger.lib?.info?.('checkNextChapterStart: heading at top, stop', {
@@ -895,7 +895,7 @@ export async function checkNextChapterStart(
  * @param link         { linktext, page } — PDF link
  * @param cache        Content cache (Map<path, content>)
  * @param headingText  [optional] Heading text для disambiguation (multi-heading-same-page)
- * @param maxChapterSpan [optional] Лимит количества страниц в главе (default 30)
+ * @param maxChapterSpan [optional] Окно при неизвестном конце главы (default 30)
  */
 export async function chapterPageRange(
     app: App,
@@ -997,18 +997,9 @@ export async function chapterPageRange(
         // в конце документа может ссылаться на раннюю страницу (например ##
         // Appendix [[file.pdf#page=10]] при chapter start=100) → to < from.
         if (it.page < from) continue;
-        // Следующий heading на той же странице (page === from): to = from − 1
-        // < from → clamp съел бы главу до 1 страницы (часто «no available
-        // pages» → body fallback). Пропускаем этот heading и ищем следующий —
-        // глава расширяется минимум до from+1.
-        if (it.page === from) {
-            continue;
-        } else {
-            // to = it.page (включая страницу): следующий heading часто
-            // начинается в СЕРЕДИНЕ страницы — верхняя часть принадлежит
-            // текущей главе (ИНКЛЮЗИВНАЯ конвенция, KH-6).
-            to = it.page;
-        }
+        // A shared page is still a real boundary. Block-level extraction must
+        // stop at that title rather than silently extending to another page.
+        to = it.page;
         nextHeading = { heading: it.heading, page: it.page, level: it.level };
         break;
     }
@@ -1022,7 +1013,7 @@ export async function chapterPageRange(
     // [S2-B / KH-6] fallback: true — граница из клампа, не из реального
     // заголовка (потребители/checkNextChapterStart знают, что подтверждения нет).
     let rangeFallback: boolean | undefined;
-    if (to == null || to < from || to - from > maxChapterSpan) {
+    if (to == null || to < from) {
         to = Math.max(from, Math.min(from + maxChapterSpan, lastKnownPage));
         rangeFallback = true;
     }

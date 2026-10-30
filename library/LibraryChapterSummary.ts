@@ -754,7 +754,7 @@ export class LibraryChapterSummary {
             // материал. Только при currentPage === chapterFrom; средние/
             // последние страницы не помечаются.
             if (c.currentPage === c.chapterFrom) {
-                parts.push(
+                parts.unshift(
                     '[Внимание: первая страница главы может содержать хвост предыдущей главы. ' +
                     'Игнорируй контент не относящийся к теме запроса.]'
                 );

@@ -1,3 +1,4 @@
+import { searchablePageText } from '../pdf/PdfDocumentModel';
 import { awaitSearch, mapSearchLimited } from './SearchExecution';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 // ============================================================================
@@ -597,39 +598,7 @@ export class TranslationIndex {
      * сортировки блоков по r.t/r.l здесь нет — порядок строк следует файлу.
      */
     parsePageSection(section: string): { ru: string; en: string } {
-        const lines = section.split('\n');
-        const ruLines: string[] = [];
-        const enLines: string[] = [];
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-
-            // Overlay-блок: %% {...} %%
-            if (trimmed.startsWith('%%') && trimmed.endsWith('%%')) {
-                const jsonStr = trimmed.slice(2, -2).trim();
-                try {
-                    const obj = JSON.parse(jsonStr);
-                    if (obj.ot && typeof obj.ot === 'string') {
-                        enLines.push(obj.ot);
-                    }
-                } catch {
-                    // Не JSON — пропускаем
-                }
-                continue;
-            }
-
-            // Викилинк на страницу PDF — пропускаем
-            if (trimmed.startsWith('[[') && trimmed.endsWith(']]')) continue;
-
-            // Обычный переведённый текст (русский)
-            ruLines.push(trimmed);
-        }
-
-        return {
-            ru: ruLines.join('\n').trim(),
-            en: enLines.join('\n').trim(),
-        };
+        return searchablePageText(section);
     }
 
     /**

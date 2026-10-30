@@ -308,36 +308,23 @@ export function isPageChrome(
     return false;
 }
 
-/**
- * References block detection: overlay items, содержащие значительное количество
- * citation-маркеров (цифры в квадратных скобках, "(Author, year)", и т.д.).
- *
- * [PDF-ADAPTIVE-FS] Если передан `bodyFs` — порог мелкого шрифта считается
- * адаптивно (`bodyFs * 0.92`) вместо хардкода `fs < 9.0`. References обычно
- * на 8–20% мельче body. Хардкод `fs < 9.0` ломается для книг с body fs=8
- * (весь body фильтруется как references) или body fs=12 (references fs=11
- * не фильтруются).
- *
- * @param bodyFs  Опциональный body fs. Если `null` — fallback на `fs < 9.0`.
- */
+/** Exclude bibliographic entries using textual evidence, never size/height alone. */
 export function isReferencesBlock(item: OverlayItem, bodyFs: number | null = null): boolean {
-    // [BUGFIX R1] Restored original fs/h-based detection + citation count.
-    const fs = (item.ofs && item.ofs[0]) ?? item.fontSize ?? 0;
-    const h = item.r?.h ?? item.height ?? 0;
-    const text = item.translatedText || item.text || item.originalText || item.content || '';
-    if (!text) return false;
-    // Primary: small font + large height (references have fs≈7, h≥0.20).
-    // [BUGFIX SIM-3] Raised threshold: fs < 9.0 (was 7.5), h >= 0.15 (was 0.20).
-    // Real references have fs=8.47, h=0.18 — passed old threshold.
-    // [PDF-ADAPTIVE-FS] Заменено на bodyFs * 0.92. Для Papich: 9.47 * 0.92 = 8.71,
-    // что пропускает fs=8.47 references (8.47 < 8.71) и не трогает body fs=9.47.
-    const smallFsMax = bodyFs !== null && bodyFs > 0
-        ? bodyFs * 0.92
-        : 9.0;
-    if (fs > 0 && fs < smallFsMax && h >= 0.15) return true;
-    // Secondary: ≥3 citations in one block.
-    const citations = citationCount(text);
-    return citations >= 3;
+    // Typography alone cannot distinguish a long clinical paragraph from references.
+    // Inspect the original as well: translated bibliography often loses punctuation.
+    const texts = [item.ot, item.originalText, item.translatedText, item.text, item.content]
+        .filter((text): text is string => typeof text === 'string' && !!text.trim());
+    return texts.some(text => {
+        const authorYears = text.match(/\b[A-Z][A-Za-z’'−-]+,\s*(?:[A-Z]\.\s*){1,3}[\s\S]{0,180}?\((?:19|20)\d{2}[a-z]?\)/g) ?? [];
+        const journalPages = text.match(/\b\d+(?:\(\d+\))?\s*:\s*[A-Za-z]?\d+\s*[-–—]\s*[A-Za-z]?\d+/g) ?? [];
+        const entryStart = /^\s*(?:References|Bibliography|Литература|Список литературы)?\s*(?:\d+[.)]\s*)?[A-Z][A-Za-z’'−-]+,\s*[A-Z]\./i.test(text);
+        const explicitReferences = /^(?:references|bibliography|литература|список литературы)(?:\s*[:.]?\s*$|\s+[A-ZА-ЯЁ])/i.test(text.trim()) &&
+            !/^references\s+to\b/i.test(text.trim());
+        const journalYear = /\b(?:19|20)\d{2}\s*;\s*\d+(?:\(\d+\))?\s*:/.test(text.replace(/\([^)]*\)/g, ''));
+        return explicitReferences || (journalYear && journalPages.length >= 1) ||
+            authorYears.length >= 2 || journalPages.length >= 3 ||
+            (entryStart && (authorYears.length >= 1 || journalPages.length >= 1));
+    });
 }
 
 export function citationCount(text: string): number {
@@ -759,16 +746,16 @@ export function joinItemsWithParagraphDetection(items: NormalizedItem[]): string
  * Возвращает массив колонок: { l: number, items: NormalizedItem[] }.
  */
 export function detectColumnLayout(items: NormalizedItem[]): Array<{ l: number; items: NormalizedItem[] }> {
-    // [BUGFIX PDF-AUDIT-7] Restored original threshold (0.20, not 0.15)
-    // and MIN_ITEMS_PER_COLUMN (2) filter.
-    const COLUMN_GAP_THRESHOLD = 0.20;
-    const MIN_ITEMS_PER_COLUMN = 2;
+    // A single paragraph can occupy a whole column; never drop small clusters.
+    const extent = Math.max(...items.map(it => it.l + it.w)) - Math.min(...items.map(it => it.l));
+    const COLUMN_GAP_THRESHOLD = Math.max(extent, .001) * 0.20;
+    const bucketWidth = Math.max(extent, .001) * 0.05;
 
-    if (items.length < 4) return [{ l: 0, items }];
+    if (items.length < 2) return [{ l: 0, items }];
 
     const lBuckets = new Map<number, NormalizedItem[]>();
     for (const it of items) {
-        const bucket = Math.round(it.l / 0.05) * 0.05;
+        const bucket = Math.round(it.l / bucketWidth) * bucketWidth;
         if (!lBuckets.has(bucket)) lBuckets.set(bucket, []);
         lBuckets.get(bucket)!.push(it);
     }
@@ -783,7 +770,7 @@ export function detectColumnLayout(items: NormalizedItem[]): Array<{ l: number; 
         if (currentColumn === null) {
             currentColumn = { l, items: [...bucketItems] };
         } else if (l - prevL > COLUMN_GAP_THRESHOLD) {
-            if (currentColumn.items.length >= MIN_ITEMS_PER_COLUMN) {
+            if (currentColumn.items.length > 0) {
                 columns.push(currentColumn);
             }
             currentColumn = { l, items: [...bucketItems] };
@@ -792,7 +779,7 @@ export function detectColumnLayout(items: NormalizedItem[]): Array<{ l: number; 
         }
         prevL = l;
     }
-    if (currentColumn && currentColumn.items.length >= MIN_ITEMS_PER_COLUMN) {
+    if (currentColumn && currentColumn.items.length > 0) {
         columns.push(currentColumn);
     }
 
@@ -800,6 +787,33 @@ export function detectColumnLayout(items: NormalizedItem[]): Array<{ l: number; 
     if (columns.length === 0) return [{ l: 0, items }];
 
     return columns;
+}
+
+/** Column-major reading order, restarting below each full-width block. */
+export function orderForReading(items: NormalizedItem[]): NormalizedItem[] {
+    if (!items.length) return [];
+    const extent = Math.max(...items.map(it => it.l + it.w)) - Math.min(...items.map(it => it.l));
+    const spans = items.filter(it => it.w > extent * 0.65).sort((a, b) => a.t - b.t);
+    const remaining = new Set(items);
+    const result: NormalizedItem[] = [];
+    for (const span of [...spans, undefined]) {
+        const band = [...remaining].filter(it => it !== span && !spans.includes(it) &&
+            (span === undefined || it.t < span.t));
+        for (const col of detectColumnLayout(band)) {
+            for (const it of [...col.items].sort((a, b) => a.t - b.t || a.l - b.l)) {
+                result.push(it); remaining.delete(it);
+            }
+        }
+        if (span) { result.push(span); remaining.delete(span); }
+    }
+    return result;
+}
+
+/** Representative body size; ofs[0] can be a heading or a superscript. */
+export function overlayFontSize(item: OverlayItem): number {
+    if (typeof item.fs === 'number' && item.fs > 0) return item.fs;
+    const sizes = (item.ofs ?? []).filter(n => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+    return sizes.length ? sizes[Math.floor(sizes.length / 2)] : item.fontSize ?? 0;
 }
 
 /**
@@ -859,17 +873,7 @@ export function renderProse(
 ): string {
     if (items.length === 0) return '';
 
-    const columns = detectColumnLayout(items);
-    if (columns.length <= 1) {
-        return joinItemsWithHeadingDetection(items, bodyFs);
-    }
-
-    // Multi-column: process each column separately, concatenate.
-    const columnTexts: string[] = [];
-    for (const col of columns) {
-        columnTexts.push(joinItemsWithHeadingDetection(col.items, bodyFs));
-    }
-    return columnTexts.join('\n\n').trim();
+    return orderForReading(items).map(it => it.text).filter(Boolean).join('\n\n').trim();
 }
 
 // ============================================================================

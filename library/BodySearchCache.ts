@@ -1,3 +1,4 @@
+import { searchablePageText, sectionEvidencePages, SectionWindow } from '../pdf/PdfDocumentModel';
 import { awaitSearch, isSearchCancelled } from './SearchExecution';
 import { getTranslationDocumentStore, StaleTranslationDocumentError } from '../pdf/TranslationDocumentStore';
 import type { TranslationDocument } from '../pdf/TranslationDocumentStore';
@@ -107,7 +108,7 @@ import { concentrationPageScore, type CdDfCorpusSnapshot } from './LibraryBodySe
 // Размер: ~+20-35% к termPages-части (стем-ключи) + ~+15-20% к topicPages
 // (pillStems). Сквозной ребилд при первом запуске — все три поля нужны
 // каждой записи (деградация без них — только легаси-семантика).
-export const BODY_SEARCH_CACHE_VERSION = 8;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
+export const BODY_SEARCH_CACHE_VERSION = 9;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
 
 /** [S2-E / Р5-3 — Спринт 2] Кап журнала заголовков исключённых REFERENCES-страниц
  * (ручная проверка владельцем на ложные срабатывания — первые за сессию). */
@@ -457,7 +458,7 @@ export class BodySearchCache {
     }
 
     private getDocumentPages(doc: TranslationDocument): Map<number, { ru: string; en: string }> {
-        return getTranslationDocumentStore(this.app).view(doc, BodySearchCache.prototype.parsePagesSorted, 'body-pages-v1',
+        return getTranslationDocumentStore(this.app).view(doc, BodySearchCache.prototype.parsePagesSorted, 'body-pages-v2',
             content => this.parsePagesSorted(content), pages => {
                 let bytes = 0;
                 for (const page of pages.values()) bytes += (page.ru.length + page.en.length) * 2 + 96;
@@ -958,6 +959,7 @@ export class BodySearchCache {
     public async getConceptPageEvidence(
         path: string, concepts: { terms: string[]; abbreviations?: string[] }[], from: number, to: number,
         execution?: import('./SearchExecution').SearchExecution,
+        window?: SectionWindow,
     ): Promise<ConceptPageEvidence> {
         const generation = this.cacheGen;
         const epoch = this.getFileEpoch(path);
@@ -973,6 +975,18 @@ export class BodySearchCache {
         if (!entry || !pages || generation !== this.cacheGen || epoch !== this.getFileEpoch(path)
             || !(file instanceof TFile) || entry.mtime !== file.stat.mtime) {
             return { verified: false, perConceptPages: concepts.map(() => []) };
+        }
+        if (window) {
+            const store = getTranslationDocumentStore(this.app);
+            const doc = await store.get(file, execution?.signal);
+            const scoped = store.view(doc, BodySearchCache.prototype.getConceptPageEvidence,
+                JSON.stringify(['section-evidence-v1', window, from, to]),
+                content => sectionEvidencePages(content, window, from, to),
+                result => [...result.pages.values()].reduce((n, p) => n + 2 * (p.ru.length + p.en.length), 0));
+            if (!scoped.verified || !store.isCurrent(doc) || generation !== this.cacheGen || epoch !== this.getFileEpoch(path)) {
+                return { verified: false, perConceptPages: concepts.map(() => []) };
+            }
+            return verifyConceptPageEvidence(entry.termPages, concepts, scoped.pages, from, to);
         }
         return verifyConceptPageEvidence(entry.termPages, concepts, pages, from, to);
     }
@@ -3639,82 +3653,7 @@ export class BodySearchCache {
      *   - Text before first overlay → block at t=0 (will sort first).
      */
     private parsePageSectionSorted(section: string): { ru: string; en: string } {
-        const lines = section.split('\n');
-
-        interface Block {
-            t: number;
-            l: number;
-            ru?: string;
-            en?: string;
-        }
-        const blocks: Block[] = [];
-        let currentBlock: Block | null = null;
-        let nextTIncrement = 0.001; // for multiple text lines after one overlay
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-
-            // Overlay block: %% {...} %%
-            if (trimmed.startsWith('%%') && trimmed.endsWith('%%')) {
-                const jsonStr = trimmed.slice(2, -2).trim();
-                try {
-                    const obj = JSON.parse(jsonStr);
-                    currentBlock = {
-                        t: obj.r?.t ?? 0,
-                        l: obj.r?.l ?? 0,
-                        en: (obj.ot && typeof obj.ot === 'string' && obj.ot.length > 0)
-                            ? obj.ot
-                            : undefined,
-                    };
-                    blocks.push(currentBlock);
-                    nextTIncrement = 0.001; // reset for new overlay
-                } catch {
-                    // Не JSON — пропускаем overlay, не создаём block
-                    currentBlock = null;
-                }
-                continue;
-            }
-
-            // Wikilink to PDF page — skip
-            if (trimmed.startsWith('[[') && trimmed.endsWith(']]')) continue;
-
-            // Regular text — attach to current block or create new
-            if (currentBlock) {
-                if (!currentBlock.ru) {
-                    // First text line after overlay → attach to current block
-                    currentBlock.ru = trimmed;
-                } else {
-                    // Additional text line → create new block at t + increment
-                    // (preserves file order within same overlay position)
-                    const newBlock: Block = {
-                        t: currentBlock.t + nextTIncrement,
-                        l: currentBlock.l,
-                        ru: trimmed,
-                    };
-                    nextTIncrement += 0.001;
-                    blocks.push(newBlock);
-                    currentBlock = newBlock;
-                }
-            } else {
-                // Text before first overlay — create block at t=0, l=0
-                const block: Block = { t: 0, l: 0, ru: trimmed };
-                blocks.push(block);
-                currentBlock = block;
-                nextTIncrement = 0.001;
-            }
-        }
-
-        // Sort by t asc, then l asc — restores correct reading order
-        blocks.sort((a, b) => a.t - b.t || a.l - b.l);
-
-        const ruLines = blocks.map(b => b.ru).filter((s): s is string => !!s && s.length > 0);
-        const enLines = blocks.map(b => b.en).filter((s): s is string => !!s && s.length > 0);
-
-        return {
-            ru: ruLines.join('\n').trim(),
-            en: enLines.join('\n').trim(),
-        };
+        return searchablePageText(section);
     }
 
     /**
