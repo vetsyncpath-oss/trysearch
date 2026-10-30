@@ -776,6 +776,7 @@ export class LibraryBodyContour {
         concepts: Concept[] = [],
         qs: QueryState, // [Э3.1] состояние запроса
         searchPath: 'body' | 'domain' = 'body', // [W-5 / B-9 / Э1.7] метка режима в курсор
+        remainingRetries: number = 2,
     ): Promise<LibraryBundle> {
         qs.execution?.check();
         // [REFACTOR LR-2] Decomposed into 3 sub-methods.
@@ -819,7 +820,16 @@ export class LibraryBodyContour {
             topBookName, topOutlinePath, opts, bundle, qs, searchPath,
         ));
 
-        this.appendChapterSupport(bundle, top.chapterEvidence, {
+        if (!pageResult.pageText && remainingRetries > 0) {
+            const remaining = bodyMatches.filter(match =>
+                match.transFilePath !== top.transFilePath || match.page !== top.page);
+            if (remaining.length && remaining.length < bodyMatches.length) {
+                DebugLogger.lib?.info?.('body: trying next candidate after unavailable text', { page: top.page });
+                return this.gatherDeepFromBodyMatches(remaining, opts, bundle, scoreTokens, concepts, qs, searchPath, remainingRetries - 1);
+            }
+        }
+
+        if (pageResult.pageText) this.appendChapterSupport(bundle, top.chapterEvidence, {
             bookName: topBookName, outlinePath: topOutlinePath, heading: topHeading, pdfLinktext: top.pdfPath,
         });
 
@@ -1457,11 +1467,7 @@ export class LibraryBodyContour {
         if (!this.host.pdfHelper.isAvailable()) this.host.pdfHelper.reconnect();
         if (!this.host.pdfHelper.isAvailable()) {
             debug.warn('bodyFetchPage: pdfHelper not available');
-            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
-                bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
-                pdfPath: top.pdfPath,
-            }, qs);
+            // No source hit: an availability message is not evidence.
             // [BUGFIX TLR-6] Fixed missing await.
             const allPages = await awaitSearch(qs.execution, () => (async () => {
                 const pdfF = this.host.resolvePdfFileCached(top.pdfPath, top.transFilePath);
@@ -1478,33 +1484,21 @@ export class LibraryBodyContour {
         const pdfFile = this.host.resolvePdfFile(top.pdfPath, top.transFilePath);
         if (!(pdfFile instanceof TFile)) {
             debug.warn('bodyFetchPage: pdfFile not found', { pdfPath: top.pdfPath });
-            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
-                bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
-                pdfPath: top.pdfPath,
-            }, qs);
+            // No source hit: an availability message is not evidence.
             return { pageText: null, pdfFile: null, transFile: null, allPages: [top.page] };
         }
 
         const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
         if (!transFile) {
             debug.warn('bodyFetchPage: transFile not found');
-            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
-                bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
-                pdfPath: top.pdfPath,
-            }, qs);
+            // No source hit: an availability message is not evidence.
             return { pageText: null, pdfFile, transFile: null, allPages: [top.page] };
         }
 
         const pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(transFile, top.page, pdfFile, topHeadingForExtraction, undefined, qs.execution));
         if (!pageText) {
             debug.warn('bodyFetchPage: pageText empty', { page: top.page });
-            this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
-                bookName: topBookName, outlinePath: topOutlinePath,
-                heading: topHeading, text: top.snippet, page: top.page,
-                pdfPath: top.pdfPath,
-            }, qs);
+            // No source hit: an availability message is not evidence.
             return { pageText: null, pdfFile, transFile, allPages: [top.page] };
         }
 
@@ -1515,7 +1509,7 @@ export class LibraryBodyContour {
         })());
 
         const clippedText = this.host.clip(pageText, maxChars);
-        const finalText = `${top.snippet}\n\n[Полная страница стр. ${top.page}]\n${clippedText}`;
+        const finalText = `[Фрагмент источника, стр. ${top.page}]\n${clippedText}`;
         bundle.hits.push({
             noteName: topBookName, filePath: topOutlinePath, heading: topHeading,
             text: finalText, source: 'pdf', pdfName: top.pdfPath, pdfPage: top.page,

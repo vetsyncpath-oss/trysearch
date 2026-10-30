@@ -1,3 +1,5 @@
+import { selectChapterPages, verifiedChapterScope, emptyChapterResult, type ChapterQueryResult } from './ChapterQuerySearch';
+import { PDF_CACHE_VERSION } from '../pdf/PdfTranslationHelperTypes';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryInChapterSearch.ts — in-chapter контур: поиск слов внутри открытой
@@ -8,7 +10,7 @@ import { awaitSearch } from './SearchExecution';
 //  клик по pill — loadSinglePage; множественная загрузка — loadMultiplePages).
 //  searchWithinChapter строит СВОЙ QueryState (SE-снапшот на старте) и
 //  собственный трейс с режим-вектором 'in-chapter'.
-//  Выход: страницы/цитаты главы (при неудаче — расширение ±10 стр.); полка
+//  Выход: страницы/цитаты главы (с проверкой покрытия смежных страниц одной главы); полка
 //  не затрагивается.
 //  Рёбра: ChapterMapIndex ← chapterCacheKey/populateChapterCache;
 //  DeepSearch/CursorNavigator ← findBestPagesForTerms.
@@ -31,22 +33,8 @@ import type { LibraryRetriever } from './LibraryRetriever';
 export class LibraryInChapterSearch {
     constructor(public readonly host: LibraryRetriever) {}
 
-    /**
-     * Мультистраничный cursor-scoped поиск: первая страница (текущая) —
-     * всегда + до 3 лучших страниц с additional-терминами (subsubject вроде
-     * «дозировка»), по паттерну first+top-3 из deep-конвейера.
-     *
-     * Конвейер:
-     *   1. buildConcepts → main (Class-1) vs additional (subsubject);
-     *   2. ВСЕ страницы главы — в кеш текста главы;
-     *   3. первая страница (cursor.currentPage) — всегда;
-     *   4. findBestPagesForTerms по additional-терминам → до 3 страниц;
-     *   5. конкатенация первой + additional (по возрастанию номеров).
-     *
-     * @param cursor  активный library-курсор
-     * @param query   запрос пользователя (напр. «преднизолон дозировка»)
-     * @param opts    deep-опции (pageMaxChars)
-     * @returns       LibraryBundle с конкатенированным текстом страниц
+    /** Select source pages by query coverage, optionally joining verified adjacent chapter pages.
+     * The current page is not automatically evidence; partial coverage is explicit in the bundle.
      */
     public async gatherWithinCursorMultiPage(
         cursor: LibraryCursor, query: string, opts: LibraryDeepOptions = {},
@@ -64,73 +52,29 @@ export class LibraryInChapterSearch {
         const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
         if (!transFile) return bundle;
 
-        // 1. Build concepts to separate main (Class-1) from additional (subsubject).
-        let additionalTerms: string[] = [];
+        let concepts: Concept[];
         try {
-            const concepts = await buildConcepts(
-                q, this.host.aliasState, this.host.classifierCache, this.host.plugin,
-                { useVaultContext: true, useIntentResolver: true },
-            );
-            additionalTerms = concepts
-                .filter(c => !c.isMain)
-                .flatMap(c => c.terms)
-                .filter(t => t.length >= 3);
-            debug?.info?.('gatherWithinCursorMultiPage: concepts built', {
-                query: q.slice(0, 60),
-                mainConcepts: concepts.filter(c => c.isMain).map(c => c.source),
-                additionalTerms: additionalTerms.slice(0, 8),
-            });
+            concepts = await buildConcepts(q, this.host.aliasState, this.host.classifierCache, this.host.plugin,
+                { useVaultContext: true, useIntentResolver: true });
         } catch {
-            // Fallback: обычные токены запроса как additional-термины.
-            additionalTerms = this.host.intake.tokenize(q).map(t => t.toLowerCase()).filter(t => t.length >= 4);
+            concepts = this.host.intake.tokenize(q).filter(t=>t.length>=3).map(t=>({
+                source:t,terms:[t],class:'generic',weight:1,isMain:false,synonyms:[],
+            } as Concept));
         }
-
-        // 2. ВСЕ страницы главы (кешированные).
-        const cacheKey = this.chapterCacheKey(cursor);
-        let textMap: Map<number, string>;
-        const cached = this.host._cachedChapterText.get(cacheKey);
-        if (cached) {
-            textMap = cached;
-        } else {
-            textMap = await this.host.pdfHelper.getTranslationForPages(
-                transFile, cursor.availablePages, pdfFile,
-                this.host.headingForExtraction(cursor.heading),
-            );
-            this.populateChapterCache(cursor, textMap, cacheGeneration);
-        }
-
-        // 3. Первая страница — всегда (текущая или первая доступная).
-        const firstPage = cursor.currentPage || cursor.availablePages[0];
-        const pagesToLoad: number[] = [firstPage];
-
-        // 4. До 3 лучших страниц с additional-терминами (дозировка, dose, dosage...).
-        if (additionalTerms.length > 0) {
-            const bestPages = await this.host.deep.findBestPagesForTerms(
-                transFile, cursor.availablePages, additionalTerms, pdfFile,
-                this.host.headingForExtraction(cursor.heading) ?? cursor.heading,
-            );
-            // Добавляем страницы, которых ещё нет в pagesToLoad (без первой).
-            for (const p of bestPages) {
-                if (!pagesToLoad.includes(p)) {
-                    pagesToLoad.push(p);
-                }
-            }
-            debug?.info?.('gatherWithinCursorMultiPage: pages selected', {
-                firstPage,
-                additionalPages: bestPages,
-                pagesToLoad,
-            });
-        }
-
-        // A cache hit may contain only one previously opened page.
-        const missingPages = pagesToLoad.filter(page => !textMap.has(page));
-        if (missingPages.length > 0) {
+        if (!concepts.length) return bundle;
+        const textMap = new Map<number, string>(this.host._cachedChapterText.get(this.chapterCacheKey(cursor)) ?? []);
+        const missing = cursor.availablePages.filter(page => !textMap.get(page)?.trim());
+        if (missing.length) {
             const loaded = await this.host.pdfHelper.getTranslationForPages(
-                transFile, missingPages, pdfFile, this.host.headingForExtraction(cursor.heading),
-            );
-            textMap = new Map([...textMap, ...loaded]);
-            this.populateChapterCache(cursor, textMap, cacheGeneration);
+                transFile, missing, pdfFile, this.host.headingForExtraction(cursor.heading));
+            for (const [page, text] of loaded) textMap.set(page, text);
         }
+        this.populateChapterCache(cursor, textMap, cacheGeneration);
+        const scope = await verifiedChapterScope(this.host, cursor);
+        const selection = selectChapterPages(textMap, cursor.availablePages, concepts, cursor.heading, scope);
+        bundle.queryCoverage = selection.coverage;
+        const pagesToLoad = selection.coverage.evidencePages;
+        const firstPage = pagesToLoad[0] ?? cursor.currentPage ?? cursor.availablePages[0];
 
         // 5. Конкатенация страниц (по возрастанию — естественный порядок чтения).
         pagesToLoad.sort((a, b) => a - b);
@@ -152,21 +96,24 @@ export class LibraryInChapterSearch {
         if (parts.length === 0) {
             // Текста нет — пустой бандл (вызыватель разберётся).
             bundle.source = 'none';
-            bundle.cursor = { ...cursor, navNote: `«${q}» — нет текста в текущей главе` };
+            bundle.cursor = { ...cursor, navNote: selection.coverage.status === 'unavailable' ? `«${q}» — текст главы недоступен` : `«${q}» — совпадений в главе нет` };
             return bundle;
         }
 
-        const fullText = parts.join('\n\n');
+        const fullText = (selection.coverage.status === 'partial'
+            ? `[Частичное совпадение запроса; не подтверждены: ${selection.coverage.missing.join(', ')}]\n\n` : '') + parts.join('\n\n');
         bundle.hits.push({
             noteName: cursor.bookName, filePath: cursor.outlinePath, heading: cursor.heading,
             text: fullText, source: 'pdf',
-            pdfName: cursor.pdfLinktext, pdfPage: firstPage, rawCite: cursor.rawCite,
+            pdfName: cursor.pdfLinktext, pdfPage: firstPage, rawCite: this.host.makeCiteWithAlias?.(cursor.pdfLinktext, firstPage) ?? cursor.rawCite,
         });
         bundle.source = 'library';
         bundle.cursor = {
             ...cursor,
             currentPage: firstPage,
-            navNote: actualPagesReturned.length > 1
+            navNote: selection.coverage.status === 'partial'
+                ? `Частичное совпадение; не найдены: ${selection.coverage.missing.join(', ')}`
+                : actualPagesReturned.length > 1
                 ? `Загружено страниц: ${actualPagesReturned.length} (${actualPagesReturned.join(', ')})`
                 : undefined,
         };
@@ -189,7 +136,7 @@ export class LibraryInChapterSearch {
      */
     public chapterCacheKey(cursor: LibraryCursor): string {
         const pages = cursor.availablePages.slice().sort((a, b) => a - b).join(',');
-        return `${cursor.pdfPath}#${pages}#${cursor.heading}`;
+        return `${PDF_CACHE_VERSION}#${cursor.pdfPath}#${pages}#${cursor.heading}`;
     }
 
 
@@ -299,7 +246,7 @@ export class LibraryInChapterSearch {
         cursor: LibraryCursor,
         query: string,
         callOpts?: { collectTrace?: boolean }, // аддитивная опция трейса
-    ): Promise<{ found: boolean; page?: number; pageText?: string; allMatchingPages?: number[] }> {
+    ): Promise<ChapterQueryResult> {
         // Трейс in-chapter входа: режим-вектор с entry='in-chapter'
         // (флаги/настройки/теплота кешей). Без collectTrace — нулевые издержки;
         // поведение поиска не меняется (трейс только читает).
@@ -329,15 +276,15 @@ export class LibraryInChapterSearch {
         cursor: LibraryCursor,
         query: string,
         qs: QueryState, // состояние запроса (создано в searchWithinChapter)
-    ): Promise<{ found: boolean; page?: number; pageText?: string; allMatchingPages?: number[] }> {
+    ): Promise<ChapterQueryResult> {
         qs.execution?.check();
         const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) {
-            return { found: false };
+            return emptyChapterResult('unavailable');
         }
         const q = (query || '').trim();
-        if (!q) return { found: false };
+        if (!q) return emptyChapterResult('none');
 
         // 1. Концепты из запроса — термины с алиасами. Тот же aliasState +
         //    classifierCache, что и gather() — консистентность классификации
@@ -371,18 +318,18 @@ export class LibraryInChapterSearch {
         }
         if (terms.length === 0) {
             debug?.debug?.('searchWithinChapter: no terms after extract', { query: q.slice(0, 60) });
-            return { found: false };
+            return emptyChapterResult('none');
         }
 
         // 3. Двуязычное расширение токенов (ru→en алиасы и наоборот).
         const expandedTerms = [...new Set(this.host.expandBilingualTokens(terms))];
 
         // 4. Загрузка страниц (из кеша или с диска).
-        if (!this.host.ensurePdfHelper()) return { found: false };
+        if (!this.host.ensurePdfHelper()) return emptyChapterResult('unavailable');
         const pdfFile = this.host.resolvePdfFileCached(cursor.pdfLinktext, cursor.outlinePath);
-        if (!(pdfFile instanceof TFile)) return { found: false };
+        if (!(pdfFile instanceof TFile)) return emptyChapterResult('unavailable');
         const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
-        if (!transFile) return { found: false };
+        if (!transFile) return emptyChapterResult('unavailable');
 
         try {
             // cursor.availablePages для article может быть только первым chunk'ом
@@ -391,8 +338,6 @@ export class LibraryInChapterSearch {
             // всю книгу — дорого).
             // getAvailablePages асинхронен (content-fallback ждёт cachedRead).
             const allBookPages = (await awaitSearch(qs.execution, () => this.host.pdfHelper.getAvailablePages(transFile, qs.execution))).slice().sort((a, b) => a - b);
-            const chapterPagesSet = new Set(cursor.availablePages);
-            const hasMorePages = allBookPages.some(p => !chapterPagesSet.has(p));
 
             // Кеш текста главы — сперва (не перечитываем translation-файл, если
             // wholeChapter / cursor-scoped-поиск уже загрузили эту главу).
@@ -455,7 +400,6 @@ export class LibraryInChapterSearch {
             // Скорим ВСЕ подходящие страницы (не только лучшую): возвращаем
             // allMatchingPages, вызыватель (ChatView) решает, сколько грузить;
             // `page` (лучшая) — для обратной совместимости.
-            const scoredPages: Array<{ page: number; score: number; text: string }> = [];
 
             // Локальный scorePage → BM25 (BodySearchScoring.scorePage): IDF по
             // книге + proximity (minSpan) вместо плоского +1/+2-подсчёта.
@@ -572,7 +516,6 @@ export class LibraryInChapterSearch {
             // берутся только S0-концепты и dfCorpus для драйвера).
             // Обязательное множество «найдено»: драйвер ∧ все required.
             let chapterRoles: ChapterConceptRole[] | null = null;
-            let requiredRoles: ChapterConceptRole[] = [];
             try {
                 const bsc = (this.host.plugin as any).bodySearchCache;
                 const dfc = typeof bsc?.getDfCorpus === 'function' ? bsc.getDfCorpus() : null;
@@ -581,10 +524,8 @@ export class LibraryInChapterSearch {
                         concepts, cursor.heading, dfc,
                         (qs.se as any).inChapterClassWeights ?? null,
                     );
-                    requiredRoles = chapterRoles.filter(r => r.required);
                 }
             } catch { qs.execution?.check(); /* градация не имеет права ломать поиск — flat-семантика */ }
-            let requiredGateRejected = 0;
             /** [§11.3-6] Присутствие концепта роли на странице (стем). */
             const rolePresent = (role: ChapterConceptRole, lowerText: string): boolean =>
                 role.concept.terms.some(t =>
@@ -667,163 +608,21 @@ export class LibraryInChapterSearch {
                 return scorePageForTerms(lowerText, expandedTerms);
             };
 
-            // 5. Скоринг страниц главы.
-            // [§11.3-6] Критерий «найдено» — присутствие required-концептов
-            // (драйвер + обязательные по таблице §11.2), не скора: страница
-            // без слова вида (R1: «морская свинка обязана проверяться»)
-            // не попадает в выдачу, даже если скорится высоко.
-            for (const p of cursor.availablePages) {
-                qs.execution?.check();
-                if (qs.execution?.needsYield()) await qs.execution.yield();
-
-                const txt = pageTextMap.get(p);
-                if (!txt || !txt.trim()) continue;
-                if (requiredRoles.length > 0) {
-                    const lowerText = txt.toLowerCase();
-                    const missing = requiredRoles.filter(r => !rolePresent(r, lowerText));
-                    if (missing.length > 0) {
-                        requiredGateRejected++;
-                        continue;
-                    }
-                }
-                const score = scorePage(p, txt);
-                if (score > 0) {
-                    scoredPages.push({ page: p, score, text: txt });
-                }
-            }
-
-            debug?.debug?.('searchWithinChapter: search complete', {
-                query: q.slice(0, 60),
-                terms: expandedTerms.slice(0, 5),
-                pagesSearched: cursor.availablePages.length,
-                bm25Used: useBm25 && !!bm25Entry,
-                bm25FallbackCount,
-                bm25ZeroFallbackCount,
-                requiredGate: requiredRoles.length,
-                requiredGateRejected,
-                matchingPages: scoredPages.length,
-                bestPage: scoredPages[0]?.page,
-                bestScore: scoredPages[0]?.score,
-            });
-
-            // Не найдено в chapterPages, а в книге есть ещё страницы — расширяем
-            // поиск за пределы главы. [KM-7 / KM-17 / R6 / P0-c] Окно ±10 → ±2
-            // (границы глав неточны на ±1–3 стр., KH-6; ±10 тащил чужой
-            // контент — TX3: +3 страницы чужой главы при ЖИВЫХ границах).
-            // Сентинел-кап: невычисленная граница приходит как chapterTo=9999 —
-            // без капа «±10» от неё = [from−10 … 10009] = вся книга (E6:
-            // 480 страниц). Кап по последней известной странице книги
-            // (allBookPages отсортирован выше).
-            if (hasMorePages && scoredPages.length === 0) {
-                const lastKnownPage = allBookPages.length > 0
-                    ? allBookPages[allBookPages.length - 1] : 0;
-                const fromRaw = cursor.chapterFrom ?? cursor.currentPage;
-                const toRaw = cursor.chapterTo ?? cursor.currentPage;
-                const sentinelTo = toRaw >= 9999 || (lastKnownPage > 0 && toRaw > lastKnownPage);
-                if (sentinelTo) {
-                    // Причина сентинела логируется — телеметрия семейства KH-6
-                    // (глава без границ): инвариант 4 — окно ≤ lastKnownPage.
-                    debug?.info?.('searchWithinChapter: chapter boundary sentinel capped', {
-                        chapterFrom: fromRaw, chapterTo: toRaw, lastKnownPage,
-                    });
-                }
-                const from = Math.max(1, fromRaw - 2);
-                const to = Math.min(
-                    lastKnownPage > 0 ? lastKnownPage : Number.MAX_SAFE_INTEGER,
-                    toRaw + 2,
-                );
-                const extendedPages = allBookPages.filter(p =>
-                    !chapterPagesSet.has(p) && p >= from && p <= to
-                );
-                if (extendedPages.length > 0) {
-                    debug?.info?.('searchWithinChapter: extending search beyond chapter', {
-                        chapterPages: cursor.availablePages.length,
-                        extendedPages: extendedPages.length,
-                        range: `${from}..${to}`,
-                    });
-                    const extendedMap = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPages(
-                        transFile, extendedPages, pdfFile,
-                        this.host.headingForExtraction(cursor.heading),
-                     undefined, qs.execution));
-                    for (const p of extendedPages) {
-                        qs.execution?.check();
-                        if (qs.execution?.needsYield()) await qs.execution.yield();
-
-                        const txt = extendedMap.get(p);
-                        if (!txt || !txt.trim()) continue;
-                        // [KM-17 / P0-c — вариант Б по спеке §6.4] Расширенные
-                        // страницы скорятся ПЛОСКИМ ядром × FLAT_DEGRADE, НЕ
-                        // BM25 по статистике главы (avgLen/df главы искажали
-                        // сравнение вне-главных страниц). Семантика «расширение
-                        // = резерв»: честно-приоритетно ниже внутриглавных
-                        // BM25-хитов (а сюда мы попадаем только при пустой
-                        // главе).
-                        // [§11.3-6] Гейт required — и на расширенных страницах:
-                        // «найдено» без обязательных слов — не найдено (R1).
-                        if (requiredRoles.length > 0) {
-                            const lowerText = txt.toLowerCase();
-                            const missing = requiredRoles.filter(r => !rolePresent(r, lowerText));
-                            if (missing.length > 0) {
-                                requiredGateRejected++;
-                                continue;
-                            }
-                        }
-                        const flatScore = scorePageForTerms(txt.toLowerCase(), expandedTerms);
-                        const score = flatScore * FLAT_DEGRADE;
-                        if (score > 0) {
-                            scoredPages.push({ page: p, score, text: txt });
-                        }
-                    }
-                    debug?.debug?.('searchWithinChapter: extended search complete', {
-                        extendedPagesSearched: extendedPages.length,
-                        matchingPages: scoredPages.length,
-                        bestPage: scoredPages[0]?.page,
-                        bestScore: scoredPages[0]?.score,
-                    });
-                }
-            }
-
-            // Сортировка: скор по убыванию, затем номер страницы по возрастанию.
-            scoredPages.sort((a, b) => b.score - a.score || a.page - b.page);
-
-            // [§11.3-6] Soft-промахи на лучшей странице: «в главе нет слова: …» —
-            // пометка в трейсе/диагностике (наблюдаемость soft-концептов:
-            // отсутствие не аннулирует страницу, но обязано быть видимым).
-            if (scoredPages.length > 0 && chapterRoles) {
-                const bestTxt = scoredPages[0].text.toLowerCase();
-                const softMissing = chapterRoles
-                    .filter(r => !r.required && !rolePresent(r, bestTxt))
-                    .map(r => r.concept.source);
-                if (softMissing.length > 0) {
-                    debug?.info?.('searchWithinChapter: soft-промахи на лучшей странице', {
-                        missing: softMissing,
-                        note: 'в главе нет слова: ' + softMissing.join(', '),
-                    });
-                    qs.trace?.pass?.('inChapterSoftMiss', softMissing.length);
-                }
-            }
-
-            if (scoredPages.length > 0) {
-                const best = scoredPages[0];
-                // Потолок 5 подходящих страниц — не перегружать ответ;
-                // сколько реально грузить, решает вызыватель.
-                const allMatchingPages = scoredPages.slice(0, 5).map(s => s.page);
-                return {
-                    found: true,
-                    page: best.page,
-                    pageText: best.text,
-                    allMatchingPages,
-                };
-            }
-
-            return { found: false };
+            const scope = await verifiedChapterScope(this.host, cursor);
+            qs.execution?.check();
+            const queryConcepts = concepts.length ? concepts : expandedTerms.map(t => ({
+                source:t, terms:[t], class:'generic', weight:1, isMain:false, synonyms:[],
+            } as Concept));
+            const result = selectChapterPages(pageTextMap, cursor.availablePages, queryConcepts, cursor.heading, scope, scorePage);
+            debug?.info?.('searchWithinChapter: coverage', result.coverage);
+            return result;
         } catch (e) {
             qs.execution?.check();
             debug?.debug?.('searchWithinChapter: failed', {
                 query: q.slice(0, 60),
                 error: e instanceof Error ? e.message : String(e),
             });
-            return { found: false };
+            return emptyChapterResult('unavailable');
         }
     }
 

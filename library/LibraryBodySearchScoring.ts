@@ -285,7 +285,10 @@ export function resolveConcentrationChapter(
         to = h.page as number;
         break;
     }
-    const evidenceTo = to == null ? undefined : to - 1;
+    // A page-only anchor cannot disambiguate multiple peer sections on one page.
+    // Do not certify all text on that page as evidence for the last peer.
+    const ambiguousStart = withPages.filter(h => h.page === from && h.level === section.level).length > 1;
+    const evidenceTo = to == null || ambiguousStart ? undefined : to - 1;
     const lastKnownPage = withPages[withPages.length - 1].page as number;
     if (to == null || to < from) to = Math.max(from, Math.min(from + 30, lastKnownPage));
     if (to < anchorPage) to = anchorPage; // якорь всегда внутри (страховка)

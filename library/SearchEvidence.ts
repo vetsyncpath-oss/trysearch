@@ -1,5 +1,21 @@
 import { searchAliasCount, foldYo, stripPdfWikilinks } from '../TextUtils';
 
+/** Filenames and individual words of a compound phrase do not establish its topic. */
+export function hasOriginalMainHeading(heading: string, concepts: readonly EvidenceConcept[]): boolean {
+    const main = concepts.filter(c => c.isMain === true);
+    const text = stripPdfWikilinks(heading);
+    return main.length > 0 && main.every(c => c.terms.some(t =>
+        t.length >= 3 && searchAliasCount(text, t, c.abbreviations, 1) > 0));
+}
+
+export function originalQueryPriority(candidate: { heading: string; originalBodyEvidence?: {
+    status: string; current?: () => boolean;
+} }, concepts: readonly EvidenceConcept[]): number {
+    const proof = candidate.originalBodyEvidence;
+    if (proof?.status === 'confirmed' && proof.current?.() !== false) return 2;
+    return hasOriginalMainHeading(candidate.heading, concepts) ? 1 : 0;
+}
+
 export type QueryEvidence = 'topic' | 'mention' | 'abbreviation' | 'related' | 'unverified';
 interface EvidenceConcept { terms: string[]; abbreviations?: string[]; isMain?: boolean; }
 export interface AliasEvidence { alias: string; field: string; conceptIndex: number; abbreviation: boolean; }

@@ -33,11 +33,11 @@ test('parent body evidence cannot borrow an original phrase from the next chapte
  const {p}=verifier({'book.pdf.md':{1:'Обструкция уретры',2:'задержка мочи'}},{from:1,to:2,evidenceTo:1,verified:true});
  assert.equal(await p.verifyParentBodies([candidate('book')],[query],{se:{}}),null);
 });
-test('parent verification reuses page reads within a query but not across queries',async()=>{
+test('parent verification isolates section reads and does not retain them across queries',async()=>{
  const {p,reads}=verifier({'book.pdf.md':{1:'задержка мочи',2:'катетеризация'}});
  const input=[candidate('book'),{...candidate('book'),heading:'Другая секция'}];
- assert.equal((await p.verifyParentBodies(input,[query],{se:{}})).length,2);assert.equal(reads(),1);
- await p.verifyParentBodies([candidate('book')],[query],{se:{}});assert.equal(reads(),2);
+ assert.equal((await p.verifyParentBodies(input,[query],{se:{}})).length,2);assert.equal(reads(),2);
+ await p.verifyParentBodies([candidate('book')],[query],{se:{}});assert.equal(reads(),3);
 });
 test('shared body verifier requires phrase adjacency and keeps page-specific evidence',()=>{
  assert.equal(original.verifyOriginalBody(new Map([[1,'задержка лечения и анализ мочи']]),[1],[query],[0],1,1,true).status,'not-found');

@@ -1,3 +1,5 @@
+import { findSectionAnchor, sliceSectionPage, SectionWindow, uncertainSectionText, recoverSectionText } from './PdfDocumentModel';
+import { extractPdfWikilink } from '../TextUtils';
 import { awaitSearch, isSearchCancelled } from '../library/SearchExecution';
 import type { SearchExecution } from '../library/SearchExecution';
 // ============================================================================
@@ -83,7 +85,9 @@ import {
     renderFlatTable,
     endsMidSentence,
     renderProse,
+    orderForReading,
     detectBodyFontSize,
+    overlayFontSize,
     // [PR-20] extractHeadingKeywords — used by getHeadingPosition for heading
     // matching (same logic as extractSemanticBlock).
     extractHeadingKeywords,
@@ -481,6 +485,53 @@ export class PdfTranslationHelper {
         return pages.get(pageNumber) ?? null;
     }
 
+    private sectionWindowCache?: {
+        snapshots: Array<{ file: TFile; mtime: number; size: number; metadata: unknown }>;
+        windows: Map<string, SectionWindow | null>;
+    };
+
+    /** Resolve the requested section once, before loading individual pages. */
+    private resolveSectionWindow(pdfPath: string, heading: string): SectionWindow | null {
+        if (!this.app.vault.getMarkdownFiles) return null;
+        const key = (text: string) => text.replace(/\[\[[^\]]*\]\]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const pdfName = pdfPath.split('/').pop()?.toLowerCase();
+        const files = this.app.vault.getMarkdownFiles();
+        const snapshots = files.map(file => ({ file, mtime: file.stat.mtime, size: file.stat.size,
+            metadata: this.app.metadataCache.getFileCache(file) }));
+        const cached = this.sectionWindowCache;
+        if (!cached || snapshots.length !== cached.snapshots.length || snapshots.some((entry, i) => {
+            const old = cached.snapshots[i];
+            return entry.file !== old.file || entry.mtime !== old.mtime || entry.size !== old.size || entry.metadata !== old.metadata;
+        })) this.sectionWindowCache = { snapshots, windows: new Map() };
+        const memo = this.sectionWindowCache!.windows;
+        const memoKey = JSON.stringify([pdfName, key(heading)]);
+        if (memo.has(memoKey)) return memo.get(memoKey)!;
+        const matches: SectionWindow[] = [];
+        for (const { file, metadata } of snapshots) {
+            const headings = metadata?.headings ?? [];
+            for (let i = 0; i < headings.length; i++) {
+                const h = headings[i];
+                if (key(h.heading) !== key(heading)) continue;
+                const link = extractPdfWikilink(h.heading);
+                if (!link || link.linktext.split('/').pop()?.toLowerCase() !== pdfName) continue;
+                let end: SectionWindow['end'];
+                for (let j = i + 1; j < headings.length; j++) {
+                    if (headings[j].level > h.level) continue;
+                    const next = extractPdfWikilink(headings[j].heading);
+                    if (!next || next.page < link.page || next.linktext.split('/').pop()?.toLowerCase() !== pdfName) continue;
+                    end = { page: next.page, heading: headings[j].heading }; break;
+                }
+                matches.push({ from: link.page, heading: h.heading, end,
+                    revision: `${file.path}:${file.stat.mtime}:${file.stat.size}` });
+            }
+        }
+        const result = matches.length === 1 ? matches[0] : null;
+        memo.set(memoKey, result);
+        // Bound request-specific aliases without retaining an unbounded history.
+        if (memo.size > 256) memo.delete(memo.keys().next().value!);
+        return result;
+    }
+
     /** Every page/window/heading variant reuses the same raw overlay parse. */
     async getTranslationForPages(
         translationFile: TFile,
@@ -499,14 +550,26 @@ export class PdfTranslationHelper {
             const { doc, parsed, pdfKey } = loaded;
             const store = getTranslationDocumentStore(this.app);
             const chromeIndex = this.buildChromeIndexCached(doc, parsed, pdfKey);
+            const sourcePdf = pdfFile ?? await this.resolvePdfFromFrontmatter(translationFile);
+            const window = libraryHeading && sourcePdf
+                ? this.resolveSectionWindow(sourcePdf.path, libraryHeading) : null;
             for (const page of new Set(pages)) {
                 execution?.check();
                 if (execution?.needsYield()) await execution.yield();
-                const key = JSON.stringify(['text', pdfKey, page, libraryHeading ?? '', skipSemantic]);
+                const key = JSON.stringify(['text', pdfKey, page, libraryHeading ?? '', skipSemantic, window]);
                 const text = store.view(doc, this.extractionCacheOwner, key, () => {
                     const overlays = parsed.pageOverlays[page];
                     if (!Array.isArray(overlays) || !overlays.length) return null;
-                    const text = this.extractTextFromOverlays(overlays, libraryHeading, chromeIndex, skipSemantic);
+                    let text: string;
+                    if (window) {
+                        const { items } = this.buildNormalizedItems(overlays, chromeIndex);
+                        const fragment = sliceSectionPage(items, page, window);
+                        text = fragment.status === 'confirmed' ? fragment.items.map(it => it.text).join('\n\n')
+                            : fragment.status === 'ambiguous' ? recoverSectionText(items, page, window) : '';
+                        if (fragment.status === 'ambiguous') this.logDebug('section boundary unresolved; using page excerpt', { page, reason: fragment.reason });
+                    } else {
+                        text = this.extractTextFromOverlays(overlays, libraryHeading, chromeIndex, skipSemantic);
+                    }
                     return text?.trim() ? text : null;
                 }, text => (text?.length ?? 0) * 2);
                 if (text) out.set(page, text);
@@ -607,184 +670,20 @@ export class PdfTranslationHelper {
         pdfFile?: TFile,
         headingText: string = '',
         execution?: SearchExecution,
-    ): Promise<{ t: number } | null> {
+    ): Promise<{ t: number; hasPrecedingContent?: boolean } | null> {
         try {
-            // Validate inputs.
-            if (!headingText || typeof headingText !== 'string' || headingText.trim().length === 0) {
-                return null;
-            }
-
-            const plugin = this.getPlugin();
-            if (!plugin) return null;
-
-            // 1. Clean headingText (same as extractSemanticBlock).
-            //    Strip wikilinks, numeric prefixes, leading ## markers.
-            const cleanHeading = headingText
-                .replace(/\[\[[^\]]*\]\]/g, '')  // wikilink [[...|p.767]]
-                .replace(/^\d+[\.\)]\s*/, '')     // «6. » or «6) »
-                .replace(/^#+\s*/, '')             // «## »
-                .replace(/\s+/g, ' ')
-                .trim();
-            if (!cleanHeading) return null;
-
-            // 2. Extract heading keywords (>=3 char lowercase tokens).
-            const headingWords = extractHeadingKeywords(cleanHeading);
-            if (headingWords.length === 0) {
-                DebugLogger.pdf.debug('getHeadingPosition: no keywords extracted from headingText', {
-                    page,
-                    headingText: headingText.slice(0, 80),
-                    cleanHeading: cleanHeading.slice(0, 80),
-                });
-                return null;
-            }
-
             const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(translationFile, pdfFile, execution));
             if (!loaded) return null;
-            const { doc, parsed: parsedOverlay, pdfKey } = loaded;
-
-            const pageOverlays = parsedOverlay.pageOverlays[page];
-            if (!pageOverlays || !Array.isArray(pageOverlays) || pageOverlays.length === 0) {
-                DebugLogger.pdf.debug('getHeadingPosition: no overlays for page', {
-                    page, transFile: translationFile.path,
-                });
-                return null;
-            }
-
-            // 4. Build chromeIndex (cached) + NormalizedItem[].
-            //    Reuses buildNormalizedItems (extracted from extractTextFromOverlays)
-            //    — same chrome/references/single-letter filtering as the main
-            //    extraction pipeline. Ensures heading matching sees the same
-            //    items that extractSemanticBlock would.
-            const chromeIndex = this.buildChromeIndexCached(doc, parsedOverlay, pdfKey);
-            const { items } = this.buildNormalizedItems(pageOverlays, chromeIndex);
-            if (items.length === 0) {
-                DebugLogger.pdf.debug('getHeadingPosition: no normalized items after filter', {
-                    page, overlaysCount: pageOverlays.length,
-                });
-                return null;
-            }
-
-            // 5. Find heading item via headingWords matching (same logic as
-            //    extractSemanticBlock's exact-match branch).
-            //    For each item, compute ratio = matchedCount / headingWords.length.
-            //    Search both text (RU) and ot (EN) — bilingual heading support.
-            const isLetter = (ch: string) => /[a-zа-яё0-9]/i.test(ch);
-            const countHeadingWordsInItem = (textLow: string): number => {
-                let count = 0;
-                for (const kw of headingWords) {
-                    const idx = textLow.indexOf(kw);
-                    if (idx < 0) continue;
-                    // Word-boundary check (avoids matching "cat" inside "category").
-                    const before = idx > 0 ? textLow[idx - 1] : ' ';
-                    const after = idx + kw.length < textLow.length ? textLow[idx + kw.length] : ' ';
-                    if (!isLetter(before) && !isLetter(after)) count++;
-                }
-                return count;
-            };
-
-            // [PR-20] Same matching logic as extractSemanticBlock's exact-match
-            // branch (PdfSemanticBlock.ts lines ~255-316):
-            //   - filter:  matchedCount > 0  (any keyword match)
-            //   - sort:    ratio desc, then t asc (topmost among equal ratios)
-            //   - accept:  maxRatio >= 0.5 (SIMILARITY_THRESHOLD)
-            //              OR maxRatio < 0.5 with gap >= 0.1 (GAP_THRESHOLD)
-            //              over the 2nd-best ratio (clear winner)
-            //              OR single candidate (any ratio > 0)
-            //   - reject:  multi candidates, all low ratio, small gap → ambiguous
-            //              → return null (caller falls back to text heuristic)
-            //
-            // This is identical to extractSemanticBlock — the spec says
-            // "similarity ratio как в extractSemanticBlock". The previous
-            // PHASE-3A attempt used `filter(ratio >= 0.5)` which was too
-            // strict and returned null for clear low-ratio winners that
-            // extractSemanticBlock would accept (false negatives caused
-            // unnecessary text-heuristic fallbacks in checkNextChapterStart).
-            const SIMILARITY_THRESHOLD = 0.5;
-            const GAP_THRESHOLD = 0.1;
-
-            const itemsWithSimilarity = items
-                .map(it => {
-                    const textLow = it.text.toLowerCase();
-                    const otLow = (it.ot || '').toLowerCase();
-                    const matchedInText = countHeadingWordsInItem(textLow);
-                    const matchedInOt = otLow ? countHeadingWordsInItem(otLow) : 0;
-                    const matchedCount = Math.max(matchedInText, matchedInOt);
-                    const ratio = matchedCount / headingWords.length;
-                    return { item: it, matchedCount, ratio };
-                })
-                .filter(x => x.matchedCount > 0);
-
-            if (itemsWithSimilarity.length === 0) {
-                DebugLogger.pdf.debug('getHeadingPosition: no items with any keyword match', {
-                    page,
-                    headingWords,
-                    itemsCount: items.length,
-                });
-                return null;
-            }
-
-            // Sort by ratio (desc), then by t (asc) — pick topmost among equal ratios.
-            // Same sort key as extractSemanticBlock.
-            itemsWithSimilarity.sort((a, b) =>
-                b.ratio - a.ratio || a.item.t - b.item.t
-            );
-
-            const maxRatio = itemsWithSimilarity[0].ratio;
-            const topItem = itemsWithSimilarity[0];
-
-            // Acceptance logic (mirrors extractSemanticBlock).
-            let useMatch = false;
-            if (maxRatio >= SIMILARITY_THRESHOLD) {
-                useMatch = true;
-            } else if (itemsWithSimilarity.length >= 2) {
-                const secondRatio = itemsWithSimilarity[1].ratio;
-                const gap = maxRatio - secondRatio;
-                if (gap >= GAP_THRESHOLD) {
-                    useMatch = true;
-                    DebugLogger.pdf.debug('getHeadingPosition: matched via gap (low ratio but clear winner)', {
-                        page,
-                        maxRatio: maxRatio.toFixed(2),
-                        secondRatio: secondRatio.toFixed(2),
-                        gap: gap.toFixed(2),
-                    });
-                } else {
-                    DebugLogger.pdf.debug('getHeadingPosition: ambiguous (low ratio, small gap), fallback to text heuristic', {
-                        page,
-                        maxRatio: maxRatio.toFixed(2),
-                        secondRatio: secondRatio.toFixed(2),
-                        gap: gap.toFixed(2),
-                    });
-                }
-            } else {
-                // Single candidate (any ratio > 0) — accept.
-                useMatch = true;
-                DebugLogger.pdf.debug('getHeadingPosition: single candidate (low ratio)', {
-                    page,
-                    maxRatio: maxRatio.toFixed(2),
-                });
-            }
-
-            if (!useMatch) return null;
-
-            DebugLogger.pdf.debug('getHeadingPosition: heading item found', {
-                page,
-                t: topItem.item.t.toFixed(3),
-                maxRatio: maxRatio.toFixed(2),
-                matchedCount: topItem.matchedCount,
-                totalKeywords: headingWords.length,
-                candidates: itemsWithSimilarity.length,
-                textPreview: topItem.item.text.slice(0, 60),
-            });
-
-            return { t: topItem.item.t };
+            const chrome = this.buildChromeIndexCached(loaded.doc, loaded.parsed, loaded.pdfKey);
+            const { items } = this.buildNormalizedItems(loaded.parsed.pageOverlays[page] ?? [], chrome);
+            const anchor = findSectionAnchor(items, headingText);
+            if (!anchor) return null;
+            const ordered = orderForReading(items);
+            const preceding = ordered.slice(0, ordered.indexOf(anchor));
+            return { t: anchor.t, hasPrecedingContent: preceding.some(it =>
+                it.text.trim().length > 25 && !/^\s*\d+\s|\s\d+\s*$/.test(it.ot || it.text)) };
         } catch (e) {
             if (isSearchCancelled(e)) throw e;
-            execution?.check();
-            DebugLogger.pdf.debug('getHeadingPosition: failed', {
-                page,
-                headingText: headingText?.slice(0, 50),
-                error: e instanceof Error ? e.message : String(e),
-            });
             return null;
         }
     }
@@ -1001,6 +900,8 @@ export class PdfTranslationHelper {
                 return semanticText;
             }
 
+            if (libraryHeading && !skipSemantic) return uncertainSectionText(items);
+
             // 2. Определение таблицы + поиск заголовков колонок.
             if (s.tableDetectionEnabled) {
                 const tableInfo = detectTable(items, s);
@@ -1072,9 +973,9 @@ export class PdfTranslationHelper {
         // Нужно для адаптивных порогов isPageChrome (fs > bodyFs * 1.05)
         // и isReferencesBlock (fs < bodyFs * 0.92).
         const preItemsForBodyFs: NormalizedItem[] = [];
-        for (const item of overlays) {
+        for (const [overlayIndex, item] of overlays.entries()) {
             if (!item || typeof item !== 'object') continue;
-            const fs = (item.ofs && item.ofs[0]) ?? item.fontSize ?? 0;
+            const fs = overlayFontSize(item);
             if (fs > 0) {
                 preItemsForBodyFs.push({
                     text: '',
@@ -1093,7 +994,7 @@ export class PdfTranslationHelper {
         const items: NormalizedItem[] = [];
         let chromeFiltered = 0;
         let referencesFiltered = 0;
-        for (const item of overlays) {
+        for (const [overlayIndex, item] of overlays.entries()) {
             if (!item || typeof item !== 'object') continue;
             const raw = item.translatedText || item.text || item.originalText || item.content;
             if (!raw || typeof raw !== 'string') continue;
@@ -1113,13 +1014,16 @@ export class PdfTranslationHelper {
             }
             const ot = typeof item.ot === 'string' ? item.ot : '';
             items.push({
+                id: typeof item.id === 'string' ? item.id : `${item.page ?? 0}:${overlayIndex}`,
                 text: cleaned,
                 l: item.r?.l ?? item.x ?? 0,
                 t: item.r?.t ?? item.y ?? 0,
                 w: item.r?.w ?? item.width ?? 0,
                 h: item.r?.h ?? item.height ?? 0,
-                fs: (item.ofs && item.ofs[0]) ?? item.fontSize ?? 0,
+                fs: overlayFontSize(item),
                 ot,
+                ff: item.ff,
+                headingFs: Math.max(overlayFontSize(item), ...(item.ofs ?? []).filter(Number.isFinite)),
             });
         }
 

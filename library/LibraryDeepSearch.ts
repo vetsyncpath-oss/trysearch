@@ -1,4 +1,6 @@
+import { selectChapterPages, verifiedChapterScope, type VerifiedChapterScope } from './ChapterQuerySearch';
 import { awaitSearch } from './SearchExecution';
+import { hasOriginalMainHeading, originalQueryPriority } from './SearchEvidence';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
 //  5-шаговый конвейер (score → find link → body confirm → resolve
@@ -155,6 +157,15 @@ export class LibraryDeepSearch {
         // Step 2.5: Body confirmation for top-3 candidates.
         await awaitSearch(qs.execution, () => this.deepBodyConfirmation(state, qs));
 
+        if (concepts.some(c => c.isMain === true) && state.best
+            && !hasOriginalMainHeading(state.best.heading, concepts) && !state.bodySnippet) {
+            debug.info('deep: original main unconfirmed; continuing body fallback', {
+                heading: state.best.heading, main: concepts.filter(c => c.isMain === true).map(c => c.source),
+            });
+            return await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(
+                concepts, opts, bundle, scoreTokens, 'deep-original-main-unconfirmed', qs)) ?? bundle;
+        }
+
         // Steps 3+4: Resolve PDF + chapter range + build shelf.
         const step34Result = await awaitSearch(qs.execution, () => this.deepResolveChapterAndShelf(state, qs));
         if (step34Result) return step34Result;  // early return (fallback / switch book)
@@ -235,7 +246,7 @@ export class LibraryDeepSearch {
             }
             return { c, s };
         });
-        state.scored.sort((a, b) => b.s - a.s);
+        state.scored.sort((a, b) => originalQueryPriority(b.c, concepts) - originalQueryPriority(a.c, concepts) || b.s - a.s);
 
         // [FIX-2.3] Debug log for concept-level alias boost.
         if (concepts && concepts.length > 0 && state.scored[0]) {
@@ -330,11 +341,11 @@ export class LibraryDeepSearch {
                         // Now: skip candidate, try next one.
                         const testPageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                             transFileCheck, candidateLink.page, pdfFileCheck,
-                            c.heading?.slice(0, 100),
-                         undefined, qs.execution));
+                            undefined,
+                         true, qs.execution));
                         if (!testPageText || !testPageText.trim()) {
                             skipLog.push({ heading: c.heading.slice(0, 50), reason: 'page-text-empty', page: candidateLink.page });
-                            debug.warn('deepFindPdfLink: candidate skipped — page text empty (incomplete translation)', {
+                            debug.warn('deepFindPdfLink: candidate skipped — page has no readable non-reference text', {
                                 heading: c.heading.slice(0, 50),
                                 page: candidateLink.page,
                                 pdfPath: pdfFileCheck.path,
@@ -348,8 +359,9 @@ export class LibraryDeepSearch {
                         state.best = c;
                         state.pdfFile = pdfFileCheck;
                         state.transFile = transFileCheck;
-                        // [Phase 2 / v24] Cache pageText for deepExtractPage to avoid redundant load.
-                        state.pageText = testPageText;
+                        // Availability is page-scoped; only section extraction may populate source text.
+                        state.pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
+                            transFileCheck, candidateLink.page, pdfFileCheck, c.heading, false, qs.execution));
                         state.pageToReturn = candidateLink.page;
                         state.actualPagesReturned = [candidateLink.page];
                         triedCandidates.add(c);
@@ -480,13 +492,17 @@ export class LibraryDeepSearch {
         const reranked = confirmed.map((hit, i) => ({
             hit, originalScore: resolvedWithScore[i].originalScore,
             finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
+            originalPriority: originalQueryPriority(candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading)
+                ?? { heading: hit.heading ?? '' }, concepts),
         }));
-        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
+        reranked.sort((a, b) => b.originalPriority - a.originalPriority
+            || Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
             topAfter: reranked[0]?.hit.heading.slice(0, 50),
             bodyBoost: reranked[0]?.hit.bodyBoost.toFixed(2),
+            originalPriority: reranked[0]?.originalPriority,
         });
 
         // Concentration changes numerical scoring, never whether body evidence matters.
@@ -512,7 +528,7 @@ export class LibraryDeepSearch {
                 withBodyMatch.hit.filePath !== state.best!.filePath
                 || withBodyMatch.hit.heading !== state.best!.heading
             )) {
-                debug.info('deep: swapping top candidate — original has no translation, alternative has body match', {
+                debug.info('deep: swapping top candidate — original has no confirmed body match', {
                     originalHeading: state.best!.heading.slice(0, 50),
                     originalBoost: currentBestBoost.toFixed(2),
                     newHeading: withBodyMatch.hit.heading.slice(0, 50),
@@ -654,9 +670,7 @@ export class LibraryDeepSearch {
                 state.chapterPages = [state.from];
 
                 // [PR-21] Try to find additional word on next pages.
-                const additionalTerms = state.concepts
-                    ?.filter(c => !c.isMain)
-                    .flatMap(c => c.terms) ?? [];
+                const additionalTerms = state.concepts?.flatMap(c => c.terms) ?? [];
 
                 if (additionalTerms.length > 0 && state.transFile && state.pdfFile) {
                     const maxScan = 5; // max 5 pages forward
@@ -667,7 +681,7 @@ export class LibraryDeepSearch {
                         try {
                             const pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                                 state.transFile, p, state.pdfFile,
-                                state.best?.heading?.slice(0, 100),
+                                state.best?.heading,
                              undefined, qs.execution));
                             if (!pageText || !pageText.trim()) break;
 
@@ -740,7 +754,7 @@ export class LibraryDeepSearch {
                 try {
                     const directText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                         state.transFile, state.from, state.pdfFile,
-                        state.best?.heading?.slice(0, 100),
+                        state.best?.heading,
                      undefined, qs.execution));
                     if (directText && directText.trim().length > 0) {
                         debug.info('deep: direct page load succeeded', {
@@ -754,7 +768,7 @@ export class LibraryDeepSearch {
                         if (state.to > state.from) {
                             const nextText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                                 state.transFile, state.from + 1, state.pdfFile,
-                                state.best?.heading?.slice(0, 100),
+                                state.best?.heading,
                              undefined, qs.execution));
                             if (nextText && nextText.trim().length > 0) {
                                 state.pageText += '\n\n--- стр. ' + (state.from + 1) + ' ---\n' + nextText;
@@ -1216,9 +1230,7 @@ export class LibraryDeepSearch {
                 let pagesToLoad: number[] = [state.from]; // First page — always
 
                 // Find top-1 page with additional word
-                const additionalTerms = state.concepts
-                    ?.filter(c => !c.isMain)
-                    .flatMap(c => c.terms) ?? [];
+                const additionalTerms = state.concepts?.flatMap(c => c.terms) ?? [];
 
                 // [Phase 4.7 / B-SEC FIX] Respect enableSecondaryWordSearch setting.
                 // If false (user disabled) — skip findBestPagesForTerms, load only first page.
@@ -1232,15 +1244,17 @@ export class LibraryDeepSearch {
                     // страницу вперёд. Если heading на стр. 19, next heading на стр. 20
                     // → chapterPageRange даёт [19] (1-страничная глава). Но дозировка
                     // может быть на стр. 20 — расширяем search на [19, 20].
-                    const searchPages = state.chapterPages.length === 1
-                        ? [...state.chapterPages, state.from + 1]
-                        : state.chapterPages;
-                    const bestPages = await awaitSearch(qs.execution, () => this.findBestPagesForTerms(
+                    const searchPages = state.chapterPages;
+                    const bestPages = await awaitSearch(qs.execution, async () => this.findBestPagesForTerms(
                         state.transFile!,
                         searchPages,
                         additionalTerms,
                         state.pdfFile!,
-                        libraryHeading, qs.execution,
+                        libraryHeading, qs.execution, state.concepts,
+                        await verifiedChapterScope(this.host, {
+                            outlinePath: state.best?.filePath ?? '', heading: libraryHeading,
+                            chapterFrom: state.from, pdfLinktext: state.pdfFile!.path,
+                        }),
                     ));
                     // Spec A2: up to 3 pages, excluding first page (already in pagesToLoad)
                     let additionalPages = bestPages.filter(p => p !== state.from);
@@ -1664,6 +1678,8 @@ export class LibraryDeepSearch {
         pdfFile: TFile,
         heading: string,
         execution?: import('./SearchExecution').SearchExecution,
+        concepts?: Concept[],
+        scope?: VerifiedChapterScope,
     ): Promise<number[]> {
         execution?.check();
         // [REGRESSION-3 FIX] Restored v13 behavior: PDF text scan is the PRIMARY and
@@ -1700,6 +1716,10 @@ export class LibraryDeepSearch {
                 pages: chapterPages.length,
             });
             return [];
+        }
+
+        if (concepts?.length) {
+            return selectChapterPages(pageTextMap, chapterPages, concepts, heading, scope).coverage.evidencePages;
         }
 
         for (const page of chapterPages) {

@@ -63,6 +63,8 @@ export interface TranslationPluginLike {
 
 // [PR-6] Нормализованный overlay-item после фильтрации chrome и очистки текста.
 export interface NormalizedItem {
+    /** Stable within the document snapshot; v4 IDs are preserved. */
+    id?: string;
     text: string;
     l: number;       // left (0..1)
     t: number;       // top (0..1)
@@ -76,6 +78,8 @@ export interface NormalizedItem {
      * extractSemanticBlock ищет headingWords и в text (ru), и в ot (en).
      */
     ot?: string;
+    ff?: string;
+    headingFs?: number;
 }
 
 // [PR-6] Колонка таблицы: l-координата центра + заголовок.
@@ -120,7 +124,7 @@ export type { PdfExtractionSettings };
 
 // [v8.1] Версия кеша structuredText. Увеличивать при ЛЮБОМ изменении алгоритма extraction.
 // См. подробный changelog в PdfTranslationHelper.ts.
-export const PDF_CACHE_VERSION = 14;
+export const PDF_CACHE_VERSION = 17;
 
 // [P0-FIX-25/26] Section markers — стандартные подразделы в справочниках
 // (Показания, Дозировка, Противопоказания, и т.д.).

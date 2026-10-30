@@ -10,6 +10,7 @@ import type { QueryState } from './LibraryQueryState';
 import type { ScoredCandidateData } from './LibraryCandidateCollector';
 import { OriginalBodyVerifier } from './OriginalBodyEvidence';
 import { awaitSearch } from './SearchExecution';
+import { chapterEvidenceWindow } from './ChapterQuerySearch';
 
 type TFile = NonNullable<ReturnType<LibraryRetriever['resolvePdfFileCached']>>;
 
@@ -70,6 +71,8 @@ interface ParentRoute {
     current: () => boolean;
     proof: OriginalBodyVerifier;
     indexed: Array<{ idx: number; pages: number[] }>;
+    neighbors: Set<number>;
+    windowPages: number;
     available?: number[];
     done: boolean;
 }
@@ -134,10 +137,11 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         const range = chapterBounds(rawRange, link.page);
         // peek does not perform a cold rebuild (which would read/tokenize the entire book).
         const entry = host.plugin?.bodySearchCache?.peek?.(trans.path);
-        return { candidate, pdf, trans, range, verifiedRange: rawRange?.verified === true,
+        const windowPages = rawRange?.verified === true ? chapterEvidenceWindow(concepts) : 1;
+        return { candidate, pdf, trans, range, verifiedRange: rawRange?.verified === true, neighbors: new Set(), windowPages,
             fallbackPage: link.page, current, done: false,
             proof: new OriginalBodyVerifier(concepts, required, range.from, range.to,
-                qs.se.bodyReferencesPolicy !== 'badge'),
+                true, windowPages),
             indexed: parentIndexedPages(concepts, required, plan, entry?.termPages, range.from, range.to) };
     };
     const discardStale = (route: ParentRoute): void => {
@@ -166,12 +170,18 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             if (budget <= 0) { route.done = true; publishEvidence(route); return; }
             let requested: number[] = [];
             for (const bucket of route.indexed) {
-                if (route.proof.covers(bucket.idx)) continue;
+                if (route.proof.confirmed) break;
                 requested = bucket.pages.filter(p => !route.proof.has(p)).slice(0, Math.min(budget, PARENT_BODY_LIMITS.batch));
                 if (requested.length) break;
             }
             const indexed = requested.length > 0;
             if (!indexed) {
+                // Indexed terms can bracket an unread bridge page far into a book.
+                // Read that local window before falling back to a scan from page 1.
+                requested = [...route.neighbors].filter(p => !route.proof.has(p))
+                    .slice(0, Math.min(budget, PARENT_BODY_LIMITS.batch));
+            }
+            if (!requested.length) {
                 if (!route.available) {
                     const pages = await awaitSearch(qs.execution, () => host.pdfHelper.getAvailablePages(route.trans, qs.execution));
                     if (!route.current()) { discardStale(route); return; }
@@ -182,13 +192,15 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 if (!requested.length && !route.proof.checkedPages) requested = [route.fallbackPage];
                 if (!requested.length) { route.done = true; publishEvidence(route); return; }
             }
-            const keys = requested.map(page => JSON.stringify([route.trans.path, route.trans.stat.mtime, route.trans.stat.size, page]));
+            const keys = requested.map(page => JSON.stringify([route.trans.path, route.trans.stat.mtime,
+                route.trans.stat.size, route.candidate.filePath, route.candidate.heading,
+                route.range.from, route.range.to, page]));
             const missing = requested.filter((_, i) => !cachedText(keys[i]));
             let loaded = new Map<number, string>();
             if (missing.length) {
                 stats.pageLoads += missing.length; stats.batches++;
                 loaded = await awaitSearch(qs.execution, () => host.pdfHelper.getTranslationForPages(
-                    route.trans, missing, route.pdf, undefined, false, qs.execution));
+                    route.trans, missing, route.pdf, route.candidate.heading, false, qs.execution));
                 if (!route.current()) { discardStale(route); return; }
             }
             for (let i = 0; i < requested.length; i++) {
@@ -199,6 +211,14 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 const text = cached ? cached.text : loaded.get(requested[i]);
                 cacheText(keys[i], text, route.current);
                 route.proof.addPage(requested[i], text); stats.checkedPages++;
+                if (indexed && route.windowPages > 1
+                    && route.proof.evidence(false).pages.some(p => p.page === requested[i])) {
+                    for (let delta = 1; delta < route.windowPages; delta++) {
+                        for (const neighbor of [requested[i] + delta, requested[i] - delta]) {
+                            if (neighbor >= route.range.from && neighbor <= route.range.to) route.neighbors.add(neighbor);
+                        }
+                    }
+                }
                 if (indexed) stats.indexedPages++; else stats.fallbackPages++;
             }
             publishEvidence(route);
@@ -234,6 +254,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                     if (route.done) DebugLogger.lib?.debug?.('parents: original body evidence', {
                         heading: candidate.heading.slice(0, 80), status: candidate.originalBodyEvidence?.status,
                         range: [route.range.from, route.range.to], checkedPages: route.proof.checkedPages,
+                        evidenceWindowPages: route.windowPages,
                         perConcept: candidate.originalBodyEvidence?.perConcept,
                         matchedPages: candidate.originalBodyEvidence?.pages.map(p => p.page) });
                 }

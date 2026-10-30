@@ -1,3 +1,4 @@
+import { searchablePageText } from '../pdf/PdfDocumentModel';
 import { awaitSearch, mapSearchLimited } from './SearchExecution';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 // ============================================================================
@@ -73,6 +74,8 @@ import { computeWeightedCoverage } from './LibraryScoring';
 import { isLikelyReferences } from './BodySearchScoring';
 import { findTranslationPluginFast } from '../PluginDiscovery';
 import type { LibraryHit } from './LibraryRetrieverTypes';
+import { UNCERTAIN_SECTION_NOTICE } from '../pdf/PdfDocumentModel';
+import { hasOriginalMainHeading } from './SearchEvidence';
 
 // ============================================================================
 //  BodyMatch — результат TranslationIndex.findRareTerms (и, структурно,
@@ -597,39 +600,7 @@ export class TranslationIndex {
      * сортировки блоков по r.t/r.l здесь нет — порядок строк следует файлу.
      */
     parsePageSection(section: string): { ru: string; en: string } {
-        const lines = section.split('\n');
-        const ruLines: string[] = [];
-        const enLines: string[] = [];
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-
-            // Overlay-блок: %% {...} %%
-            if (trimmed.startsWith('%%') && trimmed.endsWith('%%')) {
-                const jsonStr = trimmed.slice(2, -2).trim();
-                try {
-                    const obj = JSON.parse(jsonStr);
-                    if (obj.ot && typeof obj.ot === 'string') {
-                        enLines.push(obj.ot);
-                    }
-                } catch {
-                    // Не JSON — пропускаем
-                }
-                continue;
-            }
-
-            // Викилинк на страницу PDF — пропускаем
-            if (trimmed.startsWith('[[') && trimmed.endsWith(']]')) continue;
-
-            // Обычный переведённый текст (русский)
-            ruLines.push(trimmed);
-        }
-
-        return {
-            ru: ruLines.join('\n').trim(),
-            en: enLines.join('\n').trim(),
-        };
+        return searchablePageText(section);
     }
 
     /**
@@ -1524,7 +1495,7 @@ export class BodyConfirmer {
                 translationFile,
                 pagesToFetch,
                 pdfFile,
-                undefined,  // libraryHeading
+                hit.heading,
                 false,      // skipSemantic
              execution));
         } catch (e) {
@@ -1547,16 +1518,16 @@ export class BodyConfirmer {
         // Проверка — тем же механизмом, что и скоринг страниц
         // (checkConceptsCoverage: word-boundary + стем), только по заголовку.
         const mainConceptsArr = concepts.filter(isMainConcept);
-        let headingHasMain = true; // дефолт — консервативно, схема additional-приоритета
-        if (mainConceptsArr.length > 0 && hit.heading) {
-            const headingCov = checkConceptsCoverage(hit.heading, mainConceptsArr);
-            headingHasMain = (headingCov?.matchedConcepts ?? 0) > 0;
-        }
+        const headingHasMain = mainConceptsArr.length === 0 || hasOriginalMainHeading(hit.heading ?? '', concepts);
 
         // Страница с максимумом покрытия концептов.
         const best = this.findBestPage(pageTexts, concepts, headingHasMain);
         if (!best || best.matchedConcepts === 0) {
             // Текст найден, но концептов нет — bodyBoost остаётся 1.0.
+            DebugLogger.lib?.debug?.('BodyConfirmer: no eligible original-query body evidence', {
+                heading: hit.heading, headingHasMain, checkedPages: [...pageTexts.keys()],
+                requiredMain: mainConceptsArr.map(c => c.source),
+            });
             return base;
         }
 
@@ -1581,6 +1552,7 @@ export class BodyConfirmer {
             pdfPage: hit.pdfPage,
             bestPage: best.page,
             matchedConcepts: best.matchedConcepts,
+            matchedOriginalConcepts: best.matchedConceptList.map(c => c.source),
             totalConcepts,
             weightedCoverage: coverage.toFixed(3), // фактическая база буста
             bodyBoost: bodyBoost.toFixed(3),
@@ -1658,7 +1630,8 @@ export class BodyConfirmer {
         let best: { page: number; text: string; matchedConcepts: number; matchedConceptList: Concept[]; finalScore: number } | null = null;
 
         for (const [pageNum, text] of pageTexts) {
-            if (!text || typeof text !== 'string') continue;
+            if (!text || typeof text !== 'string' || text.includes(UNCERTAIN_SECTION_NOTICE)
+                || isLikelyReferences(text)) continue;
 
             // Понижение индексных страниц (оглавлений).
             const lines = text.split('\n').filter(l => l.trim().length > 0);
@@ -1674,6 +1647,10 @@ export class BodyConfirmer {
 
             const coverage = checkConceptsCoverage(text, concepts);
             const matchedConcepts = coverage.matchedConcepts;
+            // Intent-only matches cannot promote an unrelated chapter. The complete
+            // original main phrase must occur in its heading or on this page.
+            if (!headingHasMain && concepts.some((c, i) => isMainConcept(c) && !coverage.perConcept[i])) continue;
+            if (isLikelyIndex || matchedConcepts === 0) continue;
 
             // Разделяем концепты на main/additional для приоритизации.
             let mainMatched = 0;

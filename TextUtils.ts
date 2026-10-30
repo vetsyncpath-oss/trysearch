@@ -1652,7 +1652,7 @@ export function matchTopicLineForPass(
     if (!lineLower || !keys) return -1;
     // 0: полная main-фраза.
     for (const words of keys.mainPhrases) {
-        if (words.every(w => wbContainsStem(lineLower, w))) return 0;
+        if (wbContainsStem(lineLower, words.join(' '))) return 0;
     }
     const lineMain = keys.mainTerms.some(t => mapStemContains(lineLower, t, stems));
     // 1: конъюнкция uncovered + main.
@@ -2359,7 +2359,7 @@ export function computeChapterLevel(
     const lastKnownPage = withPages[withPages.length - 1].page as number;
 
     const candidates: Array<{ level: number; med: number; coverage: number; medianOk: boolean }> = [];
-    for (let lvl = 3; lvl <= 6; lvl++) {
+    for (let lvl = 2; lvl <= 6; lvl++) {
         const sections: Array<{ from: number; to: number }> = [];
         for (let i = 0; i < withPages.length; i++) {
             if (withPages[i].level !== lvl) continue;

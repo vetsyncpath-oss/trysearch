@@ -84,7 +84,7 @@ export function mapChapterRoles(
     dfCorpus?: CorpusStatistics | null,
     classWeights?: Partial<Record<string, number>> | null,
 ): ChapterConceptRole[] {
-    const headingLow = String(chapterTitle ?? '').toLowerCase();
+    const headingLow = String(chapterTitle ?? '').replace(/\[\[[^\]]*\]\]/g, '').toLowerCase();
     const out: ChapterConceptRole[] = [];
 
     for (let i = 0; i < concepts.length; i++) {

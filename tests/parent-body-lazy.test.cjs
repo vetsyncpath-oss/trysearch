@@ -39,10 +39,10 @@ test('warm postings jump directly to original body beyond the old first-120-page
 });
 test('the rarer species drives parent body reads while the main concept remains mandatory',async()=>{
  const items=[concept('ретикулоциты','laboratory',true),concept('кролики','species')];
- const f=fixture({book:{length:700,postings:new Map([['кролики',[250]],['ретикулоциты',[600]]]),texts:{250:'Кролики',600:'Ретикулоциты'}}},
+ const f=fixture({book:{length:700,postings:new Map([['кролики',[250]],['ретикулоциты',[251]]]),texts:{250:'Кролики',251:'Ретикулоциты'}}},
   {stats:{df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100}});
  const c=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([c],items,f.qs),[c]);
- assert.deepEqual(f.reads.map(r=>r.pages),[[250],[600]]);assert.deepEqual(c.originalBodyEvidence.perConcept,[true,true]);
+ assert.deepEqual(f.reads.map(r=>r.pages),[[250],[251]]);assert.deepEqual(c.originalBodyEvidence.perConcept,[true,true]);
  assert.equal(f.availableReads.length,0);
 });
 test('phrase co-occurrence and acronym substrings in postings cannot become body proof',async()=>{
@@ -58,11 +58,13 @@ test('empty postings trigger bounded backfill and partial coverage is not negati
  c=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([c],[main],f.qs),[c]);
  assert.deepEqual(f.reads.map(r=>r.pages),[pages(8),pages(8).map(p=>p+8)]);
 });
-test('an indexed main cannot bypass an unindexed additional body requirement',async()=>{
+test('an indexed main cannot borrow an unindexed intent from a distant page',async()=>{
  const morphology=concept('морфология','subsubject');
  const f=fixture({book:{length:300,postings:retentionPostings(250),texts:{250:'urinary retention',12:'Морфология поражения'}}});
- const c=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([c],[main,morphology],f.qs),[c]);
- assert.deepEqual(f.reads[0].pages,[250]);assert.deepEqual(c.originalBodyEvidence.perConcept,[true,true]);
+ const c=candidate('book');assert.equal(await f.ext.verifyParentBodies([c],[main,morphology],f.qs),null);
+ assert.deepEqual(f.reads[0].pages,[250]);assert.notDeepEqual(c.originalBodyEvidence.perConcept,[true,true]);
+ const colocated=fixture({book:{length:300,postings:retentionPostings(250),texts:{250:'Urinary retention. Морфология поражения.'}}});
+ assert.equal((await colocated.ext.verifyParentBodies([candidate('book')],[main,morphology],colocated.qs)).length,1);
 });
 test('page budget exhaustion is partial; only a fully checked translated chapter proves absence',async()=>{
  const f=fixture({long:{length:250},short:{length:10}}),a=candidate('long'),b=candidate('short');

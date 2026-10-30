@@ -1,5 +1,6 @@
 import { checkConceptsCoverage, extractBestSnippet, type Concept } from '../TextUtils';
 import { isLikelyIndexPage, isLikelyReferences } from './BodySearchScoring';
+import { UNCERTAIN_SECTION_NOTICE } from '../pdf/PdfDocumentModel';
 
 export interface OriginalBodyEvidence {
     status: 'confirmed' | 'not-found' | 'partial' | 'unavailable';
@@ -17,9 +18,11 @@ export class OriginalBodyVerifier {
     private perConcept: boolean[];
     private pages: OriginalBodyEvidence['pages'] = [];
     private loaded = 0;
+    private rows = new Map<number, { mask: boolean[]; snippet: string }>();
 
     constructor(private concepts: Concept[], private required: readonly number[],
-        private from: number, private to: number, private excludeReferences = true) {
+        private from: number, private to: number, private excludeReferences = true,
+        private windowPages?: number) {
         this.perConcept = concepts.map(() => false);
     }
 
@@ -33,13 +36,40 @@ export class OriginalBodyVerifier {
     addPage(page: number, text: string | undefined): void {
         if (page < this.from || page > this.to || this.attempted.has(page)) return;
         this.attempted.add(page);
-        if (!text?.trim()) return;
+        if (!text?.trim() || text.includes(UNCERTAIN_SECTION_NOTICE)) return;
         this.loaded++;
         if (isLikelyIndexPage(text) || (this.excludeReferences && isLikelyReferences(text))) return;
         const coverage = checkConceptsCoverage(text, this.concepts);
+        if (this.windowPages !== undefined) {
+            this.rows.set(page, { mask: coverage.perConcept, snippet: extractBestSnippet(text, this.concepts, 800) });
+            this.selectWindow();
+            return;
+        }
         const addsEvidence = this.required.some(i => coverage.perConcept[i] && !this.perConcept[i]);
         coverage.perConcept.forEach((present, i) => { this.perConcept[i] ||= present; });
         if (addsEvidence) this.pages.push({ page, snippet: extractBestSnippet(text, this.concepts, 800) });
+    }
+
+    /** Only readable consecutive pages may jointly establish a bounded query match. */
+    private selectWindow(): void {
+        const pages = [...this.rows.keys()].sort((a, b) => a - b);
+        let best: { pages: number[]; mask: boolean[]; hard: number; count: number } | undefined;
+        for (const start of pages) {
+            const selected: number[] = [], mask = this.concepts.map(() => false);
+            for (let page = start; page < start + this.windowPages! && this.rows.has(page); page++) {
+                selected.push(page);
+                this.rows.get(page)!.mask.forEach((yes, i) => { mask[i] ||= yes; });
+                const hard = this.required.filter(i => mask[i]).length, count = mask.filter(Boolean).length;
+                if (!best || hard > best.hard || (hard === best.hard && (count > best.count
+                    || (count === best.count && selected.length < best.pages.length)))) {
+                    best = { pages: [...selected], mask: [...mask], hard, count };
+                }
+            }
+        }
+        if (!best) return;
+        this.perConcept = best.mask;
+        this.pages = best.pages.filter(page => this.rows.get(page)!.mask.some(Boolean))
+            .map(page => ({ page, snippet: this.rows.get(page)!.snippet }));
     }
 
     evidence(complete: boolean): OriginalBodyEvidence {
