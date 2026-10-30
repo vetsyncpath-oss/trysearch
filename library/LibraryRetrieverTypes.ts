@@ -56,6 +56,7 @@ export interface LibraryHit {
 }
 
 export interface LibraryBundle {
+    queryCoverage?: import('./ChapterQuerySearch').ChapterQueryCoverage;
     note: TFile | null;
     hits: LibraryHit[];
     source: 'library' | 'none';

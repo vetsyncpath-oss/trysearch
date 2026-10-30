@@ -1,3 +1,4 @@
+import { selectChapterPages, verifiedChapterScope, type VerifiedChapterScope } from './ChapterQuerySearch';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
@@ -655,9 +656,7 @@ export class LibraryDeepSearch {
                 state.chapterPages = [state.from];
 
                 // [PR-21] Try to find additional word on next pages.
-                const additionalTerms = state.concepts
-                    ?.filter(c => !c.isMain)
-                    .flatMap(c => c.terms) ?? [];
+                const additionalTerms = state.concepts?.flatMap(c => c.terms) ?? [];
 
                 if (additionalTerms.length > 0 && state.transFile && state.pdfFile) {
                     const maxScan = 5; // max 5 pages forward
@@ -1217,9 +1216,7 @@ export class LibraryDeepSearch {
                 let pagesToLoad: number[] = [state.from]; // First page — always
 
                 // Find top-1 page with additional word
-                const additionalTerms = state.concepts
-                    ?.filter(c => !c.isMain)
-                    .flatMap(c => c.terms) ?? [];
+                const additionalTerms = state.concepts?.flatMap(c => c.terms) ?? [];
 
                 // [Phase 4.7 / B-SEC FIX] Respect enableSecondaryWordSearch setting.
                 // If false (user disabled) — skip findBestPagesForTerms, load only first page.
@@ -1236,12 +1233,16 @@ export class LibraryDeepSearch {
                     const searchPages = state.chapterPages.length === 1
                         ? [...state.chapterPages, state.from + 1]
                         : state.chapterPages;
-                    const bestPages = await awaitSearch(qs.execution, () => this.findBestPagesForTerms(
+                    const bestPages = await awaitSearch(qs.execution, async () => this.findBestPagesForTerms(
                         state.transFile!,
                         searchPages,
                         additionalTerms,
                         state.pdfFile!,
-                        libraryHeading, qs.execution,
+                        libraryHeading, qs.execution, state.concepts,
+                        await verifiedChapterScope(this.host, {
+                            outlinePath: state.best?.filePath ?? '', heading: libraryHeading,
+                            chapterFrom: state.from, pdfLinktext: state.pdfFile!.path,
+                        }),
                     ));
                     // Spec A2: up to 3 pages, excluding first page (already in pagesToLoad)
                     let additionalPages = bestPages.filter(p => p !== state.from);
@@ -1665,6 +1666,8 @@ export class LibraryDeepSearch {
         pdfFile: TFile,
         heading: string,
         execution?: import('./SearchExecution').SearchExecution,
+        concepts?: Concept[],
+        scope?: VerifiedChapterScope,
     ): Promise<number[]> {
         execution?.check();
         // [REGRESSION-3 FIX] Restored v13 behavior: PDF text scan is the PRIMARY and
@@ -1701,6 +1704,10 @@ export class LibraryDeepSearch {
                 pages: chapterPages.length,
             });
             return [];
+        }
+
+        if (concepts?.length) {
+            return selectChapterPages(pageTextMap, chapterPages, concepts, heading, scope).coverage.evidencePages;
         }
 
         for (const page of chapterPages) {

@@ -1416,6 +1416,26 @@ export async function buildConcepts(
     const anchorRanks = normalizeAnchorConcepts(
         concepts, structure, echoClasses, opts?.roleTelemetry?.anchor);
 
+    // Keep unknown adjective+noun phrases intact instead of broadening to the noun.
+    if (structure) {
+        const tokens = structure.tokens;
+        for (let i = 0; i < tokens.length; i++) {
+            const head = tokens[i];
+            if (head.consumedByPhrase || head.role !== 'head') continue;
+            let start = i;
+            while (start > 0 && tokens[start - 1].role === 'modifier-adj'
+                && !tokens[start - 1].consumedByPhrase && tokens[start - 1].segmentIndex === head.segmentIndex) start--;
+            if (start === i) continue;
+            const concept = concepts.find(c => c.source.toLowerCase() === head.lower);
+            if (!concept) continue;
+            const phrase = tokens.slice(start, i + 1).map(t => t.lower).join(' ');
+            concept.source = phrase;
+            concept.terms = [phrase];
+            concept.synonyms = [];
+            concept.abbreviations = [];
+        }
+    }
+
     // ─── [ВОЛНА 4 / ТЕЛЕМЕТРИЯ РОЛЕЙ] main ПОСЛЕ Stage 6 (§3.4 CB-4) ────
     if (opts?.roleTelemetry) {
         try {
