@@ -49,9 +49,17 @@ const canonical = (text: string) => text.normalize('NFKC').toLowerCase()
     .replace(/<br\s*\/?\s*>/gi, ' ').replace(/[\u00ad\u200b]/g, '')
     .replace(/[^\p{L}\p{N}]+/gu, '');
 
+export const UNCERTAIN_SECTION_NOTICE = '[Границы раздела не подтверждены: ниже приведён фрагмент страницы; он может включать соседний раздел.]';
+export function uncertainSectionText(items: NormalizedItem[]): string {
+    const text = orderForReading(items.filter(it => !isRunningTitle(it))).map(it => it.text).filter(Boolean).join('\n\n').trim();
+    return text ? UNCERTAIN_SECTION_NOTICE + '\n\n' + text : '';
+}
+
+const stripTitlePrefix = (text: string) => text.replace(/^\s*(?:(?:ch(?:apter)?\.?|step|section|глава|шаг|раздел)\s+)?\d+(?:\.\d+)*(?:[.):—-])?\s+/i, '');
+
 /** Match the title identity, not generic descriptive words anywhere in a paragraph. */
 export function findSectionAnchor(items: NormalizedItem[], heading: string): NormalizedItem | null {
-    const clean = heading.replace(/\[\[[^\]]*\]\]/g, '').replace(/^#+\s*/, '').replace(/^\d+[.)]?\s+/, '').trim();
+    const clean = stripTitlePrefix(heading.replace(/\[\[[^\]]*\]\]/g, '').replace(/^#+\s*/, '').trim());
     const title = clean.split(/Trade and other names:|Functional classification:|Торговые и другие названия:/i)[0].trim();
     const queries = [title, title.replace(/\s*\([^)]*[А-Яа-яЁё][^)]*\)\s*$/u, '')].map(canonical).filter(Boolean);
     const candidates: Array<{ item: NormalizedItem; score: number }> = [];
@@ -60,7 +68,7 @@ export function findSectionAnchor(items: NormalizedItem[], heading: string): Nor
         if (item.h < .045 && /^\s*\d+\s|\s\d+\s*$/.test(item.ot || item.text)) continue;
         let score = 0;
         for (const source of [item.ot ?? '', item.text]) {
-            const value = canonical(source);
+            const value = canonical(stripTitlePrefix(source));
             for (const q of queries) {
                 if (q.length < 3 || !value.startsWith(q)) continue;
                 const ratio = q.length / Math.max(value.length, 1);
@@ -102,6 +110,17 @@ export function sliceSectionPage(items: NormalizedItem[], page: number, window: 
     const from = start ? ordered.indexOf(start) : 0, to = end ? ordered.indexOf(end) : ordered.length;
     if (to < from) return { status: 'ambiguous', items: [], reason: 'reversed-boundaries' };
     return { status: 'confirmed', items: ordered.slice(from, to) };
+}
+
+/** Extraction may recover page text, while evidence verification remains strict. */
+export function recoverSectionText(items: NormalizedItem[], page: number, window: SectionWindow): string {
+    const ordered = orderForReading(items.filter(it => !isRunningTitle(it)));
+    const start = page === window.from ? findSectionAnchor(ordered, window.heading) : null;
+    const end = page === window.end?.page ? findSectionAnchor(ordered, window.end.heading) : null;
+    const from = start ? ordered.indexOf(start) : 0;
+    const to = end ? ordered.indexOf(end) : ordered.length;
+    // Preserve every boundary that was resolved; reversed bounds remain unavailable.
+    return to < from ? '' : uncertainSectionText(ordered.slice(from, to));
 }
 
 /** Text verification uses the same bounded blocks as answer extraction. */

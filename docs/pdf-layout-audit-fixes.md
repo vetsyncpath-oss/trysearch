@@ -28,6 +28,12 @@ Validation includes the actual supplied outline titles for Prednisolone (799–8
 
 Remaining scope limits: no full Obsidian runtime or original PDF rendering is available here. Outline entries lacking an inline PDF page link cannot yet produce an automatic explicit window. Missing, ambiguous, or malformed outline boundaries remain unavailable rather than being invented. The broad page-level retrieval/aggregation route remains a candidate-discovery mechanism; it is not a block-level proof for every possible shared-page section. This patch does not replace all page-oriented retrieval contracts or add a final answer entailment checker.
 
-## Published PR scope
+## Search regression recovery
 
-The book-derived fixture and its two dependent test files remain local and are not included in this PR. Validation results above describe the local audit run; those PDF regression tests require the withheld fixture and cannot be reproduced from this PR alone. Existing repository tests remain included. Publication of book excerpts requires separate user authorization.
+The strict section extraction policy introduced a compatibility regression: four deep-search callers truncated headings to 100 characters, sometimes cutting a PDF wikilink in half. The initial candidate availability check now reads a filtered page without a heading constraint; other calls retain complete headings. Chapter/step numeric prefixes are normalized without removing numeric antigen identities.
+
+Retrieval is hybrid: confirmed section boundaries still clip precisely; unresolved boundaries retain actual filtered page text with an explicit uncertainty notice. Any boundary that did resolve is retained during recovery. Outside-range pages remain excluded and reference-only pages remain empty. Strict section evidence verification does not promote recovered page text into confirmed section evidence. Split titles currently use this recovery rather than speculative block joining.
+
+Unavailable body pages no longer insert an availability message as a source hit. The body route tries up to three candidates before returning without source text. This prevents the observed empty-text source from masquerading as grounding; the external ContextAssembler itself is not present here and cannot be integration-tested. PDF cache version is now 17; the body index schema remains 9.
+
+`pdf-search-regression.test.cjs` uses synthetic data only and covers these recovery contracts without publishing uploaded book excerpts. Earlier strict-unavailability descriptions above are superseded by this hybrid retrieval policy. Full original-book and Obsidian replay remains unavailable.

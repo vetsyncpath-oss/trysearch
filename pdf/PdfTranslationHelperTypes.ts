@@ -124,7 +124,7 @@ export type { PdfExtractionSettings };
 
 // [v8.1] Версия кеша structuredText. Увеличивать при ЛЮБОМ изменении алгоритма extraction.
 // См. подробный changelog в PdfTranslationHelper.ts.
-export const PDF_CACHE_VERSION = 16;
+export const PDF_CACHE_VERSION = 17;
 
 // [P0-FIX-25/26] Section markers — стандартные подразделы в справочниках
 // (Показания, Дозировка, Противопоказания, и т.д.).

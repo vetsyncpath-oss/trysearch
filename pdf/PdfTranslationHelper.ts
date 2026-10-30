@@ -1,4 +1,4 @@
-import { findSectionAnchor, sliceSectionPage, SectionWindow } from './PdfDocumentModel';
+import { findSectionAnchor, sliceSectionPage, SectionWindow, uncertainSectionText, recoverSectionText } from './PdfDocumentModel';
 import { extractPdfWikilink } from '../TextUtils';
 import { awaitSearch, isSearchCancelled } from '../library/SearchExecution';
 import type { SearchExecution } from '../library/SearchExecution';
@@ -564,7 +564,9 @@ export class PdfTranslationHelper {
                     if (window) {
                         const { items } = this.buildNormalizedItems(overlays, chromeIndex);
                         const fragment = sliceSectionPage(items, page, window);
-                        text = fragment.status === 'confirmed' ? fragment.items.map(it => it.text).join('\n\n') : '';
+                        text = fragment.status === 'confirmed' ? fragment.items.map(it => it.text).join('\n\n')
+                            : fragment.status === 'ambiguous' ? recoverSectionText(items, page, window) : '';
+                        if (fragment.status === 'ambiguous') this.logDebug('section boundary unresolved; using page excerpt', { page, reason: fragment.reason });
                     } else {
                         text = this.extractTextFromOverlays(overlays, libraryHeading, chromeIndex, skipSemantic);
                     }
@@ -898,7 +900,7 @@ export class PdfTranslationHelper {
                 return semanticText;
             }
 
-            if (libraryHeading && !skipSemantic) return '';
+            if (libraryHeading && !skipSemantic) return uncertainSectionText(items);
 
             // 2. Определение таблицы + поиск заголовков колонок.
             if (s.tableDetectionEnabled) {

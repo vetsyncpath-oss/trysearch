@@ -330,11 +330,11 @@ export class LibraryDeepSearch {
                         // Now: skip candidate, try next one.
                         const testPageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                             transFileCheck, candidateLink.page, pdfFileCheck,
-                            c.heading?.slice(0, 100),
-                         undefined, qs.execution));
+                            undefined,
+                         true, qs.execution));
                         if (!testPageText || !testPageText.trim()) {
                             skipLog.push({ heading: c.heading.slice(0, 50), reason: 'page-text-empty', page: candidateLink.page });
-                            debug.warn('deepFindPdfLink: candidate skipped — page text empty (incomplete translation)', {
+                            debug.warn('deepFindPdfLink: candidate skipped — page has no readable non-reference text', {
                                 heading: c.heading.slice(0, 50),
                                 page: candidateLink.page,
                                 pdfPath: pdfFileCheck.path,
@@ -348,8 +348,9 @@ export class LibraryDeepSearch {
                         state.best = c;
                         state.pdfFile = pdfFileCheck;
                         state.transFile = transFileCheck;
-                        // [Phase 2 / v24] Cache pageText for deepExtractPage to avoid redundant load.
-                        state.pageText = testPageText;
+                        // Availability is page-scoped; only section extraction may populate source text.
+                        state.pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
+                            transFileCheck, candidateLink.page, pdfFileCheck, c.heading, false, qs.execution));
                         state.pageToReturn = candidateLink.page;
                         state.actualPagesReturned = [candidateLink.page];
                         triedCandidates.add(c);
@@ -667,7 +668,7 @@ export class LibraryDeepSearch {
                         try {
                             const pageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                                 state.transFile, p, state.pdfFile,
-                                state.best?.heading?.slice(0, 100),
+                                state.best?.heading,
                              undefined, qs.execution));
                             if (!pageText || !pageText.trim()) break;
 
@@ -740,7 +741,7 @@ export class LibraryDeepSearch {
                 try {
                     const directText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                         state.transFile, state.from, state.pdfFile,
-                        state.best?.heading?.slice(0, 100),
+                        state.best?.heading,
                      undefined, qs.execution));
                     if (directText && directText.trim().length > 0) {
                         debug.info('deep: direct page load succeeded', {
@@ -754,7 +755,7 @@ export class LibraryDeepSearch {
                         if (state.to > state.from) {
                             const nextText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
                                 state.transFile, state.from + 1, state.pdfFile,
-                                state.best?.heading?.slice(0, 100),
+                                state.best?.heading,
                              undefined, qs.execution));
                             if (nextText && nextText.trim().length > 0) {
                                 state.pageText += '\n\n--- стр. ' + (state.from + 1) + ' ---\n' + nextText;
