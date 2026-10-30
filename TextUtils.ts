@@ -1652,7 +1652,7 @@ export function matchTopicLineForPass(
     if (!lineLower || !keys) return -1;
     // 0: полная main-фраза.
     for (const words of keys.mainPhrases) {
-        if (words.every(w => wbContainsStem(lineLower, w))) return 0;
+        if (wbContainsStem(lineLower, words.join(' '))) return 0;
     }
     const lineMain = keys.mainTerms.some(t => mapStemContains(lineLower, t, stems));
     // 1: конъюнкция uncovered + main.

@@ -1,5 +1,6 @@
 import { selectChapterPages, verifiedChapterScope, type VerifiedChapterScope } from './ChapterQuerySearch';
 import { awaitSearch } from './SearchExecution';
+import { hasOriginalMainHeading, originalQueryPriority } from './SearchEvidence';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
 //  5-шаговый конвейер (score → find link → body confirm → resolve
@@ -156,6 +157,15 @@ export class LibraryDeepSearch {
         // Step 2.5: Body confirmation for top-3 candidates.
         await awaitSearch(qs.execution, () => this.deepBodyConfirmation(state, qs));
 
+        if (concepts.some(c => c.isMain === true) && state.best
+            && !hasOriginalMainHeading(state.best.heading, concepts) && !state.bodySnippet) {
+            debug.info('deep: original main unconfirmed; continuing body fallback', {
+                heading: state.best.heading, main: concepts.filter(c => c.isMain === true).map(c => c.source),
+            });
+            return await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(
+                concepts, opts, bundle, scoreTokens, 'deep-original-main-unconfirmed', qs)) ?? bundle;
+        }
+
         // Steps 3+4: Resolve PDF + chapter range + build shelf.
         const step34Result = await awaitSearch(qs.execution, () => this.deepResolveChapterAndShelf(state, qs));
         if (step34Result) return step34Result;  // early return (fallback / switch book)
@@ -236,7 +246,7 @@ export class LibraryDeepSearch {
             }
             return { c, s };
         });
-        state.scored.sort((a, b) => b.s - a.s);
+        state.scored.sort((a, b) => originalQueryPriority(b.c, concepts) - originalQueryPriority(a.c, concepts) || b.s - a.s);
 
         // [FIX-2.3] Debug log for concept-level alias boost.
         if (concepts && concepts.length > 0 && state.scored[0]) {
@@ -482,13 +492,17 @@ export class LibraryDeepSearch {
         const reranked = confirmed.map((hit, i) => ({
             hit, originalScore: resolvedWithScore[i].originalScore,
             finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
+            originalPriority: originalQueryPriority(candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading)
+                ?? { heading: hit.heading ?? '' }, concepts),
         }));
-        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
+        reranked.sort((a, b) => b.originalPriority - a.originalPriority
+            || Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
             topAfter: reranked[0]?.hit.heading.slice(0, 50),
             bodyBoost: reranked[0]?.hit.bodyBoost.toFixed(2),
+            originalPriority: reranked[0]?.originalPriority,
         });
 
         // Concentration changes numerical scoring, never whether body evidence matters.
@@ -514,7 +528,7 @@ export class LibraryDeepSearch {
                 withBodyMatch.hit.filePath !== state.best!.filePath
                 || withBodyMatch.hit.heading !== state.best!.heading
             )) {
-                debug.info('deep: swapping top candidate — original has no translation, alternative has body match', {
+                debug.info('deep: swapping top candidate — original has no confirmed body match', {
                     originalHeading: state.best!.heading.slice(0, 50),
                     originalBoost: currentBestBoost.toFixed(2),
                     newHeading: withBodyMatch.hit.heading.slice(0, 50),
@@ -1230,9 +1244,7 @@ export class LibraryDeepSearch {
                     // страницу вперёд. Если heading на стр. 19, next heading на стр. 20
                     // → chapterPageRange даёт [19] (1-страничная глава). Но дозировка
                     // может быть на стр. 20 — расширяем search на [19, 20].
-                    const searchPages = state.chapterPages.length === 1
-                        ? [...state.chapterPages, state.from + 1]
-                        : state.chapterPages;
+                    const searchPages = state.chapterPages;
                     const bestPages = await awaitSearch(qs.execution, async () => this.findBestPagesForTerms(
                         state.transFile!,
                         searchPages,

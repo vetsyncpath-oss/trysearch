@@ -19,6 +19,11 @@ export interface ChapterQueryResult {
     coverage: ChapterQueryCoverage;
 }
 export interface VerifiedChapterScope { from: number; to: number }
+/** A phrase is one concept. A topic plus a navigation intent is not a conjunction. */
+export function chapterEvidenceWindow(concepts: readonly Concept[]): number {
+    const constraints = concepts.filter(c => !['subsubject', 'intent'].includes(String(c.class)));
+    return new Set(constraints.map(c => c.source.toLowerCase().trim())).size >= 2 ? 3 : 1;
+}
 const present = (text: string, c: Concept) => c.terms.some(t =>
     t.length >= 3 && searchAliasCount(text, t, c.abbreviations ?? [], 1) > 0);
 
@@ -45,7 +50,8 @@ export function selectChapterPages(
     scope?: VerifiedChapterScope, tieScore: (page: number, text: string) => number = () => 0,
 ): ChapterQueryResult {
     const roles = mapChapterRoles(concepts, heading);
-    const ordered = [...new Set(pages)].sort((a,b) => a-b);
+    const ordered = [...new Set(pages)].filter(p => !scope || (p >= scope.from && p <= scope.to)).sort((a,b) => a-b);
+    const windowPages = chapterEvidenceWindow(concepts);
     const rows = ordered.filter(p => texts.get(p)?.trim()).map(page => {
         const text = texts.get(page)!;
         const evidence = evidenceText(text.replace(UNCERTAIN_SECTION_NOTICE, ''), concepts);
@@ -56,7 +62,7 @@ export function selectChapterPages(
     const candidates: Array<{ rows: typeof rows; mask: boolean[]; hard: boolean; count: number; score: number }> = [];
     for (let i=0;i<rows.length;i++) {
         const group: typeof rows = [];
-        for (let j=i;j<Math.min(rows.length,i+3);j++) {
+        for (let j=i;j<Math.min(rows.length,i+windowPages);j++) {
             if (j>i && (!rows[j].verified || !rows[j-1].verified || rows[j].page !== rows[j-1].page+1)) break;
             group.push(rows[j]);
             const mask=concepts.map((_,k)=>group.some(r=>r.mask[k]));

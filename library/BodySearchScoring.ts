@@ -272,6 +272,8 @@ export function isLikelyIndexPage(text: string): boolean {
 export function isLikelyReferences(pageText: string): boolean {
     const text = String(pageText ?? '');
     if (!text) return false;
+    // Short bibliographies need not contain eight years to be recognizable.
+    if (/^\s*(?:references|bibliography|литература|список литературы|библиография)\s*:?\s*(?:\n|$)/i.test(text)) return true;
     const years = text.match(/\b(?:19|20)\d{2}\b/g);
     if (!years || years.length < 8) return false;
     return (years.length * 1000) / text.length >= 3;
