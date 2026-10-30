@@ -675,7 +675,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         // при превышении капа вылетает САМОЕ СТАРОЕ (первый ключ).
         // mtime-self-heal работает по обращению и после эвикции (запись
         // просто пересчитается при следующем обращении).
-        if (this.kindCache.size > KIND_CACHE_MAX) {
+        if (this.kindCache.size > LibraryRetriever.KIND_CACHE_MAX) {
             const oldest = this.kindCache.keys().next().value;
             if (oldest !== undefined && oldest !== filePath) this.kindCache.delete(oldest);
         }
@@ -683,7 +683,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         // очистки вовсе (grep clear/delete = 0) — тяжёлый режим (много PDF)
         // растил память без предела на длинных сессиях. Значения — число
         // страниц (малые), но число ключей монотонно; кап достаточно щедрый.
-        if (this.pdfBinaryPageCache.size > PDF_BINARY_PAGE_CACHE_MAX) {
+        if (this.pdfBinaryPageCache.size > LibraryRetriever.PDF_BINARY_PAGE_CACHE_MAX) {
             const oldestPdf = this.pdfBinaryPageCache.keys().next().value;
             if (oldestPdf !== undefined) this.pdfBinaryPageCache.delete(oldestPdf);
         }
