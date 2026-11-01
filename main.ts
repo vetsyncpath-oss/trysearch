@@ -880,24 +880,21 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 },
             });
 
-            // [PHASE 0 / G0 — Док. 5, III.1] Верификационный каркас: golden- baseline.
-            // DEV-команда: прогоняет golden-набор (~27 запросов, 8 категорий —
-            // Документ 5, III.11) через gather() с трейсом, пишет снапшоты и
-            // отчёт в `.library-golden/` (vault root). Не меняет поведение
-            // поиска; трейс-инвариант (снапшоты с трейсом/без идентичны)
-            // проверяется самим прогоном. Ворота G0 закрываются разбором отчёта.
+            // Ten requested diagnostic queries, sequential public gather calls.
+            // Results and DebugLogger events: library/golden/run-<timestamp>/.
+            // Stable command ID preserves existing hotkeys.
             this.addCommand({
                 id: 'run-golden-baseline',
-                name: 'Librarian: Golden baseline run (dev)',
+                name: 'Librarian: Golden — 10 diagnostic queries',
                 callback: async () => {
                     if (!this.libraryRetriever) {
                         new Notice('Library retriever не инициализирован');
                         return;
                     }
-                    new Notice('⏳ Golden baseline: прогоняю набор (3 прогона + трейс-чек)…', 15000);
+                    new Notice('⏳ Golden: 10 запросов, подробные логи в library/golden…', 15000);
                     try {
                         const runner = new GoldenRunner(this);
-                        const reportPath = await runner.runBaseline(3);
+                        const reportPath = await runner.runBaseline(1);
                         console.log('[GoldenRunner] report:', reportPath);
                     } catch (e) {
                         const msg = e instanceof Error ? e.message : String(e);
