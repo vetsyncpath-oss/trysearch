@@ -1,0 +1,518 @@
+[
+  {
+    "key": "library/BodySearchCache.ts 6133 'wbContainsStem' is declared but its value is never read.",
+    "line": 71
+  },
+  {
+    "key": "library/BodySearchScoring.ts 6133 'wbCountStem' is declared but its value is never read.",
+    "line": 57
+  },
+  {
+    "key": "library/BodySearchScoring.ts 6133 'countOccurrences' is declared but its value is never read.",
+    "line": 292
+  },
+  {
+    "key": "library/LibraryAliasDictionary.ts 6133 'bestKey' is declared but its value is never read.",
+    "line": 1667
+  },
+  {
+    "key": "library/LibraryArticleSearch.ts 6196 'AltSource' is declared but never used.",
+    "line": 54
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'TranslationIndex' is declared but its value is never read.",
+    "line": 87
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'bodyMatchHeading' is declared but its value is never read.",
+    "line": 94
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'extractSectionFromOutline' is declared but its value is never read.",
+    "line": 94
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'computeMatchedTerms' is declared but its value is never read.",
+    "line": 97
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'clip' is declared but its value is never read.",
+    "line": 97
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'makeCiteWithAlias' is declared but its value is never read.",
+    "line": 97
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'headingForExtraction' is declared but its value is never read.",
+    "line": 97
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'noteName' is declared but its value is never read.",
+    "line": 97
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6196 'DeferredPassCtx' is declared but never used.",
+    "line": 99
+  },
+  {
+    "key": "library/LibraryBodyContour.ts 6133 'additionalConcepts' is declared but its value is never read.",
+    "line": 354
+  },
+  {
+    "key": "library/LibraryBodySearchScoring.ts 6133 'wbCountStem' is declared but its value is never read.",
+    "line": 36
+  },
+  {
+    "key": "library/LibraryChapterSummary.ts 6133 'debug' is declared but its value is never read.",
+    "line": 77
+  },
+  {
+    "key": "library/LibraryDeepSearch.ts 6133 'BodySearchCache' is declared but its value is never read.",
+    "line": 27
+  },
+  {
+    "key": "library/LibraryDeepSearch.ts 6133 'computeMatchedTerms' is declared but its value is never read.",
+    "line": 31
+  },
+  {
+    "key": "library/LibraryDeepSearch.ts 6133 'markTopMatches' is declared but its value is never read.",
+    "line": 31
+  },
+  {
+    "key": "library/LibraryDeepSearch.ts 6133 'noteName' is declared but its value is never read.",
+    "line": 31
+  },
+  {
+    "key": "library/LibraryDeepSearch.ts 6196 'DeferredPassCtx' is declared but never used.",
+    "line": 32
+  },
+  {
+    "key": "library/LibraryDeepSearch.ts 6133 'opts' is declared but its value is never read.",
+    "line": 188
+  },
+  {
+    "key": "library/LibraryExtendedPass.ts 6133 'wbContainsStemLoose' is declared but its value is never read.",
+    "line": 32
+  },
+  {
+    "key": "library/LibraryExtendedPass.ts 6133 'extractPdfWikilink' is declared but its value is never read.",
+    "line": 32
+  },
+  {
+    "key": "library/LibraryExtendedPass.ts 6133 'computeMatchedTerms' is declared but its value is never read.",
+    "line": 39
+  },
+  {
+    "key": "library/LibraryExtendedPass.ts 6133 'noteName' is declared but its value is never read.",
+    "line": 39
+  },
+  {
+    "key": "library/LibraryObsidianFallback.ts 6133 'App' is declared but its value is never read.",
+    "line": 16
+  },
+  {
+    "key": "library/LibraryObsidianFallback.ts 6133 'TranslationIndex' is declared but its value is never read.",
+    "line": 18
+  },
+  {
+    "key": "library/LibraryObsidianFallback.ts 6133 'noteName' is declared but its value is never read.",
+    "line": 23
+  },
+  {
+    "key": "library/LibraryObsidianFallback.ts 6196 'DeferredPassCtx' is declared but never used.",
+    "line": 25
+  },
+  {
+    "key": "library/LibraryQueryIntake.ts 6133 'App' is declared but its value is never read.",
+    "line": 19
+  },
+  {
+    "key": "library/LibraryQueryIntake.ts 6133 'BodySearchCache' is declared but its value is never read.",
+    "line": 23
+  },
+  {
+    "key": "library/LibraryQueryIntake.ts 6133 'AliasState' is declared but its value is never read.",
+    "line": 36
+  },
+  {
+    "key": "library/LibraryQueryIntake.ts 6196 'DeferredPassCtx' is declared but never used.",
+    "line": 38
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'ScoredCandidateData' is declared but its value is never read.",
+    "line": 13
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6196 'TraceFunnel' is declared but never used.",
+    "line": 73
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'wbContainsStem' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'wbContainsStemLoose' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'isVerbWord' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'textUtilsTokenize' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'checkConceptsCoverage' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'cleanHeadingForScoring' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'extractPdfWikilink' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'stripPdfWikilinks' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'normalizePdfPath' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'MIN_TERM_LEN' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'dedupeBodyShelfByChapter' is declared but its value is never read.",
+    "line": 86
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'ConceptClass' is declared but its value is never read.",
+    "line": 99
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'TagMatchResult' is declared but its value is never read.",
+    "line": 108
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'BodySearchCache' is declared but its value is never read.",
+    "line": 111
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6196 'DeferredPassCtx' is declared but never used.",
+    "line": 145
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6196 'LibraryHit' is declared but never used.",
+    "line": 151
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6196 'AltSource' is declared but never used.",
+    "line": 156
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6196 'OutlineMatch' is declared but never used.",
+    "line": 158
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6196 'ChapterMapEntry' is declared but never used.",
+    "line": 161
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'newCursorId' is declared but its value is never read.",
+    "line": 163
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'isSameCursorTarget' is declared but its value is never read.",
+    "line": 163
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'ANATOMY_INDICATORS' is declared but its value is never read.",
+    "line": 171
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'SUBSUBJECT_DOMAIN_MAP' is declared but its value is never read.",
+    "line": 172
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'ensurePdfToOutlineIndexBuiltHelper' is declared but its value is never read.",
+    "line": 178
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'parseOutlineFileHelper' is declared but its value is never read.",
+    "line": 179
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'resolveOutlineChapterDirectHelper' is declared but its value is never read.",
+    "line": 180
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'findOutlineViaLibrarySearchHelper' is declared but its value is never read.",
+    "line": 181
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'resolveOutlineFromPathsHelper' is declared but its value is never read.",
+    "line": 182
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'resolveOutlineChapterForPdfPageHelper' is declared but its value is never read.",
+    "line": 183
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'bodyMatchHeading' is declared but its value is never read.",
+    "line": 184
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'extractSectionFromOutline' is declared but its value is never read.",
+    "line": 185
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'buildHeadingChain' is declared but its value is never read.",
+    "line": 186
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'findParentSectionRangeHelper' is declared but its value is never read.",
+    "line": 187
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'extractHeadingsWithPages' is declared but its value is never read.",
+    "line": 188
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeRawChapterEvidence' is declared but its value is never read.",
+    "line": 210
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'applySoftPenalties' is declared but its value is never read.",
+    "line": 212
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'combineHeadingBlock' is declared but its value is never read.",
+    "line": 213
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'candidateOrderComparator' is declared but its value is never read.",
+    "line": 214
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'HEADING_BLOCK_CAP' is declared but its value is never read.",
+    "line": 215
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeSpeciesMismatchPenalty' is declared but its value is never read.",
+    "line": 217
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeWeightedCoverage' is declared but its value is never read.",
+    "line": 218
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeSoftFilterPenalty' is declared but its value is never read.",
+    "line": 219
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeCoveragePenalty' is declared but its value is never read.",
+    "line": 220
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeCoverageBonus' is declared but its value is never read.",
+    "line": 222
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeBodyMatchBonus' is declared but its value is never read.",
+    "line": 224
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeSubjectSubsubjectBoost' is declared but its value is never read.",
+    "line": 225
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeHeadingDiversityBonus' is declared but its value is never read.",
+    "line": 226
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeHeadingConcentrationBonus' is declared but its value is never read.",
+    "line": 230
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeMatchKindBoost' is declared but its value is never read.",
+    "line": 231
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'countParentsInHeading' is declared but its value is never read.",
+    "line": 234
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'extendedPassParentThreshold' is declared but its value is never read.",
+    "line": 235
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'countParentConceptsInText' is declared but its value is never read.",
+    "line": 239
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'extendedPassVerificationScore' is declared but its value is never read.",
+    "line": 240
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'resolveExtendedPassTrigger' is declared but its value is never read.",
+    "line": 243
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'filterNewShelfEntries' is declared but its value is never read.",
+    "line": 244
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'shelfEntryKey' is declared but its value is never read.",
+    "line": 245
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'QueryOrderUnit' is declared but its value is never read.",
+    "line": 250
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeInChapterScore' is declared but its value is never read.",
+    "line": 252
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'idfFile' is declared but its value is never read.",
+    "line": 253
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'InChapterPresenceEntry' is declared but its value is never read.",
+    "line": 254
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'hasPriorityTag' is declared but its value is never read.",
+    "line": 256
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'hasPriorityMarkerInHeading' is declared but its value is never read.",
+    "line": 257
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computePriorityTagBoost' is declared but its value is never read.",
+    "line": 258
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'resolvePriorityTagNames' is declared but its value is never read.",
+    "line": 261
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'PRIORITY_TAG_BOOST_DEFAULT' is declared but its value is never read.",
+    "line": 262
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'computeAnchorBoost' is declared but its value is never read.",
+    "line": 263
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'ScoredCandidate' is declared but its value is never read.",
+    "line": 264
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'scorePageBm25' is declared but its value is never read.",
+    "line": 279
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'finalizeShelfScores' is declared but its value is never read.",
+    "line": 283
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'resolveChapterRelevantPagesHelper' is declared but its value is never read.",
+    "line": 298
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'chapterPageRangeHelper' is declared but its value is never read.",
+    "line": 299
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'checkNextChapterStartHelper' is declared but its value is never read.",
+    "line": 300
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'HEADING_WEIGHT' is declared but its value is never read.",
+    "line": 409
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'BODY_WEIGHT' is declared but its value is never read.",
+    "line": 410
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'KIND_CACHE_MAX' is declared but its value is never read.",
+    "line": 631
+  },
+  {
+    "key": "library/LibraryRetriever.ts 6133 'PDF_BINARY_PAGE_CACHE_MAX' is declared but its value is never read.",
+    "line": 632
+  },
+  {
+    "key": "library/LibraryUIController.ts 6133 'AIChatMessage' is declared but its value is never read.",
+    "line": 20
+  },
+  {
+    "key": "library/LibraryUIController.ts 6133 'renderLibraryFooter' is declared but its value is never read.",
+    "line": 123
+  },
+  {
+    "key": "library/LibraryUIController.ts 6133 'desc' is declared but its value is never read.",
+    "line": 961
+  },
+  {
+    "key": "library/SearchTrace.ts 6133 'bundleData' is declared but its value is never read.",
+    "line": 343
+  },
+  {
+    "key": "main.ts 6133 'App' is declared but its value is never read.",
+    "line": 2
+  },
+  {
+    "key": "main.ts 6133 'DEFAULT_SETTINGS' is declared but its value is never read.",
+    "line": 15
+  },
+  {
+    "key": "main.ts 6133 'isKnownProvider' is declared but its value is never read.",
+    "line": 35
+  },
+  {
+    "key": "main.ts 6133 'getSafeLibraryPageChars' is declared but its value is never read.",
+    "line": 35
+  },
+  {
+    "key": "main.ts 6133 'normalizeEnrichPresetConfig' is declared but its value is never read.",
+    "line": 88
+  },
+  {
+    "key": "main.ts 6196 'PromptExecutionContext' is declared but never used.",
+    "line": 93
+  },
+  {
+    "key": "main.ts 6133 'buildOutputContent' is declared but its value is never read.",
+    "line": 2427
+  },
+  {
+    "key": "main.ts 6133 'processWithImagePicker' is declared but its value is never read.",
+    "line": 2437
+  },
+  {
+    "key": "pdf/PdfSemanticBlock.ts 6133 'extractHeadingKeywords' is declared but its value is never read.",
+    "line": 25
+  },
+  {
+    "key": "pdf/PdfTranslationHelper.ts 6133 'extractHeadingKeywords' is declared but its value is never read.",
+    "line": 93
+  },
+  {
+    "key": "pdf/PdfTranslationHelper.ts 6133 'getPageFromToolbarInput' is declared but its value is never read.",
+    "line": 98
+  },
+  {
+    "key": "pdf/PdfTranslationHelper.ts 6133 'overlayIndex' is declared but its value is never read.",
+    "line": 976
+  }
+]
