@@ -30,7 +30,7 @@ test('exact queries, incremental logs, full output and continued errors',async()
   return{hits:[],cursor:{shelf:[{heading:query,score:42,pages:[2,3]}]},trace:{query},source:'library'};
  });
  const report=await runGoldenBatch(f.plugin),summary=f.files.get(report);
- assert.equal(calls,10);assert.equal(summary.completed.length,10);assert.equal(summary.status,'completed-with-errors');assert.equal(summary.corpusChanged,false);
+ assert.equal(calls,27);assert.equal(summary.completed.length,27);assert.equal(summary.status,'completed-with-errors');assert.equal(summary.corpusChanged,false);
  const q1=f.files.get(summary.completed[0].file),q2=f.files.get(summary.completed[1].file);
  assert.equal(q1.logs[0].message,'query diagnostics');assert.deepEqual(q1.bundle.cursor.shelf[0].pages,[2,3]);
  assert.equal(q2.error.message,'fixture failure');assert.equal(q2.status,'error');assert.equal(q2.bundle,undefined);
@@ -64,4 +64,8 @@ test('trace invariant detects shelf, navigation and error changes',()=>{
  assert.notEqual(bundleSnapshotKey(a),bundleSnapshotKey({...a,error:'failure'}));
  assert.notEqual(bundleSnapshotKey(a),bundleSnapshotKey({...a,navStatus:'miss'}));
  assert.equal(bundleSnapshotKey(a),bundleSnapshotKey({...a,trace:{},ms:3}));
+});
+
+test("additional queries preserve exact spelling and order",()=>{
+ assert.deepEqual(DIAGNOSTIC_QUERIES.slice(10),["атопический дерматит диагностика", "АИГА", "разрыв мочевого пузыря", "повышение ГГТ", "понижение ГГТ", "аускультация брюшной полости", "токсоплазмоз ПЦР", "диагностическая лапаротомия", "хроническая рвота собака", "острая задержка мочи кошка", "мегаколон", "уремия", "побочные эффекты антикоагулянты", "атаксия дифференциальная диагностика", "нейтропения причины", "коллоидные растворы введение", "респираторный дистресс-синдром"]);
 });
