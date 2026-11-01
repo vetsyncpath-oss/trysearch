@@ -541,11 +541,11 @@ export function abbreviationAliases(values: readonly unknown[]): string[] {
         .map(v => foldYo(v.toLowerCase())))];
 }
 
-/** Acronyms and short aliases match complete alphanumeric tokens, never stems. */
+/** Explicit acronyms and very short aliases are exact; ordinary words allow inflections. */
 export function searchAliasCount(text: string, alias: string, abbreviations: readonly string[] = [], maxCount = 25): number {
     const needle = foldYo(alias.toLowerCase().trim());
     const exact = abbreviations.some(a => foldYo(a.toLowerCase()) === needle)
-        || /^[a-zа-я0-9]{1,4}$/.test(needle);
+        || (/^[a-zа-я0-9]{1,3}$/.test(needle) || /[0-9]/.test(needle));
     if (!exact) return wbCountStem(text.toLowerCase(), needle, maxCount);
     if (!needle || maxCount <= 0) return 0;
     const haystack = foldYo(text.toLowerCase());
@@ -565,7 +565,7 @@ export function searchAliasCount(text: string, alias: string, abbreviations: rea
 export function searchTermKey(term: string): string {
     const word = foldYo(String(term ?? '').toLowerCase().trim());
     if (/^[а-я]+$/.test(word)) return cutRuInflection(word);
-    if (/^[a-z]{6,}$/.test(word)) {
+    if (/^[a-z]{5,}$/.test(word)) {
         if (word.endsWith('es')) {
             const base = word.slice(0, -2);
             if (base.length >= 5 && /(ss|us|x|z|ch|sh)$/.test(base)) return base;
