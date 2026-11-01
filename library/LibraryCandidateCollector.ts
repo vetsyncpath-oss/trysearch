@@ -1,3 +1,4 @@
+import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
 import { countParentConceptsInText } from './LibraryScoring';
@@ -624,6 +625,13 @@ export class LibraryCandidateCollector {
             const file = this.host.app?.vault?.getAbstractFileByPath(r.filePath);
             const fm = file instanceof TFile ? this.host.app.metadataCache.getFileCache(file)?.frontmatter : null;
             if (fm) evidenceFields.push({ field: 'frontmatter', text: JSON.stringify(fm) });
+        }
+        const originalWords = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+        if (directionConflict(originalWords, heading)) {
+            DebugLogger.lib?.debug?.('candidate: rejected query contradiction', {
+                heading, reason: 'opposite-direction', query: originalWords,
+            });
+            return null;
         }
         const sourceEvidence = inspectSearchEvidence(evidenceFields, concepts);
         if (concepts.length > 0 && sourceEvidence.matches.length === 0) {
@@ -2695,6 +2703,16 @@ export class LibraryCandidateCollector {
             }
         }
 
+        // Provider claims without source evidence may trigger recovery, never become output.
+        const beforeEvidenceGate = candidates.length;
+        candidates = candidates.filter(c => !['unverified', 'related', 'abbreviation'].includes(c.queryEvidence ?? '')
+            || (c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false));
+        if (beforeEvidenceGate !== candidates.length) {
+            DebugLogger.lib?.info?.('final candidate evidence gate', {
+                before: beforeEvidenceGate, kept: candidates.length,
+                reason: 'unverified-source',
+            });
+        }
         return { candidates, fallbackBundle: null };
     }
 
