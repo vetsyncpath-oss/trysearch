@@ -560,6 +560,9 @@ export interface SnapshotKeyInput {
     hits?: unknown;
     alternativesCount?: number;
     alternatives?: unknown;
+    shelf?: unknown;
+    navStatus?: string;
+    error?: string;
 }
 
 /** Из трейса вырезается всё, что является метрикой времени или снимком
@@ -600,6 +603,9 @@ export function bundleSnapshotKey(e: SnapshotKeyInput): string {
         source: e.source,
         searchPath: e.searchPath,
         hits: e.hits,
+        shelf: e.shelf,
+        navStatus: e.navStatus,
+        error: e.error,
         alternativesCount: e.alternativesCount,
         alternatives: e.alternatives,
     };
