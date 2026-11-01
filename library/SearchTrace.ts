@@ -178,6 +178,9 @@ export interface CandidateTraceEntry {
     filePath: string;
     noteName: string;
     matchKind: string;
+    queryEvidence?: string;
+    parentCandidate?: boolean;
+    originalBodyStatus?: string;
     /** Нормализованный скор 0–100 (после :2170-2175).
      * [FIX P3-22 / OVERHAUL] Клампится в [0.01, 100] при записи: прежде
      * сюда протекали сырые канальные скоры (explosion до 155) и сентинел
@@ -435,6 +438,9 @@ export class TraceCollector {
                     filePath: String(c.filePath ?? ''),
                     noteName: String(c.noteName ?? ''),
                     matchKind: String(c.matchKind ?? ''),
+                    queryEvidence: c.queryEvidence,
+                    parentCandidate: c.parentCandidate === true,
+                    originalBodyStatus: c.originalBodyEvidence?.status,
                     // [FIX P3-22 / OVERHAUL] Кламп в инвариант шкалы + сырое
                     // значение отдельно; сентинел -1 — только для genuinely
                     // отсутствующих скоров (не для NaN/Infinity — те
