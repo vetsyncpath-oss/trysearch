@@ -1,3 +1,4 @@
+import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
@@ -1596,6 +1597,7 @@ export class LibraryExtendedPass {
         // ── Резолв outline-глав + группировка по главам ──
         interface ChapterAgg {
             outline: OutlineMatch;
+            transPath: string;
             bestType: PassKeyType;
             pages: Set<number>;
         }
@@ -1616,6 +1618,7 @@ export class LibraryExtendedPass {
                 } else {
                     chapters.set(dedupKey, {
                         outline,
+                        transPath: hit.transPath,
                         bestType: hit.keyType,
                         pages: new Set([hit.page]),
                     });
@@ -1637,7 +1640,27 @@ export class LibraryExtendedPass {
             if (qs.execution?.needsYield()) await qs.execution.yield();
 
             if (out.length >= TOPICS_PASS_MAX_CANDIDATES) break;
-            const raw = KEY_BASE[agg.bestType] + Math.min(16, (agg.pages.size - 1) * 4);
+            const proposed = [...agg.pages].sort((a, b) => a - b);
+            const required = qs.plan?.R_hard.map(p => p.idx)
+                ?? concepts.map((c, i) => isMainConcept(c) ? i : -1).filter(i => i >= 0);
+            let pages: number[] = [];
+            try {
+                const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
+                    agg.transPath, concepts, proposed[0], proposed[proposed.length - 1], qs.execution));
+                pages = confirmedTopicPages(agg.outline.heading, proposed, required, evidence);
+            } catch (error) {
+                qs.execution?.check();
+                debug?.debug?.('topics-pass: page verification unavailable', {
+                    heading: agg.outline.heading, error: String(error),
+                });
+            }
+            if (!pages.length) {
+                debug?.debug?.('topics-pass: rejected unconfirmed map candidate', {
+                    heading: agg.outline.heading, proposed, required,
+                });
+                continue;
+            }
+            const raw = KEY_BASE[agg.bestType] + Math.min(16, (pages.length - 1) * 4);
             const candidate = {
                 filePath: agg.outline.outlinePath,
                 noteName: agg.outline.bookName,
@@ -1648,14 +1671,15 @@ export class LibraryExtendedPass {
                 chapterEvidence: raw,
                 score: raw,
                 matchKind: 'heading', // строка карты = структурный заголовок секции
-                conceptCoverage: 0.5,
-                matchedConceptCount: 1,
-                headingMatchedConcepts: 1,
+                queryEvidence: 'topic',
+                conceptCoverage: required.length / Math.max(1, concepts.length),
+                matchedConceptCount: required.length,
+                headingMatchedConcepts: 0,
                 headingDiversityBonus: 1.0,
                 coveragePenalty: 1.0,
             } as Candidate;
             // [W2 page-focus] Страница хита — стартовая для deep (курсор).
-            (candidate as any).mapRescuePages = [...agg.pages].sort((a, b) => a - b);
+            (candidate as any).mapRescuePages = pages;
             // [FIX v3.2 / RARE-SUBJECT] Лучший тип ключа главы → main-coverage
             // гейт победы (topicsPassCoversMain в runQueryFallbackChain и в
             // фоновой второй ступени): key-3-only кандидаты не «выигрывают»
