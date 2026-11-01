@@ -27,7 +27,8 @@ import { findTranslationPluginFast } from '../PluginDiscovery';
 import { DebugLogger } from '../DebugLogger';
 import { extractPdfWikilink } from '../TextUtils';
 import type { LibraryHit, LibraryBundle, ShelfEntry, LibraryGatherOptions, Candidate, ChapterRange, NextChapterCheckResult } from './LibraryRetrieverTypes';
-import { candidateOrderComparator } from './LibraryScoring';
+import type { Concept } from '../concepts/ConceptBuilder';
+import { candidateOrderComparator, extractSpeciesMentioned } from './LibraryScoring';
 
 import { resolveChapterRelevantPages as resolveChapterRelevantPagesHelper, chapterPageRange as chapterPageRangeHelper, checkNextChapterStart as checkNextChapterStartHelper } from './LibraryPdfResolution';
 import type { QueryState } from './LibraryQueryState';
@@ -81,7 +82,11 @@ export class LibraryShelfAssembly {
         }
 
         const selected = topPerBook.slice(0, maxHits);
-        const unselected = topPerBook.slice(maxHits);
+        // Keep same-book competitors for extraction failure or contradictory content.
+        const winners = new Set(topPerBook);
+        const siblings = [...byBook.values()].flatMap(group => group.filter(c => !winners.has(c)));
+        siblings.sort(candidateOrderComparator);
+        const unselected = [...topPerBook.slice(maxHits), ...siblings];
 
         DebugLogger.lib.debug('phase 2 done', {
             booksCount: byBook.size, selectedCount: selected.length,
@@ -103,10 +108,19 @@ export class LibraryShelfAssembly {
         resolvePdf: boolean,
         scoreTokens: string[],
         bundle: LibraryBundle,
+        concepts: Concept[] = [],
     ): Promise<void> {
         const contentCache = new Map<string, string>();
 
-        for (const c of selected) {
+        const targetHits = selected.length;
+        const deliveredBooks = new Set<string>();
+        const rejected = new Set<Candidate>();
+        const requestedSpecies = new Set(concepts.filter(c => c.class === 'species')
+            .flatMap(c => [...extractSpeciesMentioned(c.terms.join(' '))]));
+        // Bounded refill; one delivered fragment per book remains the default.
+        for (const c of [...selected, ...unselected].slice(0, targetHits + 12)) {
+            if (bundle.hits.length >= targetHits) break;
+            if (deliveredBooks.has(c.filePath)) continue;
             let hit: LibraryHit | null = null;
 
             if (resolvePdf) {
@@ -147,10 +161,23 @@ export class LibraryShelfAssembly {
                 }
             }
 
-            if (hit) bundle.hits.push(hit);
+            if (hit && requestedSpecies.size > 0) {
+                const actual = extractSpeciesMentioned(hit.text);
+                // No inferred exclusion for text with no species, or a mixed text
+                // mentioning the requested species. Only explicit disjoint evidence.
+                if (actual.size > 0 && ![...actual].some(s => requestedSpecies.has(s))) {
+                    DebugLogger.lib?.info?.('resolved hit rejected', {
+                        heading: c.heading, filePath: c.filePath, reason: 'species-conflict',
+                        requested: [...requestedSpecies], actual: [...actual],
+                    });
+                    rejected.add(c);
+                    continue;
+                }
+            }
+            if (hit) { bundle.hits.push(hit); deliveredBooks.add(c.filePath); }
         }
 
-        for (const c of unselected.slice(0, 5)) {
+        for (const c of unselected.filter(c => !deliveredBooks.has(c.filePath) && !rejected.has(c)).slice(0, 5)) {
             const cite = c.headingRaw || c.heading;
             const why = c.chapterEvidence > 0 ? `совпало токенов: ${c.chapterEvidence}`
                 : (c.bookPrior > 0 ? `тег-оверлап ${Math.round(c.bookPrior * 100)}%` : 'кандидат');
