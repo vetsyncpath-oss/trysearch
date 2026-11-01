@@ -107,7 +107,7 @@ import { concentrationPageScore, type CdDfCorpusSnapshot } from './LibraryBodySe
 // Размер: ~+20-35% к termPages-части (стем-ключи) + ~+15-20% к topicPages
 // (pillStems). Сквозной ребилд при первом запуске — все три поля нужны
 // каждой записи (деградация без них — только легаси-семантика).
-export const BODY_SEARCH_CACHE_VERSION = 8;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
+export const BODY_SEARCH_CACHE_VERSION = 10;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
 
 /** [S2-E / Р5-3 — Спринт 2] Кап журнала заголовков исключённых REFERENCES-страниц
  * (ручная проверка владельцем на ложные срабатывания — первые за сессию). */
