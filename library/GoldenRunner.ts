@@ -1,4 +1,4 @@
-// Default command now runs the ten-query diagnostic batch (GoldenBatchRunner).
+// Default command now runs the 27-query diagnostic batch (GoldenBatchRunner).
 // The historical benchmark below remains available via runLegacyBaseline;
 // deep / weight / lattice developer commands retain their original suites.
 // ============================================================================
