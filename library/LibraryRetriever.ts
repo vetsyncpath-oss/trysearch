@@ -2073,7 +2073,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
             // [STREAMLINE-2.7] Resolve PDF + build hits + alternatives
             const tStResolvePdf = qs.trace?.mark(); // [PHASE 0 / G0]
-            await awaitSearch(qs.execution, () => this.shelfAssembly.resolvePdfAndAlternatives(selected, unselected, resolvePdf, scoreTokens, bundle));
+            await awaitSearch(qs.execution, () => this.shelfAssembly.resolvePdfAndAlternatives(selected, unselected, resolvePdf, scoreTokens, bundle, concepts));
             qs.trace?.measure('resolvePdfAndAlternatives', tStResolvePdf); // [PHASE 0 / G0]
             // [PHASE 0 / G0] финальные счётчики воронки
             qs.trace?.funnel({
