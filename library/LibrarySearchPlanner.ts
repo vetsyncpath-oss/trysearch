@@ -30,6 +30,7 @@
 //  co-occurrence candidates; exact phrase verification remains a separate stage.
 // ============================================================================
 
+import { detectIntentConcepts } from '../concepts/IntentResolver';
 import { foldYo } from '../TextUtils';
 import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 import type { Concept } from '../concepts/ConceptBuilder';
@@ -123,12 +124,18 @@ export function buildSearchPlan(
     const corpusPages = dfCorpus?.corpusPages ?? 0;
 
     // R = концепты с термами ≥ 3 символов (§10.2).
+    const hasSubject = concepts.some(c => c.isMain === true && !SOFT_CLASSES.has(String(c.class)));
+    // An explicit main subject makes detected intent a ranking preference, not
+    // a second disease. Reuse the intent resolver, including dictionary-misclassified words.
+    const isIntent = (c: Concept) => c.isMain !== true &&
+        (c.isImplicit === true || detectIntentConcepts(c.source).some(i =>
+            i.source === c.source || i.source === 'клинические признаки'));
     const R: PlannedConcept[] = [];
     for (let i = 0; i < concepts.length; i++) {
         const c = concepts[i];
         if (!c.terms.some(t => t.length >= 3)) continue;
         const { r, unindexed } = conceptR(c, dfCorpus);
-        const soft = SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD;
+        const soft = (hasSubject && isIntent(c)) || (SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD);
         R.push({ concept: c, id: searchConceptId(c), idx: i, r, unindexed, soft });
     }
 
