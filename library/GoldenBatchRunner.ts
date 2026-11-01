@@ -14,6 +14,23 @@ export const DIAGNOSTIC_QUERIES = [
     'антикоагулянты кошки терапия',
     'кодоциты анемия собаки',
     'перикардиальный выпот причины',
+    "атопический дерматит диагностика",
+    "АИГА",
+    "разрыв мочевого пузыря",
+    "повышение ГГТ",
+    "понижение ГГТ",
+    "аускультация брюшной полости",
+    "токсоплазмоз ПЦР",
+    "диагностическая лапаротомия",
+    "хроническая рвота собака",
+    "острая задержка мочи кошка",
+    "мегаколон",
+    "уремия",
+    "побочные эффекты антикоагулянты",
+    "атаксия дифференциальная диагностика",
+    "нейтропения причины",
+    "коллоидные растворы введение",
+    "респираторный дистресс-синдром",
 ] as const;
 
 const active = new WeakSet<object>();
@@ -93,7 +110,7 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): P
                 manifest.current = { run, id, query, file, startedAt };
                 await write(summaryPath, manifest);
                 await write(file, { schemaVersion: 1, status: 'running', run, id, query, startedAt, options });
-                new Notice(`Golden ${run}/${runs}: ${index + 1}/10 — ${query}`, 3000);
+                new Notice(`Golden ${run}/${runs}: ${index + 1}/${DIAGNOSTIC_QUERIES.length} — ${query}`, 3000);
                 const logs: unknown[] = [];
                 let droppedEvents = 0;
                 let logChars = 0;
