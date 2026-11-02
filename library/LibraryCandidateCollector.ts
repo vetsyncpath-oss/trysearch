@@ -2621,6 +2621,13 @@ export class LibraryCandidateCollector {
             }
         }
         const supportedCount = supportedResultCount(candidates);
+        DebugLogger.lib?.info?.('query requirement gate', {
+            candidates: candidates.length, supported: supportedCount,
+            required: searchRequirements(concepts, qs).map(r => r.source),
+            soft: qs.plan?.R_soft.map(r => r.concept.source) ?? [],
+            top: candidates.slice(0, 3).map(c => ({ heading: c.heading, status: c.retrievalQuality?.status,
+                missing: c.retrievalQuality?.missing })),
+        });
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
             candidatesCount: supportedCount,

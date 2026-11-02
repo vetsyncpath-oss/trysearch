@@ -1111,6 +1111,8 @@ export const SUBSUBJECT_DOMAIN_MAP: Map<string, string | string[]> = new Map([
  */
 export function getSubsubjectAliases(canonical: string, state?: AliasState): string[] {
     const aliases = new Set<string>([canonical.toLowerCase()]);
+    for (const alias of QUERY_BILINGUAL_ALIASES[canonical.toLowerCase()] ?? []) aliases.add(alias.toLowerCase());
+    for (const alias of state?.aliasCache?.get(canonical.toLowerCase()) ?? []) aliases.add(alias.toLowerCase());
 
     // [FIX3] Read from aliasMetadata (loaded from JSON) instead of hardcoded SUBSUBJECT_SYNONYMS.
     if (state?.aliasMetadata) {
