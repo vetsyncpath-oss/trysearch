@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, type RetrievalQuality } from './RetrievalQuality';
 // ============================================================================
 //  LibraryObsidianFallback.ts — [Э3.3 / модуль 14 карты §5.1] Аварийный
 //  obsidian-фолбэк: терминальная ветка deep-контура при отсутствии
@@ -139,32 +140,27 @@ export class LibraryObsidianFallback {
     private obsidianBuildResult(
         candidates: Array<{
             file: TFile; heading: string; matchedConcepts: number;
-            matchedTerms: string[]; score: number; excerpt: string;
+            matchedTerms: string[]; score: number; excerpt: string; retrievalQuality?: RetrievalQuality;
         }>,
         concepts: Concept[],
         bundle: LibraryBundle,
         t0: number,
+        maxHits: number = 5,
     ): LibraryBundle {
         const debug = DebugLogger.lib;
         const top1 = candidates[0];
         const maxChars = 200000;
 
-        // Build hits
-        const text = candidates.slice(0, 5).map((c, i) => {
-            const prefix = i === 0
-                ? `[Best match — ${c.matchedConcepts}/${concepts.length} концептов]\n\n`
-                : `[${c.matchedConcepts}/${concepts.length} концептов]\n\n`;
-            return prefix + c.excerpt;
-        }).join('\n\n---\n\n');
-
-        bundle.hits.push({
-            noteName: top1.file.basename,
-            filePath: top1.file.path,
-            heading: top1.heading,
-            text: text.slice(0, maxChars),
-            source: 'section',
-            tags: this.host.readTagsByPath(top1.file.path),
-        });
+        // One source per hit. Never attribute five unrelated files to top1.
+        const hitCount = Math.max(0, Math.min(5, Math.floor(maxHits)));
+        for (const candidate of candidates.slice(0, hitCount)) {
+            bundle.hits.push({
+                noteName: candidate.file.basename, filePath: candidate.file.path,
+                heading: candidate.heading, text: candidate.excerpt.slice(0, maxChars),
+                source: 'section', retrievalQuality: candidate.retrievalQuality,
+                tags: this.host.readTagsByPath(candidate.file.path),
+            });
+        }
 
         // Build shelf
         const shelf: ShelfEntry[] = candidates.map((c, i) => ({
@@ -178,10 +174,11 @@ export class LibraryObsidianFallback {
             visited: i === 0,
             isTopMatch: i < 3,
             matchedTerms: c.matchedTerms,
+            retrievalQuality: c.retrievalQuality,
             // [Волна 8 / SHELF-CONTEXT] Выдержка вокруг первого вхождения в
             // ТЕКСТЕ заметки (c.matchedTerms — термины, реально найденные в
             // содержимом, точнее scoreTokens) — в tooltip полки.
-            matchExcerpt: buildMatchContextExcerpt(c.excerpt, c.matchedTerms) || undefined,
+            matchExcerpt: c.retrievalQuality?.evidence || buildMatchContextExcerpt(c.excerpt, c.matchedTerms) || undefined,
         }));
 
         // [Э2.3 / U-4 — 2026-09-19] Obsidian-полка — та же БЕЗУСЛОВНАЯ нормализация,
@@ -193,9 +190,9 @@ export class LibraryObsidianFallback {
         // снимается в Ф6) — здесь не трогаем.
         finalizeShelfScores(shelf, 'obsidian');
 
-        // Alternatives (beyond top-5)
-        if (candidates.length > 5) {
-            bundle.alternatives = candidates.slice(5).map(c => ({
+        // Remaining sources stay available even when maxHits limits context.
+        if (candidates.length > hitCount) {
+            bundle.alternatives = candidates.slice(hitCount).map(c => ({
                 book: c.file.basename,
                 cite: c.heading,
                 why: `Obsidian Search: ${c.matchedConcepts}/${concepts.length} концептов, ${c.matchedTerms.length} терминов`,
@@ -248,9 +245,10 @@ export class LibraryObsidianFallback {
 
     private async obsidianScanMarkdownFiles(
         concepts: Concept[],
+        qs?: QueryState,
     ): Promise<Array<{
         file: TFile; heading: string; matchedConcepts: number;
-        matchedTerms: string[]; score: number; excerpt: string;
+        matchedTerms: string[]; score: number; excerpt: string; retrievalQuality?: RetrievalQuality;
     }>> {
         const debug = DebugLogger.lib;
         // [ВОЛНА 20 / ZERO-HIT CASCADE] durationMs в лог скана (раньше поля
@@ -258,11 +256,16 @@ export class LibraryObsidianFallback {
         const tScan = Date.now();
         const candidates: Array<{
             file: TFile; heading: string; matchedConcepts: number;
-            matchedTerms: string[]; score: number; excerpt: string;
+            matchedTerms: string[]; score: number; excerpt: string; retrievalQuality?: RetrievalQuality;
         }> = [];
 
+        const requirements = searchRequirements(concepts, qs);
+        const query = qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+        let rejectedLocalEvidence = 0;
         const mdFiles = this.host.app.vault.getMarkdownFiles();
         for (const file of mdFiles) {
+            qs?.execution?.check();
+            if (qs?.execution?.needsYield()) await qs.execution.yield();
             // [LR-M6 FIX] Exclude .translations.md (covered by TranslationIndex),
             // .obsidian config, Templates folder. Раньше: только .obsidian + Templates.
             if (file.path.startsWith('.obsidian') || file.path.startsWith('Templates/')) continue;
@@ -303,25 +306,23 @@ export class LibraryObsidianFallback {
                 const headingMatch = content.match(/^#{1,6}\s+(.+)$/m);
                 const heading = headingMatch?.[1] ?? file.basename;
 
-                const firstMatchIdx = matchedTerms.length > 0
-                    ? lowContent.indexOf(matchedTerms[0].toLowerCase())
-                    : 0;
-                const excerptStart = Math.max(0, firstMatchIdx - 100);
-                const excerptEnd = Math.min(content.length, firstMatchIdx + 500);
-                const excerpt = content.slice(excerptStart, excerptEnd).trim() +
-                    (content.length > excerptEnd ? '...' : '');
+                // indexOf(canonicalAlias) is -1 for an inflected match and
+                // formerly clipped the beginning of the file instead of evidence.
+                const retrievalQuality = assessRetrieval(heading, content, requirements, query);
+                if (retrievalQuality.status !== 'direct') { rejectedLocalEvidence++; continue; }
+                const excerpt = retrievalQuality.evidence || content.slice(0, 1200).trim();
 
                 candidates.push({
                     file, heading, matchedConcepts, matchedTerms,
                     score: matchedConcepts * 10 + matchedTerms.length,
-                    excerpt,
+                    excerpt, retrievalQuality,
                 });
-            } catch { /* skip file */ }
+            } catch { qs?.execution?.check(); /* skip unreadable file */ }
         }
 
         candidates.sort((a, b) => b.score - a.score);
         debug?.info?.('obsidianScanMarkdownFiles: scanned', {
-            filesScanned: mdFiles.length, candidatesFound: candidates.length,
+            filesScanned: mdFiles.length, candidatesFound: candidates.length, rejectedLocalEvidence,
             // [ВОЛНА 20 / ZERO-HIT CASCADE] латентность терминального слоя.
             durationMs: Date.now() - tScan,
         });
@@ -361,10 +362,10 @@ export class LibraryObsidianFallback {
         // [STAGE 2 FIX] Direct call to obsidianScanMarkdownFiles —
         // no global search pane, no DOM parsing, no fragile 500ms sleep.
         // [Ф1 / гигиена] allTerms больше не вычисляется/передаётся (мёртвый параметр).
-        const candidates = await this.obsidianScanMarkdownFiles(concepts);
+        const candidates = await this.obsidianScanMarkdownFiles(concepts, qs);
         if (candidates.length === 0) return bundle;
 
         // Build hits + shelf + cursor using existing helper.
-        return this.obsidianBuildResult(candidates, concepts, bundle, Date.now());
+        return this.obsidianBuildResult(candidates, concepts, bundle, Date.now(), opts.maxHits ?? this.host.DEFAULT_MAX_HITS);
     }
 }

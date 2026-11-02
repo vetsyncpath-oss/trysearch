@@ -64,7 +64,7 @@ import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions
 // ============================================================================
 
 import { App, TFile, TAbstractFile } from 'obsidian';
-import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, extractBestSnippet, passesBodyConceptFilter, passesBodyConceptFilterV2, yieldToEventLoop,} from '../TextUtils';
+import { conceptPages, searchTermKey, foldYo, cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, extractBestSnippet, passesBodyConceptFilter, passesBodyConceptFilterV2, yieldToEventLoop,} from '../TextUtils';
 import { resolvePdfFile as resolvePdfFileHelper } from './LibraryPdfResolution';
 import { DebugLogger } from '../DebugLogger';
 import { isMainConcept } from '../concepts/ConceptBuilder';
@@ -888,38 +888,20 @@ export class TranslationIndex {
         concepts: ReadonlyArray<{ terms: string[] }>,
         fileScores: Map<string, number>,
     ): void {
-        for (const concept of concepts) {
-            const matchingFiles = new Set<string>();
-            for (const term of concept.terms) {
-                const tl = term.toLowerCase();
-                if (tl.length < 3) continue;
-                // 1. Точное совпадение в fileTerms
-                for (const [filePath, fileTerms] of this.fileTermsCache) {
-                    if (fileTerms.has(tl)) {
-                        matchingFiles.add(filePath);
-                        continue;
-                    }
-                }
-                // 2. Стем-префикс для русских слов ≥6 символов
-                if (tl.length >= 6 && /[а-яё]/i.test(tl)) {
-                    const stem = tl.slice(0, -2);
-                    if (stem.length >= 4) {
-                        for (const [filePath, fileTerms] of this.fileTermsCache) {
-                            if (matchingFiles.has(filePath)) continue;
-                            for (const fileTerm of fileTerms) {
-                                // wbContainsStem вместо startsWith(stem) — без
-                                // ложных срабатываний вида «запрос»≈«запрет».
-                                if (wbContainsStem(fileTerm, tl)) {
-                                    matchingFiles.add(filePath);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+        // This cache knows file-level vocabulary, not positions. A synthetic
+        // posting page is only a recall-preserving candidate filter; phase 2
+        // still verifies phrase adjacency and all required concepts on real text.
+        const candidatePage = [1];
+        for (const [path, tokens] of this.fileTermsCache) {
+            const postings = new Map<string, number[]>();
+            for (const token of tokens) {
+                const word = foldYo(token.toLowerCase());
+                postings.set(word, candidatePage);
+                postings.set(searchTermKey(word), candidatePage);
             }
-            for (const f of matchingFiles) {
-                fileScores.set(f, (fileScores.get(f) || 0) + 1);
+            for (const concept of concepts) {
+                if (conceptPages(postings, concept.terms).length > 0)
+                    fileScores.set(path, (fileScores.get(path) ?? 0) + 1);
             }
         }
     }
