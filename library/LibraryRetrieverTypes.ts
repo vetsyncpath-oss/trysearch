@@ -82,6 +82,7 @@ export interface LibraryBundle {
         // [CUR-3] Новые статусы для ошибок навигации:
         | 'cursor-pdf-unavailable'     // плагин перевода не загружен
         | 'cursor-pdf-missing'          // PDF не найден в vault (rename/delete)
+        | 'cursor-translation-page-empty' // файл есть, текст страницы не извлечён
         | 'cursor-translation-missing'  // .translations.md отсутствует
         | 'start-of-chapter';           // [CUR-12] зарезервировано для будущего
     /**

@@ -1732,7 +1732,7 @@ export class LibraryBodyContour {
 
         const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
         if (!transFile) {
-            debug.warn('gatherBodySwitchToIndex: transFile not found');
+            debug.warn('gatherBodySwitchToIndex: transFile not found', { pdfPath: pdfFile.path, targetIndex, page: target.page });
             // [C-19 FIX] Set navStatus для UI badge.
             bundle.navStatus = 'cursor-translation-missing';
             return bundle;
@@ -1744,9 +1744,9 @@ export class LibraryBodyContour {
             transFile, target.page, pdfFile, this.host.headingForExtraction(target.heading),
          undefined, qs.execution));
         if (!pageText) {
-            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page });
+            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page, pdfPath: pdfFile.path, translationPath: transFile.path, heading: target.heading, targetIndex });
             // [C-19 FIX] Set navStatus + fallback hit (как bodyFetchPage).
-            bundle.navStatus = 'cursor-translation-missing';
+            bundle.navStatus = 'cursor-translation-page-empty';
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: target.bookName, outlinePath: target.outlinePath,
                 heading: target.heading,

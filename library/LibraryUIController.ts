@@ -1106,6 +1106,7 @@ export class LibraryUIController {
             'cursor-version-mismatch': 'Отрывок может быть нерелевантным — устаревший cursor. Переформулируйте запрос.',
             'cursor-pdf-unavailable': 'Отрывок может быть нерелевантным — плагин перевода PDF не загружен. Активируйте плагин перевода или выберите другую главу на полке (📚).',
             'cursor-pdf-missing': 'Отрывок может быть нерелевантным — PDF не найден. Попробуйте «вся глава».',
+            'cursor-translation-page-empty': 'Файл перевода найден, но текст выбранной страницы не удалось извлечь. Попробуйте другую страницу или главу.',
             'cursor-translation-missing': 'Отрывок может быть нерелевантным — перевод не найден. Попробуйте другую главу.',
         };
         const text = messages[navStatus] ?? '⚠️ Ошибка навигации по курсору';
@@ -2085,7 +2086,8 @@ export class LibraryUIController {
         return navStatus === 'cursor-version-mismatch'
             || navStatus === 'cursor-pdf-unavailable'
             || navStatus === 'cursor-pdf-missing'
-            || navStatus === 'cursor-translation-missing';
+            || navStatus === 'cursor-translation-missing'
+            || navStatus === 'cursor-translation-page-empty';
     }
 
     // [P3.0 INLINE] Старый renderStaleFooter удалён — заменён на renderStaleInline
