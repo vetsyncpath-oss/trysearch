@@ -85,3 +85,9 @@ test('golden independently opens shelf targets and persists navigation failures'
  assert.equal(summary.completed[0].navigation[0].status,'empty-or-different-target');
  assert.ok(f.files.get(summary.completed[0].navigation[0].file).bundle);
 });
+test('golden separates shelf population from direct-match coverage',()=>{
+ const {goldenQualityChecks}=mod.exports;
+ const check=goldenQualityChecks({hits:[],cursor:{shelf:Array.from({length:5},(_,i)=>({outlinePath:'book'+i,heading:'Topic',retrievalQuality:{status:i?'partial':'direct'}}))}});
+ assert.equal(check.belowTarget,false);assert.equal(check.verifiedBelowTarget,true);
+ assert.equal(check.verifiedSwitchable,1);assert.equal(check.partialSwitchable,4);assert.equal(check.candidateShortfall,0);
+});

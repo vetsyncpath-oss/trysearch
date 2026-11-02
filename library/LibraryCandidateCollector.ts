@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, freshSearchBundle } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, freshSearchBundle, isShelfAlternative } from './RetrievalQuality';
 import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
@@ -2624,7 +2624,9 @@ export class LibraryCandidateCollector {
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
             candidatesCount: supportedCount,
-            minCandidates: qs.se.unifiedExtendedPass === true ? minCandidates : 1,
+            // Blocking fallback repairs missing answers; optional shelf refill
+            // may run deferred but must not delay an already supported result.
+            minCandidates: deferredEnabled ? minCandidates : 1,
             conceptsCount: concepts.length,
             forceLibraryMode: forceLibraryMode === true,
             extendedPassTried: qs.extendedPassTried === true,
@@ -2716,7 +2718,9 @@ export class LibraryCandidateCollector {
 
         // Provider claims without source evidence may trigger recovery, never become output.
         const beforeEvidenceGate = candidates.length;
+        const shelfRequirements = searchRequirements(concepts, qs);
         candidates = candidates.filter(c => !['unverified', 'related', 'abbreviation'].includes(c.queryEvidence ?? '')
+            || isShelfAlternative(c.retrievalQuality, shelfRequirements)
             || (c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false));
         if (beforeEvidenceGate !== candidates.length) {
             DebugLogger.lib?.info?.('final candidate evidence gate', {
@@ -2724,6 +2728,7 @@ export class LibraryCandidateCollector {
                 reason: 'unverified-source',
             });
         }
+        qs.shelfCandidates = candidates.slice(0, 48);
         return { candidates, fallbackBundle: null };
     }
 

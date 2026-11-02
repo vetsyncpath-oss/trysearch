@@ -69,9 +69,13 @@ export function goldenQualityChecks(bundle: any): any {
     const shelfKeys = new Set(shelf.map((e: any) => key(e.outlinePath, e.heading)));
     const verified = new Set(shelf.filter((e: any) => e.retrievalQuality?.status === 'direct')
         .map((e: any) => key(e.outlinePath, e.heading)));
+    const partial = new Set(shelf.filter((e: any) => e.retrievalQuality?.status === 'partial')
+        .map((e: any) => key(e.outlinePath, e.heading)));
     return {
         relevance: 'unjudged', targetAlternatives: 5, hits: hits.length, shelf: shelf.length,
-        verifiedSwitchable: verified.size, belowTarget: verified.size < 5,
+        verifiedSwitchable: verified.size, verifiedBelowTarget: verified.size < 5,
+        belowTarget: verified.size + partial.size < 5,
+        partialSwitchable: partial.size, candidateShortfall: Math.max(0, 5 - verified.size - partial.size),
         firstHeading: hits[0]?.heading ?? null,
         deliveredMissingFromShelf: hits.filter((h: any) => !shelfKeys.has(key(h.filePath, h.heading)))
             .map((h: any) => ({ filePath: h.filePath, heading: h.heading })),
@@ -161,7 +165,7 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mo
                 if (droppedEvents) warnings.push('log-truncated');
                 if (JSON.stringify(settingsBefore) !== JSON.stringify(settingsAfter)) warnings.push('settings-changed');
                 const quality = goldenQualityChecks(bundle);
-                if (quality.belowTarget) warnings.push('fewer-than-five-verified-alternatives');
+                if (quality.belowTarget) warnings.push('fewer-than-five-shelf-candidates');
                 if (quality.deliveredMissingFromShelf.length) warnings.push('delivered-results-missing-from-shelf');
                 const status = error ? 'error' : !bundle?.hits?.length && !bundle?.cursor?.shelf?.length ? 'empty' : 'ok';
                 await write(file, {
@@ -196,6 +200,7 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mo
                             && h.heading === expected.heading && h.text?.trim());
                         const check = { target, file: navigationFile, expected: { path: expected.outlinePath, heading: expected.heading },
                             status: navigationError ? 'error' : matching ? 'ok' : 'empty-or-different-target',
+                            retrievalStatus: opened?.hits?.find((h: any) => h.filePath === expected.outlinePath && h.heading === expected.heading)?.retrievalQuality?.status ?? null,
                             durationMs: performance.now() - begin, error: navigationError };
                         await write(navigationFile, { schemaVersion: 2, query, ...check, bundle: opened, logs: events, droppedEvents: dropped });
                         manifest.completed[manifest.completed.length - 1].navigation.push(check);
@@ -204,7 +209,8 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mo
                 }
                 const navigation = manifest.completed[manifest.completed.length - 1].navigation;
                 quality.navigationChecked = navigation.length;
-                quality.openedVerified = navigation.filter((n: any) => n.status === 'ok').length;
+                quality.openedCandidates = navigation.filter((n: any) => n.status === 'ok').length;
+                quality.openedVerified = navigation.filter((n: any) => n.status === 'ok' && n.retrievalStatus === 'direct').length;
                 quality.navigationLimit = 5;
                 await write(file, {
                     schemaVersion: 2, run, id, query, options, startedAt,

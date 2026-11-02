@@ -35,6 +35,7 @@ import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdf
 import { TranslationIndex, BodyConfirmer } from './BodySearch';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, computeThematicBoostByKind } from './LibraryThematicTags';
+import { librarySourceFiles } from './LibrarySearchScope';
 import { buildParentRoundConcepts, isMainConcept, isLowConfidenceMainAnchor } from '../concepts/ConceptBuilder';
 import type { LibraryBundle, ShelfEntry, LibraryGatherOptions, Candidate, OutlineMatch } from './LibraryRetrieverTypes';
 import { extractSectionFromOutline, buildHeadingChain, extractHeadingsWithPages } from './LibraryOutlineIndex';
@@ -357,7 +358,7 @@ export class LibraryExtendedPass {
         // [Ф4 / E6 — Док. 5, III.5.5] restrictToFiles: domain-scoped под-пасс скан
         // заголовки ТОЛЬКО доменных книг (расширение области, не сужение: за ним
         // при пустом результате следует общий скан — вызывающий).
-        const allFiles = this.host.app.vault.getMarkdownFiles();
+        const allFiles = librarySourceFiles(this.host, qs.domains ?? []);
         const outlineFiles = allFiles.filter(f =>
             !f.path.endsWith('.translations.md') && !f.path.startsWith('Templates/')
             && (!o?.restrictToFiles || o.restrictToFiles.has(f.path))

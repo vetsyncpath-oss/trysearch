@@ -2269,7 +2269,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             result.cursor.searchRequirements = cursor.searchRequirements;
             result.cursor.originalQuery = cursor.originalQuery;
         }
-        return validateSearchBundle(result, [], {});
+        return validateSearchBundle(result, [], {}, { allowPartialHit: target?.retrievalQuality?.status === 'partial' });
     }
 
     /**
@@ -2295,7 +2295,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             result.cursor.searchRequirements = cursor.searchRequirements;
             result.cursor.originalQuery = cursor.originalQuery;
         }
-        return validateSearchBundle(result, [], {});
+        return validateSearchBundle(result, [], {}, { allowPartialHit: cursor.shelf[targetIndex]?.retrievalQuality?.status === 'partial' });
     }
 
     /** [Э3.3] Делегат → LibraryChapterSummary.gatherMultipleShelfChapters (перенос, карта §5.1); тип возврата выводится. */

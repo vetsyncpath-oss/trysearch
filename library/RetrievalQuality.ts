@@ -7,6 +7,7 @@ import type { Concept } from '../concepts/ConceptBuilder';
 import type { QueryState } from './LibraryQueryState';
 import type { LibraryBundle } from './LibraryRetrieverTypes';
 import { LIBRARY_CURSOR_VERSION } from './LibraryRetrieverTypes';
+import type { ShelfEntry } from './LibraryRetrieverTypes';
 
 export interface SearchRequirement {
     source: string;
@@ -81,15 +82,17 @@ export function assessRetrieval(
     const topicTitle = title.replace(/^\d+(?:\.\d+)*[.\s-]+/, '').split(/\.\s+(?=[A-ZА-Я])/)[0];
     const topicAligned = required.length > 0 && required.every(r => matches(topicTitle, r).strong);
     const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => [...extractSpeciesMentioned(r.terms.join(' '))]));
-    const passages = [''];
-    // Overlap preserves phrases at chunk boundaries; the bounded window prevents
-    // unrelated mentions in distant sections from satisfying a compound query.
-    for (const paragraph of body.split(/\n\s*\n/)) {
-        for (let i = 0; i < paragraph.length; i += 600) passages.push(paragraph.slice(i, i + 1200));
+    // Produce windows lazily. Once a direct passage is found, no later passage
+    // can improve its rank (topicAligned is fixed for the whole source).
+    function* passages(): Generator<string> {
+        if (!body.trim()) yield '';
+        for (const paragraph of body.split(/\n\s*\n/)) {
+            for (let i = 0; i < paragraph.length; i += 600) yield paragraph.slice(i, i + 1200);
+        }
     }
     let best: RetrievalQuality = { status: 'unverified', matched: [], missing: required.map(r => r.source),
         weak: [], topicAligned, reason: 'no-source-evidence', evidence: '' };
-    for (const passage of passages) {
+    for (const passage of passages()) {
         const source = `${title}\n${passage}`;
         const found = required.map(r => matches(source, r));
         const matched = required.filter((_, i) => found[i].strong).map(r => r.source);
@@ -108,6 +111,7 @@ export function assessRetrieval(
                 : missing.length ? 'missing-required-concepts' : 'local-source-evidence',
             evidence: passage.slice(0, 1200) };
         if (qualityRank(q) > qualityRank(best) || (qualityRank(q) === qualityRank(best) && matched.length > best.matched.length)) best = q;
+        if (q.status === 'direct') return q;
     }
     return best;
 }
@@ -115,6 +119,34 @@ export function assessRetrieval(
 export function qualityRank(q?: RetrievalQuality): number {
     if (!q) return 0;
     return q.status === 'direct' ? (q.topicAligned ? 4 : 3) : q.status === 'partial' ? 2 : q.status === 'incidental' ? 1 : 0;
+}
+
+/** A partial source may be browsed, but never silently becomes the answer.
+ * It must cover a main subject (or half the requirements when none is main),
+ * with no explicit direction/species conflict or incidental-only evidence. */
+export function isShelfAlternative(q: RetrievalQuality | undefined, requirements: readonly SearchRequirement[]): boolean {
+    if (!q || q.status !== 'partial' || q.reason !== 'missing-required-concepts' || !q.matched.length) return false;
+    const required = requirements.filter(r => !r.species);
+    const mains = required.filter(r => r.main);
+    return q.matched.length >= Math.ceil(required.length / 2)
+        && (!mains.length || mains.some(r => q.matched.includes(r.source)));
+}
+
+/** Keep direct sources first; fill only the shortfall from the best existing
+ * partial candidates. No I/O, LLM call or fabricated source is needed. */
+export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], target = 5): ShelfEntry[] {
+    const seen = new Set<string>();
+    const distinct = entries.filter(e => {
+        const key = resultKey(e.outlinePath, e.heading);
+        if (seen.has(key)) return false;
+        seen.add(key); return true;
+    });
+    const direct = distinct.filter(e => e.retrievalQuality?.status === 'direct');
+    const partial = distinct.filter(e => isShelfAlternative(e.retrievalQuality, requirements))
+        .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length || b.score - a.score)
+        .slice(0, Math.max(0, target - direct.length));
+    for (const e of partial) e.isTopMatch = false;
+    return [...direct, ...partial];
 }
 
 export function freshSearchBundle(bundle: LibraryBundle): LibraryBundle {
@@ -127,7 +159,7 @@ export function resultKey(path: string, heading: string): string {
 }
 
 /** Apply the same final gate to ordinary, body, deep and terminal output. */
-export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>): LibraryBundle {
+export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>, opts: { allowPartialHit?: boolean } = {}): LibraryBundle {
     const requirements = concepts.length ? searchRequirements(concepts, qs) : bundle.cursor?.searchRequirements ?? [];
     if (!requirements.length) return bundle;
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
@@ -135,23 +167,27 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
     bundle.hits = bundle.hits.filter(hit => {
         hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements, query);
         if (hit.retrievalQuality.status === 'direct') return true;
+        if (opts.allowPartialHit && isShelfAlternative(hit.retrievalQuality, requirements)) return true;
         rejected.push({ key: resultKey(hit.filePath, hit.heading), heading: hit.heading, ...hit.retrievalQuality });
         return false;
     });
     bundle.hits.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
     if (bundle.cursor?.shelf) {
         const current = bundle.cursor.shelf[bundle.cursor.currentIndex];
-        bundle.cursor.shelf = bundle.cursor.shelf.filter(entry => {
+        for (const entry of bundle.cursor.shelf) {
             const delivered = bundle.hits.find(h => resultKey(h.filePath, h.heading) === resultKey(entry.outlinePath, entry.heading));
             const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n')
                 ?? (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
                 ?? entry.matchExcerpt ?? '';
             entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval([...(entry.headingChain ?? []), entry.heading].join('\n'), support, requirements, query);
-            return entry.retrievalQuality.status === 'direct';
-        });
+        }
+        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
+        // Explicit navigation may target a partial source beyond the refill cap.
+        if (opts.allowPartialHit && current && isShelfAlternative(current.retrievalQuality, requirements)
+            && !bundle.cursor.shelf.includes(current)) bundle.cursor.shelf.push(current);
         const index = current ? bundle.cursor.shelf.indexOf(current) : -1;
         // Never silently point a cursor at a different chapter's text.
-        if (index >= 0) bundle.cursor.currentIndex = index;
+        if (index >= 0 && (current?.retrievalQuality?.status === 'direct' || opts.allowPartialHit)) bundle.cursor.currentIndex = index;
         else delete bundle.cursor;
     }
     bundle.source = bundle.hits.length ? 'library' : 'none';
@@ -204,16 +240,28 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
     ensureHitShelf(bundle);
     if (bundle.cursor) {
         const keys = new Set(bundle.cursor.shelf.map(e => resultKey(e.outlinePath, e.heading)));
+        const requirements = searchRequirements(concepts, qs);
         const additions = [...(extra?.cursor?.shelf ?? []), ...bundle.hits.map(h => ({
             outlinePath: h.filePath, bookName: h.noteName, heading: h.heading, headingChain: h.headingChain,
             pdfLinktext: h.pdfName, page: h.pdfPage, rawCite: h.rawCite, score: h.retrievalScore ?? 0,
             retrievalQuality: h.retrievalQuality, queryEvidence: 'topic' as const,
+            matchExcerpt: h.retrievalQuality?.evidence,
+        })), ...(qs.shelfCandidates ?? []).filter(c => c.originalBodyEvidence?.current?.() !== false).map(c => ({
+            outlinePath: c.filePath, bookName: c.noteName, heading: c.heading, headingRaw: c.headingRaw,
+            headingChain: c.headingChain, score: c.score, kind: c.kind,
+            retrievalQuality: c.retrievalQuality, originalBodyEvidence: c.originalBodyEvidence,
+            queryEvidence: c.queryEvidence, matchExcerpt: c.retrievalQuality?.evidence,
         }))];
+        additions.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
         for (const entry of additions) {
             const key = resultKey(entry.outlinePath, entry.heading);
-            if (entry.retrievalQuality?.status !== 'direct' || keys.has(key) || bundle.cursor.shelf.length >= 24) continue;
+            if ((entry.retrievalQuality?.status !== 'direct' && !isShelfAlternative(entry.retrievalQuality, requirements))
+                || keys.has(key) || bundle.cursor.shelf.length >= 24) continue;
             keys.add(key); bundle.cursor.shelf.push(entry);
         }
+        const current = bundle.cursor.shelf[bundle.cursor.currentIndex];
+        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
+        if (current) bundle.cursor.currentIndex = bundle.cursor.shelf.indexOf(current);
     }
     if (bundle.cursor) {
         bundle.cursor.searchRequirements = searchRequirements(concepts, qs);

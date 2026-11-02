@@ -432,7 +432,9 @@ export class LibraryRescueStage {
                 ...(b.cursor?.shelf ?? []).filter(e => e.retrievalQuality?.status === 'direct').map(e => resultKey(e.outlinePath, e.heading)),
             ]).size;
             const count0 = useful(bundle0);
-            const needsExpansion = coverage0 < 1 || count0 < (qs.se.extendedPassMinCandidates ?? 5);
+            // Shelf variety is filled from the candidate pool. A successful
+            // answer must not wait for another LLM/retrieval round just to reach 5.
+            const needsExpansion = bundle0.hits.length === 0 || coverage0 < 1;
             DebugLogger.lib.info('rescue decision', { coverage: coverage0, useful: count0, needsExpansion,
                 requirements: requirements.map(r => ({ source: r.source, provenance: r.provenance })) });
             if (!requirements.length || !needsExpansion) {

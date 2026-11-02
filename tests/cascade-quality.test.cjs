@@ -44,7 +44,9 @@ test('fallback cannot mutate primary output and cannot displace a precise first 
  const C=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',['filterAndFallbackCandidates'],{DebugLogger,...scoring,supportedResultCount});
  const p=new C(), primary=bundle([]), qs={se:{unifiedExtendedPass:true,extendedPassMinCandidates:5}};
  p.host={extendedPass:{runQueryFallbackChain:async(cs,opts,branch)=>{branch.hits.push(hit('Endoscopy','laparotomy'));branch.cursor={shelf:[]};return{extendedCandidates:[],bodyBundle:branch};}}};
- const candidate={queryEvidence:'topic',matchKind:'heading',heading:'Exploratory laparotomy',filePath:'surgery',score:100};
+ // An unsupported provider candidate triggers blocking recovery. A supported
+ // result now returns immediately instead of running recovery to fill the shelf.
+ const candidate={queryEvidence:'related',matchKind:'heading',heading:'Exploratory laparotomy',filePath:'surgery',score:100};
  await p.filterAndFallbackCandidates([candidate],[c('laparotomy',['laparotomy'])],{},primary,[],qs);
  assert.equal(primary.hits.length,0);assert.equal(primary.cursor,undefined);assert.equal(qs.supplementalBundle.hits.length,1);
  primary.hits.push(hit('Exploratory laparotomy','Diagnostic surgery','surgery'));

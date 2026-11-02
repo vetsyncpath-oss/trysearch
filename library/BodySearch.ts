@@ -64,6 +64,7 @@ import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions
 // ============================================================================
 
 import { App, TFile, TAbstractFile } from 'obsidian';
+import { translationScopePredicate } from './LibrarySearchScope';
 import { conceptPages, searchTermKey, foldYo, cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, extractBestSnippet, passesBodyConceptFilter, passesBodyConceptFilterV2, yieldToEventLoop,} from '../TextUtils';
 import { resolvePdfFile as resolvePdfFileHelper } from './LibraryPdfResolution';
 import { DebugLogger } from '../DebugLogger';
@@ -819,8 +820,10 @@ export class TranslationIndex {
     private async buildFileTermsForCandidates(
         concepts: ReadonlyArray<{ terms: string[] }>,
         maxFiles: number,
+        scopeFiles?: readonly string[],
+        execution?: SearchOptions['execution'],
     ): Promise<void> {
-        const allPaths = this.getAllTransPaths();
+        const allPaths = this.getAllTransPaths().filter(translationScopePredicate(scopeFiles));
         if (allPaths.length === 0) return;
         const myGen = this.fileTermsGen;
 
@@ -855,6 +858,7 @@ export class TranslationIndex {
         });
 
         for (const { p } of scored) {
+            execution?.check();
             if (myGen !== this.fileTermsGen) return; // инвалидировано в процессе
             const file = this.app.vault.getAbstractFileByPath(p);
             if (!(file instanceof TFile)) continue;
@@ -874,7 +878,7 @@ export class TranslationIndex {
                     this.fileTermsCache.set(p, allTerms);
                     this.fileHashes.set(p, hash);
                 }
-            } catch { /* skip */ }
+            } catch { execution?.check(); /* skip unreadable source */ }
             await yieldToEventLoop();
         }
     }
@@ -887,12 +891,15 @@ export class TranslationIndex {
     private scoreFilesFromTermsCache(
         concepts: ReadonlyArray<{ terms: string[] }>,
         fileScores: Map<string, number>,
+        scopeFiles?: readonly string[],
     ): void {
         // This cache knows file-level vocabulary, not positions. A synthetic
         // posting page is only a recall-preserving candidate filter; phase 2
         // still verifies phrase adjacency and all required concepts on real text.
         const candidatePage = [1];
+        const inScope = translationScopePredicate(scopeFiles);
         for (const [path, tokens] of this.fileTermsCache) {
+            if (!inScope(path)) continue;
             const postings = new Map<string, number[]>();
             for (const token of tokens) {
                 const word = foldYo(token.toLowerCase());
@@ -1067,8 +1074,8 @@ export class TranslationIndex {
                 DebugLogger.lib?.info?.('[KS-3/L0] концепты вне termPages-индекса — L1-доборка по именам', {
                     missing: l0MissingConcepts.map(c => c.terms[0]?.slice(0, 30)),
                 });
-                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, LINEAR_L1_MAX_FILES_DEFAULT));
-                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores);
+                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, LINEAR_L1_MAX_FILES_DEFAULT, opts.scopeFiles, opts.execution));
+                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores, opts.scopeFiles);
             }
         } else {
             // [KS-3 / L1] Кеш выключен/пуст: ленивая доборка словаря ТОЛЬКО по
@@ -1076,31 +1083,19 @@ export class TranslationIndex {
             // по именам — outline-хот-лист недоступен внутри движка, §5.3-п.2).
             // Прежнее поведение (eager-обход ВСЕГО корпуса первым вызовом)
             // — только L2-warm-up (scheduleLinearWarmup, ниже).
-            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT));
-            this.scoreFilesFromTermsCache(concepts, fileScores);
+            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT, opts.scopeFiles, opts.execution));
+            this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles);
         }
 
         const candidateFiles = [...fileScores.entries()]
             .filter(([_, c]) => c >= minConcepts)
             .sort((a, b) => b[1] - a[1])
-            .slice(0, maxFilesToScan)
             .map(([f]) => f);
 
         // [DOMAIN] Если передан scopeFiles — фильтруем candidateFiles.
         let scopedCandidateFiles = candidateFiles;
         if (opts.scopeFiles && opts.scopeFiles.length > 0) {
-            const scopeBasenames = opts.scopeFiles.map(p => {
-                const base = p.split('/').pop() ?? p;
-                return base.replace(/\.md$/i, '').toLowerCase();
-            });
-            scopedCandidateFiles = candidateFiles.filter(filePath => {
-                const fileBase = (filePath.split('/').pop() ?? filePath).toLowerCase();
-                const cleaned = fileBase
-                    .replace(/^pdf-/i, '')
-                    .replace(/\.translations\.md$/i, '')
-                    .replace(/\.pdf$/i, '');
-                return scopeBasenames.some(sb => cleaned.includes(sb) || sb.includes(cleaned));
-            });
+            scopedCandidateFiles = candidateFiles.filter(translationScopePredicate(opts.scopeFiles));
             // Фолбэка к НЕскоупным кандидатам НЕТ: если домен-скоуп нашёл
             // translation-файлы, но ни в одном нет терминов — возвращаем пусто
             // (не полный поиск по vault). Вызыватель (tryDomainThenBody-
@@ -1113,6 +1108,9 @@ export class TranslationIndex {
             });
         }
 
+        // Restrict to the requested domain before applying the work budget;
+        // otherwise unrelated files can occupy every slot without being read.
+        scopedCandidateFiles = scopedCandidateFiles.slice(0, maxFilesToScan);
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: phase 1 done', {
             conceptsCount: concepts.length,
             fileScoresSize: fileScores.size,

@@ -43,10 +43,10 @@ test('file-level phrase co-occurrence is only a candidate, not source proof',asy
 function fallback(contents){
  const {finalizeShelfScores}=load('library/LibraryShelfFinalizer');
  const C=methodClass('library/LibraryObsidianFallback.ts','LibraryObsidianFallback',['obsidianScanMarkdownFiles','obsidianBuildResult'],{
-  ...u,DebugLogger,TFile,finalizeShelfScores,newCursorId:()=> 'test-cursor',LIBRARY_CURSOR_VERSION:3,
+  ...u,...load('library/LibrarySearchScope'),DebugLogger,TFile,finalizeShelfScores,newCursorId:()=> 'test-cursor',LIBRARY_CURSOR_VERSION:3,
  });
  const p=new C(),files=Object.keys(contents).map(name=>new TFile(name));
- p.host={app:{vault:{getMarkdownFiles:()=>files,cachedRead:async f=>contents[f.path]}},kindCache:new Map(),readTagsByPath:()=>[]};
+ p.host={app:{vault:{getMarkdownFiles:()=>files,cachedRead:async f=>contents[f.path]}},kindCache:new Map(),readTagsByPath:()=>['данные_книги']};
  return p;
 }
 test('terminal fallback keeps a distant inflected match and rejects concepts in unrelated paragraphs',async()=>{

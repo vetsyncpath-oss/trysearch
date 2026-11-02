@@ -1720,6 +1720,9 @@ export class LibraryUIController {
         // только ближайший родитель, без полного breadcrumb). Это даёт контекст, в
         // какой секции находится глава, не раздувая tooltip.
         const tooltipParts: string[] = [];
+        if (entry.retrievalQuality?.status === 'partial') {
+            tooltipParts.push(`Частичное совпадение. Не подтверждены: ${entry.retrievalQuality.missing.join(', ')}`);
+        }
 
         // Parental section — ближайший родитель (headingChain[0]), 1 строка.
         // headingChain[length-1] = H1 (корневой, слишком общий) — не показываем.
@@ -1809,6 +1812,9 @@ export class LibraryUIController {
 
         // Heading с подсветкой matchedTerms (если есть) или searchQuery.
         const headingEl = item.createSpan({ cls: 'ai-lib-shelf-entry-heading' });
+        if (entry.retrievalQuality?.status === 'partial') {
+            item.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: ' · Частичное совпадение' });
+        }
         if (entry.matchedTerms && Array.isArray(entry.matchedTerms) && entry.matchedTerms.length > 0) {
             this.renderHighlightedHeading(headingEl, entry.heading, entry.matchedTerms);
         } else if (searchQuery) {

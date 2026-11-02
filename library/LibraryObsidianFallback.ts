@@ -1,4 +1,5 @@
 import { assessRetrieval, searchRequirements, type RetrievalQuality } from './RetrievalQuality';
+import { librarySourceFiles } from './LibrarySearchScope';
 // ============================================================================
 //  LibraryObsidianFallback.ts — [Э3.3 / модуль 14 карты §5.1] Аварийный
 //  obsidian-фолбэк: терминальная ветка deep-контура при отсутствии
@@ -262,7 +263,8 @@ export class LibraryObsidianFallback {
         const requirements = searchRequirements(concepts, qs);
         const query = qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
         let rejectedLocalEvidence = 0;
-        const mdFiles = this.host.app.vault.getMarkdownFiles();
+        const mdFiles = librarySourceFiles(this.host, qs?.domains ?? []);
+        let filesScanned = 0;
         for (const file of mdFiles) {
             qs?.execution?.check();
             if (qs?.execution?.needsYield()) await qs.execution.yield();
@@ -274,6 +276,7 @@ export class LibraryObsidianFallback {
             if (file.stat.size > 500000) continue;
 
             try {
+                filesScanned++;
                 const content = await this.host.app.vault.cachedRead(file);
                 const lowContent = content.toLowerCase();
 
@@ -317,12 +320,16 @@ export class LibraryObsidianFallback {
                     score: matchedConcepts * 10 + matchedTerms.length,
                     excerpt, retrievalQuality,
                 });
+                // Terminal recovery needs a bounded set of usable sources,
+                // not an exhaustive re-ranking of the entire library.
+                if (candidates.length >= 20) break;
             } catch { qs?.execution?.check(); /* skip unreadable file */ }
         }
 
         candidates.sort((a, b) => b.score - a.score);
         debug?.info?.('obsidianScanMarkdownFiles: scanned', {
-            filesScanned: mdFiles.length, candidatesFound: candidates.length, rejectedLocalEvidence,
+            scope: 'library', scopeFiles: mdFiles.length, filesScanned, candidatesFound: candidates.length, rejectedLocalEvidence,
+            stoppedAfterEnoughCandidates: candidates.length >= 20,
             // [ВОЛНА 20 / ZERO-HIT CASCADE] латентность терминального слоя.
             durationMs: Date.now() - tScan,
         });

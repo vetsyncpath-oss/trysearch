@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -662,7 +662,7 @@ export class LibraryBodyContour {
         // по Veterinary Surgical Oncology без перевода) больше не выполняется.
         // Применяется ТОЛЬКО при полном обходе (не в fast-path-скоупе —
         // анти-двойной-счёт III.5.6). Трейс-лог до/после — данные для ворот G4.
-        if (domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
+        if (bodyMatches.length > 0 && domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
             const domains = this.host.intake.queryDomains(qs, concepts);
             if (domains.length > 0) {
                 try {
@@ -1247,7 +1247,8 @@ export class LibraryBodyContour {
             entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '');
         }
         const pagesIn = shelf.length;
-        const dedupedShelf = dedupeBodyShelfByChapter(shelf.filter(e => !e.retrievalQuality || e.retrievalQuality.status === 'direct'));
+        const dedupedShelf = dedupeBodyShelfByChapter(opts.requirements?.length
+            ? selectShelfEntries(shelf, opts.requirements) : shelf);
         if (dedupedShelf.length !== pagesIn) {
             DebugLogger.lib?.info?.('bodyBuildShelf: chapter dedup', {
                 pagesIn,
