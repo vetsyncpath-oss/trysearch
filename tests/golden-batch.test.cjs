@@ -69,3 +69,19 @@ test('trace invariant detects shelf, navigation and error changes',()=>{
 test("additional queries preserve exact spelling and order",()=>{
  assert.deepEqual(DIAGNOSTIC_QUERIES.slice(10),["атопический дерматит диагностика", "АИГА", "разрыв мочевого пузыря", "повышение ГГТ", "понижение ГГТ", "аускультация брюшной полости", "токсоплазмоз ПЦР", "диагностическая лапаротомия", "хроническая рвота собака", "острая задержка мочи кошка", "мегаколон", "уремия", "побочные эффекты антикоагулянты", "атаксия дифференциальная диагностика", "нейтропения причины", "коллоидные растворы введение", "респираторный дистресс-синдром"]);
 });
+
+test('golden distinguishes execution success from verified alternatives and missing shelf entries',()=>{
+ const {goldenQualityChecks}=mod.exports;
+ const check=goldenQualityChecks({hits:[{filePath:'surgery',heading:'Laparotomy'}],cursor:{shelf:Array.from({length:5},()=>({outlinePath:'drug',heading:'Trazodone',retrievalQuality:{status:'incidental'}}))}});
+ assert.equal(check.relevance,'unjudged');assert.equal(check.belowTarget,true);assert.equal(check.verifiedSwitchable,0);
+ assert.equal(check.deliveredMissingFromShelf[0].heading,'Laparotomy');assert.equal(check.judgments.top1Relevant,null);
+});
+test('golden independently opens shelf targets and persists navigation failures',async()=>{
+ const f=fixture(async()=>({hits:[{filePath:'book',heading:'Direct',text:'text'}],cursor:{shelf:[{outlinePath:'book',heading:'Direct'}]},trace:{}}));
+ let opened=0;
+ f.plugin.libraryRetriever.gatherSwitchToShelfIndex=async(cursor,index)=>{opened++;cursor.shelf[index].visited=true;return{hits:[{filePath:'other',heading:'wrong',text:'text'}]};};
+ const file=await runGoldenBatch(f.plugin,1,'deep');const summary=f.files.get(file);
+ assert.equal(summary.mode,'deep');assert.equal(opened,27);
+ assert.equal(summary.completed[0].navigation[0].status,'empty-or-different-target');
+ assert.ok(f.files.get(summary.completed[0].navigation[0].file).bundle);
+});

@@ -253,7 +253,7 @@ export class LibraryComparisonSearch {
             filtered, opts, ctx.maxHits, qs,
         );
         await awaitSearch(qs.execution, () => this.host.shelfAssembly.resolvePdfAndAlternatives(
-            selected, unselected, ctx.resolvePdf, scoreTokens, bundle, round.concepts,
+            selected, unselected, ctx.resolvePdf, scoreTokens, bundle, round.concepts, qs,
         ));
         if (bundle.hits.length > 0) {
             bundle.source = 'library';

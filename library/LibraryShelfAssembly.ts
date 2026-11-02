@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, qualityRank, resultKey } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -46,51 +47,24 @@ export class LibraryShelfAssembly {
         maxHits: number,
         qs: QueryState, // состояние запроса (preferKind, настройки)
     ): { selected: Candidate[]; unselected: Candidate[] } {
-        const byBook = new Map<string, Candidate[]>();
-        for (const c of candidates) {
-            if (opts.forceBook && c.filePath !== opts.forceBook) continue;
-            const key = c.filePath;
-            if (!byBook.has(key)) byBook.set(key, []);
-            byBook.get(key)!.push(c);
+        const ordered = candidates.filter(c => !opts.forceBook || c.filePath === opts.forceBook)
+            .slice().sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality)
+                || candidateOrderComparator(a, b));
+        const selected: Candidate[] = [], seen = new Set<string>();
+        const perBook = new Map<string, number>();
+        // Prefer source diversity, but retain distinct relevant chapters of the
+        // same book when other books do not provide enough useful alternatives.
+        for (const limit of [2, maxHits]) for (const c of ordered) {
+            if (selected.length >= maxHits) break;
+            const key = resultKey(c.filePath, c.heading);
+            if (seen.has(key) || (perBook.get(c.filePath) ?? 0) >= limit) continue;
+            seen.add(key); selected.push(c); perBook.set(c.filePath, (perBook.get(c.filePath) ?? 0) + 1);
         }
-
-        const topPerBook: Candidate[] = [];
-        for (const [, group] of byBook) {
-            // Канонический компаратор с тай-брейками (score → matchedConceptCount
-            // → алфавит) — детерминированный порядок внутри группы.
-            group.sort(candidateOrderComparator);
-            topPerBook.push(group[0]);
-        }
-        topPerBook.sort(candidateOrderComparator);
-        // Порядок пулов к ИИ: главы книг первыми (default), затем article-pool;
-        // kind-intent «статья» (qs.preferKind, считается при разборе запроса)
-        // разворачивает. Stable partition — порядок внутри пулов (по score)
-        // сохранён. Флаг kindDispatchOrder OFF → без перестановки.
-        if (qs.se.kindDispatchOrder === true) {
-            const preferArticle = qs.preferKind === 'article';
-            const hasMixed = topPerBook.some(c => c.kind === 'article') && topPerBook.some(c => c.kind !== 'article');
-            if (hasMixed) {
-                const books = topPerBook.filter(c => c.kind !== 'article');
-                const articles = topPerBook.filter(c => c.kind === 'article');
-                const reordered = preferArticle ? [...articles, ...books] : [...books, ...articles];
-                for (let i = 0; i < topPerBook.length; i++) topPerBook[i] = reordered[i];
-                DebugLogger.lib?.info?.('[Ф6] book-first: порядок пулов к ИИ', {
-                    books: books.length, articles: articles.length,
-                    order: preferArticle ? 'article-first (intent)' : 'book-first (default)',
-                });
-            }
-        }
-
-        const selected = topPerBook.slice(0, maxHits);
-        // Keep same-book competitors for extraction failure or contradictory content.
-        const winners = new Set(topPerBook);
-        const siblings = [...byBook.values()].flatMap(group => group.filter(c => !winners.has(c)));
-        siblings.sort(candidateOrderComparator);
-        const unselected = [...topPerBook.slice(maxHits), ...siblings];
-
+        const unselected = ordered.filter(c => !seen.has(resultKey(c.filePath, c.heading)));
         DebugLogger.lib.debug('phase 2 done', {
-            booksCount: byBook.size, selectedCount: selected.length,
-            selected: selected.map(c => ({ book: c.noteName, heading: c.heading.slice(0, 50), score: c.score.toFixed(2) })),
+            selectedCount: selected.length,
+            selected: selected.map(c => ({ book: c.noteName, heading: c.heading, score: c.score,
+                retrievalQuality: c.retrievalQuality })),
         });
 
         return { selected, unselected };
@@ -109,18 +83,20 @@ export class LibraryShelfAssembly {
         scoreTokens: string[],
         bundle: LibraryBundle,
         concepts: Concept[] = [],
+        qs?: QueryState,
     ): Promise<void> {
         const contentCache = new Map<string, string>();
 
         const targetHits = selected.length;
         const deliveredBooks = new Set<string>();
+        const requirements = qs ? searchRequirements(concepts, qs) : [];
         const rejected = new Set<Candidate>();
         const requestedSpecies = new Set(concepts.filter(c => c.class === 'species')
             .flatMap(c => [...extractSpeciesMentioned(c.terms.join(' '))]));
         // Bounded refill; one delivered fragment per book remains the default.
         for (const c of [...selected, ...unselected].slice(0, targetHits + 12)) {
             if (bundle.hits.length >= targetHits) break;
-            if (deliveredBooks.has(c.filePath)) continue;
+            if (deliveredBooks.has(resultKey(c.filePath, c.heading))) continue;
             let hit: LibraryHit | null = null;
 
             if (resolvePdf) {
@@ -174,12 +150,25 @@ export class LibraryShelfAssembly {
                     continue;
                 }
             }
-            if (hit) { bundle.hits.push(hit); deliveredBooks.add(c.filePath); }
+            if (hit) { hit.retrievalScore = c.score; hit.headingChain = c.headingChain; }
+            if (hit && requirements.length) {
+                hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements,
+                    qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '');
+                if (hit.retrievalQuality.status !== 'direct') {
+                    DebugLogger.lib.info('resolved hit rejected', { heading: c.heading, filePath: c.filePath,
+                        reason: hit.retrievalQuality.reason, retrievalQuality: hit.retrievalQuality });
+                    rejected.add(c); continue;
+                }
+            }
+            if (hit) { bundle.hits.push(hit); deliveredBooks.add(resultKey(c.filePath, c.heading)); }
+            else DebugLogger.lib.info('resolved hit unavailable', { heading: c.heading, filePath: c.filePath, reason: 'empty-extraction' });
         }
 
-        for (const c of unselected.filter(c => !deliveredBooks.has(c.filePath) && !rejected.has(c)).slice(0, 5)) {
+        for (const c of unselected.filter(c => !deliveredBooks.has(resultKey(c.filePath, c.heading)) && !rejected.has(c)).slice(0, 5)) {
             const cite = c.headingRaw || c.heading;
-            const why = c.chapterEvidence > 0 ? `совпало токенов: ${c.chapterEvidence}`
+            const why = c.retrievalQuality && c.retrievalQuality.status !== 'direct'
+                ? `Частичное совпадение: не подтверждены ${c.retrievalQuality.missing.join(', ') || c.retrievalQuality.reason}`
+                : c.chapterEvidence > 0 ? `совпало токенов: ${c.chapterEvidence}`
                 : (c.bookPrior > 0 ? `тег-оверлап ${Math.round(c.bookPrior * 100)}%` : 'кандидат');
             bundle.alternatives!.push({ book: c.noteName || this.host.noteName(c.filePath), cite, why });
         }

@@ -62,8 +62,27 @@ export function diagnosticSnapshot(value: unknown): any {
     return visit(value);
 }
 
+/** Structural checks are not a substitute for a human relevance judgment. */
+export function goldenQualityChecks(bundle: any): any {
+    const hits = bundle?.hits ?? [], shelf = bundle?.cursor?.shelf ?? [];
+    const key = (path: string, heading: string) => `${path}::${heading}`;
+    const shelfKeys = new Set(shelf.map((e: any) => key(e.outlinePath, e.heading)));
+    const verified = new Set(shelf.filter((e: any) => e.retrievalQuality?.status === 'direct')
+        .map((e: any) => key(e.outlinePath, e.heading)));
+    return {
+        relevance: 'unjudged', targetAlternatives: 5, hits: hits.length, shelf: shelf.length,
+        verifiedSwitchable: verified.size, belowTarget: verified.size < 5,
+        firstHeading: hits[0]?.heading ?? null,
+        deliveredMissingFromShelf: hits.filter((h: any) => !shelfKeys.has(key(h.filePath, h.heading)))
+            .map((h: any) => ({ filePath: h.filePath, heading: h.heading })),
+        requirements: bundle?.qualityDiagnostics?.requirements ?? [],
+        rejected: bundle?.qualityDiagnostics?.rejected ?? [],
+        judgments: { top1Relevant: null, usefulAlternatives: null, comments: '' },
+    };
+}
+
 /** Run the public search pipeline; persist each query before starting the next. */
-export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): Promise<string> {
+export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mode: 'standard' | 'deep' = 'standard'): Promise<string> {
     if (!Number.isInteger(runs) || runs < 1 || runs > 10) throw new Error('runs must be an integer in [1, 10]');
     if (active.has(plugin)) throw new Error('Golden-прогон уже выполняется');
     if (!plugin.libraryRetriever?.gather) throw new Error('Library retriever не инициализирован');
@@ -74,10 +93,11 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): P
     const summaryPath = `${dir}/summary.json`;
     const write = (path: string, data: unknown) => adapter.write(path, JSON.stringify(data, null, 2));
     const manifest: any = {
-        schemaVersion: 1, kind: 'golden-query-batch', startedAt: new Date().toISOString(),
+        schemaVersion: 2, kind: 'golden-query-batch', startedAt: new Date().toISOString(),
         status: 'running', runs, queries: [...DIAGNOSTIC_QUERIES], completed: [],
         logScope: 'DebugLogger events during each query; concurrent background events may be included',
-        mode: 'public gather, current settings, deferredExtendedPass=false; caches are not reset',
+        mode, execution: 'public gather, deferredExtendedPass=false; caches are not reset',
+        navigation: 'first five shelf entries independently opened; separate switch logs and timings',
         relevance: 'unjudged — successful execution does not establish relevance',
     };
     let initialized = false;
@@ -93,7 +113,7 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): P
             .sort((a, b) => a.path.localeCompare(b.path));
         const before = corpus();
         await write(`${dir}/environment.json`, {
-            schemaVersion: 1, pluginVersion: plugin.manifest?.version,
+            schemaVersion: 2, pluginVersion: plugin.manifest?.version,
             searchEngine: resolveSearchEngineSettings(plugin.settings),
             bodySearchCacheEnabled: plugin.settings.bodySearchCacheEnabled,
             corpus: before,
@@ -105,11 +125,11 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): P
                 const id = `q${String(index + 1).padStart(2, '0')}`;
                 const file = `${dir}/r${run}-${id}.json`;
                 const startedAt = new Date().toISOString();
-                const options = { collectTrace: true, deferredExtendedPass: false,
+                const options = { collectTrace: true, deepMode: mode === 'deep', deferredExtendedPass: false,
                     cancellationKey: 'golden-diagnostic' };
                 manifest.current = { run, id, query, file, startedAt };
                 await write(summaryPath, manifest);
-                await write(file, { schemaVersion: 1, status: 'running', run, id, query, startedAt, options });
+                await write(file, { schemaVersion: 2, status: 'running', run, id, query, startedAt, options });
                 new Notice(`Golden ${run}/${runs}: ${index + 1}/${DIAGNOSTIC_QUERIES.length} — ${query}`, 3000);
                 const logs: unknown[] = [];
                 let droppedEvents = 0;
@@ -122,11 +142,13 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): P
                     logs.push(snapshot); logChars += chars;
                 });
                 let bundle: any;
+                let liveBundle: any;
                 let error: any;
                 const t0 = performance.now();
                 const settingsBefore = diagnosticSnapshot(resolveSearchEngineSettings(plugin.settings));
                 try {
-                    bundle = diagnosticSnapshot(await plugin.libraryRetriever.gather(query, options));
+                    liveBundle = await plugin.libraryRetriever.gather(query, options);
+                    bundle = diagnosticSnapshot(liveBundle);
                 } catch (e) {
                     error = diagnosticSnapshot(e instanceof Error ? e : new Error(String(e)));
                 } finally { unsubscribe(); }
@@ -138,15 +160,57 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1): P
                 if (bundle?.trace?.error) warnings.push('trace-error');
                 if (droppedEvents) warnings.push('log-truncated');
                 if (JSON.stringify(settingsBefore) !== JSON.stringify(settingsAfter)) warnings.push('settings-changed');
+                const quality = goldenQualityChecks(bundle);
+                if (quality.belowTarget) warnings.push('fewer-than-five-verified-alternatives');
+                if (quality.deliveredMissingFromShelf.length) warnings.push('delivered-results-missing-from-shelf');
                 const status = error ? 'error' : !bundle?.hits?.length && !bundle?.cursor?.shelf?.length ? 'empty' : 'ok';
                 await write(file, {
-                    schemaVersion: 1, run, id, query, options, startedAt,
+                    schemaVersion: 2, run, id, query, options, startedAt,
                     finishedAt: new Date().toISOString(), durationMs, status, error, warnings,
-                    settingsBefore, settingsAfter, bundle, logs, droppedEvents,
+                    settingsBefore, settingsAfter, bundle, logs, droppedEvents, quality,
                 });
                 manifest.completed.push({ run, id, query, file, status, durationMs, warnings,
                     hits: bundle?.hits?.length ?? 0, shelf: bundle?.cursor?.shelf?.length ?? 0,
-                    searchPath: bundle?.searchPath, error });
+                    searchPath: bundle?.searchPath, error, quality, navigation: [] });
+                // Switching is measured separately and does not contaminate search latency.
+                const navigator = plugin.libraryRetriever as any;
+                if (liveBundle?.cursor && typeof navigator.gatherSwitchToShelfIndex === 'function') {
+                    for (let target = 0; target < Math.min(5, liveBundle.cursor.shelf.length); target++) {
+                        const navigationFile = `${dir}/r${run}-${id}-switch-${target + 1}.json`;
+                        const cursor = { ...liveBundle.cursor,
+                            shelf: liveBundle.cursor.shelf.map((entry: any) => ({ ...entry })) };
+                        const expected = cursor.shelf[target];
+                        const events: unknown[] = [];
+                        let dropped = 0, chars = 0;
+                        const stop = DebugLogger.subscribe(event => {
+                            const snap = diagnosticSnapshot(event), size = JSON.stringify(snap).length;
+                            if (events.length >= 20000 || chars + size > 20000000) { dropped++; return; }
+                            events.push(snap); chars += size;
+                        });
+                        const begin = performance.now();
+                        let opened: any, navigationError: any;
+                        try { opened = diagnosticSnapshot(await navigator.gatherSwitchToShelfIndex(cursor, target)); }
+                        catch (e) { navigationError = diagnosticSnapshot(e instanceof Error ? e : new Error(String(e))); }
+                        finally { stop(); }
+                        const matching = opened?.hits?.some((h: any) => h.filePath === expected.outlinePath
+                            && h.heading === expected.heading && h.text?.trim());
+                        const check = { target, file: navigationFile, expected: { path: expected.outlinePath, heading: expected.heading },
+                            status: navigationError ? 'error' : matching ? 'ok' : 'empty-or-different-target',
+                            durationMs: performance.now() - begin, error: navigationError };
+                        await write(navigationFile, { schemaVersion: 2, query, ...check, bundle: opened, logs: events, droppedEvents: dropped });
+                        manifest.completed[manifest.completed.length - 1].navigation.push(check);
+                        await write(summaryPath, manifest);
+                    }
+                }
+                const navigation = manifest.completed[manifest.completed.length - 1].navigation;
+                quality.navigationChecked = navigation.length;
+                quality.openedVerified = navigation.filter((n: any) => n.status === 'ok').length;
+                quality.navigationLimit = 5;
+                await write(file, {
+                    schemaVersion: 2, run, id, query, options, startedAt,
+                    finishedAt: new Date().toISOString(), durationMs, status, error, warnings,
+                    settingsBefore, settingsAfter, bundle, logs, droppedEvents, quality, navigation,
+                });
                 delete manifest.current;
                 await write(summaryPath, manifest);
             }

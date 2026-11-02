@@ -7,7 +7,7 @@ const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve
 const concept=(source,cl='nosology')=>({source,class:cl,isMain:cl==='nosology',terms:[source],parents:[],weight:1});
 const bundle=heading=>({note:null,hits:[{heading,text:'proof'}],source:'library',alternatives:[]});
 function gatherHarness(){
- const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather','cancelSearch'],{TFile,DebugLogger});
+ const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather','cancelSearch','finalizeQueryQuality'],{TFile,DebugLogger});
  const h=new Retriever(),end=[],launched=[];Object.assign(h,{searchExecutions:new SearchExecutionRegistry(),_activeGathers:0,
   beginTrace:()=>null,getSearchEngineSnapshot:()=>({}),buildQueryModeVector:()=>({}),
   endTrace:(_trace,b,error)=>end.push({b,error}),extendedPass:{maybeLaunchDeferredExtendedPass:(_qs,b)=>launched.push(b)},

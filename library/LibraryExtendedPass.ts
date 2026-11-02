@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
@@ -1390,7 +1391,7 @@ export class LibraryExtendedPass {
             // parentless-mains), но topics-главы не теряем: конверсия в записи
             // полки (тот же паттерн, что у фоновой подгрузки) + дедуп + бейджи.
             try {
-                const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false);
+                const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false, searchRequirements(concepts, qs), qs.roleTelemetry?.tokens.map(t => t.token).join(' '));
                 if (newEntries.length > 0) {
                     try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries)); } catch { qs.execution?.check(); /* non-fatal */ }
                     bodyBundle.cursor.shelf.push(...newEntries);
@@ -2252,7 +2253,7 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf);
+            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, searchRequirements(ctx.concepts, ctx.qs), ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' '));
             if (newEntries.length === 0) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: все кандидаты уже на полке (дедуп)', {
                     candidates: candidates.length, durationMs: Date.now() - t0,
@@ -2483,6 +2484,8 @@ export class LibraryExtendedPass {
         // метку — tooltip «🔎+ подгружено расширенным поиском (фоном)» лгал
         // о происхождении синхронно добавленных глав.
         background: boolean = true,
+        requirements: SearchRequirement[] = [],
+        query: string = '',
     ): ShelfEntry[] {
         const existingKeys = new Set<string>(existingShelf.map(shelfEntryKey));
         // [HOTFIX-11] Ключ дедупа кандидата — по filePath (outline-заметка) как
@@ -2493,6 +2496,12 @@ export class LibraryExtendedPass {
         const headingsByFile = new Map<string, Array<{ level: number; heading: string }>>();
         for (const idx of keep) {
             const c = candidates[idx];
+            if (requirements.length) {
+                const support = c.originalBodyEvidence?.current?.() !== false
+                    ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
+                c.retrievalQuality = assessRetrieval(c.heading, `${c.sectionText ?? ''}\n\n${support}`, requirements, query);
+                if (c.retrievalQuality.status !== 'direct') continue;
+            }
             let chain: string[] = [];
             try {
                 if (c.filePath && !headingsByFile.has(c.filePath)) {
@@ -2529,6 +2538,7 @@ export class LibraryExtendedPass {
                 kind: c.kind,
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
+                retrievalQuality: c.retrievalQuality,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 domainPriority: c.domainPriority === true ? true : undefined,
                 // [REGRESSION-FIX v3.1 / D4] Page-hints map-хитов (B1/topics-pass)

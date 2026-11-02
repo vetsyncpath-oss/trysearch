@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, freshSearchBundle } from './RetrievalQuality';
 import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
@@ -2610,6 +2611,15 @@ export class LibraryCandidateCollector {
             ? opts.deferredExtendedPass === true
             : qs.se.deferredExtendedPass === true)
             && opts.deepMode === true;
+        if (qs.plan || qs.roleTelemetry) {
+            const requirements = searchRequirements(concepts, qs);
+            const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            for (const c of candidates) {
+                const proof = c.originalBodyEvidence?.current?.() !== false
+                    ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
+                c.retrievalQuality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query);
+            }
+        }
         const supportedCount = supportedResultCount(candidates);
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
@@ -2654,7 +2664,8 @@ export class LibraryCandidateCollector {
             // ЕДИНЫЙ вызов цепочки (расширенный пасс + body). Анти-двойной-
             // запуск: если пасс уже сработал в этом же запросе,
             // runExtendedPass вернёт null и цепочка пойдёт в domain/body.
-            const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true }));
+            const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(concepts, opts, freshSearchBundle(bundle), scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true }));
+            if (chain.bodyBundle) qs.supplementalBundle = chain.bodyBundle;
             if (chain.extendedCandidates.length > 0) {
                 // Confirmed recovery replaces an unsupported primary pool. Relative
                 // score=100 in that old pool is not comparable to recovered topics.

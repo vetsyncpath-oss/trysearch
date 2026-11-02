@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, qualityRank } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -790,6 +791,8 @@ export class LibraryBodyContour {
                 topBookName, topOutlinePath } =
             await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
                 execution: qs.execution,
+                requirements: searchRequirements(concepts, qs),
+                qualityQuery: qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
                 reverseLookupLimit: maxHits * 5,
                 kindWarmup: qs.se.kindAwareCollection === true,
                 trace: qs.trace ?? null, // [W1 / SPECIES-BY-NAME] счётчик speciesPenaltyByName
@@ -799,6 +802,7 @@ export class LibraryBodyContour {
                 // [KS-4 / P0-d] база капа полки основного body-пути.
                 maxHits,
             }));
+        if (shelf.length === 0) return bundle;
 
         // [Ф2 / III.3.5 — C5-гэп] preResolveShelfTranslations для body-полки:
         // до Ф2 вызывался ТОЛЬКО из deep-резолва — записи body-полки оставались
@@ -974,6 +978,8 @@ export class LibraryBodyContour {
         concepts: Concept[] = [],
         opts: {
             execution?: import('./SearchExecution').SearchExecution;
+            requirements?: import('./RetrievalQuality').SearchRequirement[];
+            qualityQuery?: string;
             reverseLookupLimit?: number;
             kindWarmup?: boolean;
             /** [W1 / SPECIES-BY-NAME] Трейс вызывающего (qs.trace) — счётчик
@@ -1236,8 +1242,12 @@ export class LibraryBodyContour {
         // visited/currentPage/isTopMatch пересчитываются по новым индексам.
         // Записи без outline-резолва (за REVERSE_LOOKUP_LIMIT) остаются
         // постраничными — поведение не хуже исходного.
+        if (opts.requirements?.length) for (const entry of shelf) {
+            const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n') ?? entry.matchExcerpt ?? '';
+            entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '');
+        }
         const pagesIn = shelf.length;
-        const dedupedShelf = dedupeBodyShelfByChapter(shelf);
+        const dedupedShelf = dedupeBodyShelfByChapter(shelf.filter(e => !e.retrievalQuality || e.retrievalQuality.status === 'direct'));
         if (dedupedShelf.length !== pagesIn) {
             DebugLogger.lib?.info?.('bodyBuildShelf: chapter dedup', {
                 pagesIn,
@@ -1376,7 +1386,8 @@ export class LibraryBodyContour {
         // [Ф2b] За флагом — пара топ-ГЛАВЫ (после G-пересортировки), а не
         // глобально лучшей CD-страницы: G-множитель coPages может поднять
         // многостраничную главу над одностраничной (поведение V7).
-        const effTopPair = concentrationTopPair ?? topPair;
+        finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+        const effTopPair = (finalShelf[0] && pairOf.get(finalShelf[0])) ?? concentrationTopPair ?? topPair;
         const top = effTopPair.m;
         const topHeading = effTopPair.heading; // = bodyMatchHeading(top.page, topOutline)
         const topOutline = effTopPair.outline;

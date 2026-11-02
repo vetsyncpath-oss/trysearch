@@ -174,6 +174,7 @@ export interface TraceFunnel {
  *   score      = finalScore / max(finalScore) × 100   ← нормализация :2170-2175
  */
 export interface CandidateTraceEntry {
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     heading: string;
     filePath: string;
     noteName: string;
@@ -439,6 +440,7 @@ export class TraceCollector {
                     noteName: String(c.noteName ?? ''),
                     matchKind: String(c.matchKind ?? ''),
                     queryEvidence: c.queryEvidence,
+            retrievalQuality: c.retrievalQuality,
                     parentCandidate: c.parentCandidate === true,
                     originalBodyStatus: c.originalBodyEvidence?.status,
                     // [FIX P3-22 / OVERHAUL] Кламп в инвариант шкалы + сырое

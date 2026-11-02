@@ -1,40 +1,12 @@
+import { DebugLogger } from '../DebugLogger';
+import { assessRetrieval, searchRequirements, resultKey, completeSearchBundle, type SearchRequirement } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
-// ============================================================================
-//  LibraryRescueStage.ts — LLM-страховка слабого покрытия (КОД-ВОЛНА 6 / RS)
-//
-//  Спецификация: docs/rs-rescue-wave6-spec.md (Task 30: сверка дизайн-спеки
-//  Task 24 после волн 1–5 + корректировки K19–K24; дельты смоука §10).
-//  Смоук: scripts/smoke_wave6_rs_rescue.js — 87/87 на РЕАЛЬНОМ коде
-//  владельца (волны 1–5 из zip) ДО интеграции; прототип = этот модуль.
-//
-//  Архитектура (§3): LLM ПОСЛЕ верификации — концепты решают ЧТО ищем,
-//  FV решает КАК проверяем найденное, rescue измеряет согласованность двух
-//  сторон (coverageScore по UNION доставленного контекста полки) и чинит её
-//  ОДНИМ карантинным раундом через opts.extraTerms-OR-канал. Карантин
-//  сигнатурен: термы входят ТОЛЬКО в tokenize→scoreTokens, buildConcepts их
-//  не видит (§3.6 — концепты раунда 2 ≡ раунда 1).
-//
-//  Триггер (§3.2): R1 ∧ (R2 ∨ R3 ∨ R4) по qs.roleTelemetry (K19 — волна 4
-//  вычисляет телеметрию ВСЕГДА: продакшн-путь без трейса). Guard'ы §3.3 —
-//  до вычисления формул. Гистерезис rescueMemory (хеш ≡ hashQuery волны 5,
-//  cyrb53 NFC-lower-trim). Глубина ≤ 1 (K24: раунд 2 выполняется замыканием
-//  runRound МИМО gather-обёртки; флаг opts.rescueRound — вторая линия).
-//
-//  Инварианты (§7.1):
-//    - I5 ANY сбой → bundle0 (try/catch — RS не валит gather);
-//    - I6 LLM вызывается ТОЛЬКО при полном триггере (шаг 3 §3.4);
-//    - I7 ПЕРСИСТ-ИЗОЛЯЦИЯ (PR-10 C-BUG-1 + WARM-POISON): за время запроса
-//      RS не пишет ни в JSON, ни в aliasMetadata — термы живут в локальной
-//      переменной раунда; амортизация — ТОЛЬКО miss-report-запись исхода
-//      (K21) через host.recordRescueOutcome → раздел «Rescue-рецепты»
-//      пакета куратора (высший приоритет; автоприёма НЕТ — человек решает).
-//
-//  Настройки (§6): searchEngine.rescue* (V.4: rescueEnabled дефолт OFF —
-//  паттерн тумблера missReportCuratorEnabled волны 5).
-// ============================================================================
+// Bounded query-local rescue. Trigger: missing required evidence or fewer than
+// the target number of distinct verified alternatives. JSON proposals expand
+// retrieval, never the persistent dictionary. Dictionary constraints remain
+// mandatory; only previously uncovered tokens can receive translation hypotheses.
+// One round, timeout/cancellation, and source validation apply before acceptance.
 
-// [HOTFIX v1.2.1 / тип] TFile — только тип (import type, в рантайме стирается):
-// LR-обёртка передаёт в maybeRescue input ДО resolveGatherInput (string | TFile).
 import type { TFile } from 'obsidian';
 import { wbContainsStem, stemRuLight } from '../TextUtils';
 import { hashQuery } from './MissReport';
@@ -59,14 +31,28 @@ const RESCUE_ROLE_WEIGHTS: Partial<Record<TokenRoleRecord['role'], number>> = {
 };
 
 const RESCUE_PROMPT_SYSTEM =
-    'Ты — ассистент поисковой системы ветеринарной библиотеки. ' +
-    'Поиск пользователя нашёл главу, в которой отсутствуют некоторые ключевые ' +
-    'слова запроса. Сгенерируй 5–10 ПОИСКОВЫХ ТЕРМИНОВ — русские слова или ' +
-    'короткие фразы (опционально английские синонимы), которые могут ' +
-    'встречаться в релевантной главе ВМЕСТО непокрытых слов. Опирайся на ' +
-    'словарную подвыборку; не выдумывай лекарства и болезни вне словаря — ' +
-    'предпочти синонимы, однокоренные формы и переводы. Один термин на строку, ' +
-    'без объяснений, без нумерации.';
+    'Ты планировщик поиска ветеринарной библиотеки. Верни только JSON: ' +
+    '{"queries":["полный поисковый запрос"],"aliases":[{"source":"непокрытое слово","terms":["точный перевод"]}]}. ' +
+    'Не более 3 запросов и 3 переводов на слово. Сохраняй орган, локализацию, вид животного, ' +
+    'направление изменения и течение болезни. aliases разрешены только для перечисленных ' +
+    'непокрытых слов. Не заменяй понятие его причиной, осложнением или дифференциальным диагнозом. ' +
+    'Предлагай поисковые формулировки, а не ответы. Не добавляй объяснения.';
+
+export function parseRescuePlan(response: string, requirements: readonly SearchRequirement[]): {
+    queries: string[]; aliases: Record<string, string[]>;
+} {
+    const data = JSON.parse(response.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+    const clean = (s: unknown): s is string => typeof s === 'string' && s.trim().length >= 3
+        && s.length <= 120 && !/[\n\r<>]/.test(s);
+    const queries = Array.isArray(data.queries) ? [...new Set<string>(data.queries.filter(clean).map((s: string) => s.trim()))].slice(0, 3) : [];
+    const aliases: Record<string, string[]> = Object.create(null);
+    for (const item of Array.isArray(data.aliases) ? data.aliases.slice(0, 8) : []) {
+        const requirement = requirements.find(r => r.source === item?.source && r.provenance === 'uncovered-token');
+        if (!requirement || !Array.isArray(item.terms)) continue;
+        aliases[requirement.source] = [...new Set<string>(item.terms.filter(clean).map((s: string) => s.trim()))].slice(0, 3);
+    }
+    return { queries, aliases };
+}
 
 // ── Локальные структурные типы (узкие view против циклов импортов) ─────────
 
@@ -116,12 +102,12 @@ export interface RescueDictHint {
 /** Вес токена по роли (K19: роли — из qs.roleTelemetry). */
 export function rescueTokenWeight(rec: TokenRoleRecord): number {
     if (!rec) return 0;
-    if (rec.consumedByPhrase) return 0;
+    // Phrase consumption is parser bookkeeping, never proof of result coverage.
     const w = RESCUE_ROLE_WEIGHTS[rec.role];
     return typeof w === 'number' ? w : 0;
 }
 
-/** UNION доставленного контекста: тексты + заголовки всех hits полки. */
+/** Text view used for prompt diagnostics; never used as proof of query coverage. */
 export function rescueDeliveredText(bundle: LibraryBundle): string {
     if (!bundle || !Array.isArray(bundle.hits)) return '';
     const parts: string[] = [];
@@ -138,29 +124,25 @@ export function rescueDeliveredText(bundle: LibraryBundle): string {
  * стем-путь только для needle ≥ 6 символов — Δ1 смоука). ΣW=0 → 1.0
  * (EN-запрос/однословный/мусор — не триггерим). Чистая функция.
  */
-export function computeCoverageScore(bundle: LibraryBundle, telemetry: QueryRoleTelemetry): number {
-    if (!telemetry || !Array.isArray(telemetry.tokens) || telemetry.tokens.length === 0) {
-        return 1.0;
+export function computeCoverageScore(bundle: LibraryBundle, telemetry: QueryRoleTelemetry, requirements?: readonly SearchRequirement[]): number {
+    if (!bundle?.hits?.length) return 0;
+    if (requirements?.length) {
+        return Math.max(...bundle.hits.map(hit => {
+            const proof = assessRetrieval(hit.heading, hit.text, requirements);
+            return proof.status === 'incidental' ? 0 : proof.matched.length / Math.max(1, proof.matched.length + proof.missing.length);
+        }));
     }
-    const D = rescueDeliveredText(bundle);
-    let sumW = 0, sumCovered = 0;
-    for (const rec of telemetry.tokens) {
-        const w = rescueTokenWeight(rec);
-        if (w <= 0) continue;
-        sumW += w;
-        if (D && wbContainsStem(D, rec.token)) sumCovered += w;
-    }
-    if (sumW <= 0) return 1.0;
-    return sumCovered / sumW;
+    const tokens = telemetry?.tokens ?? [];
+    const total = tokens.reduce((n, r) => n + rescueTokenWeight(r), 0);
+    if (!total) return 0;
+    return Math.max(...bundle.hits.map(hit => {
+        const text = `${hit.heading}\n${hit.text}`;
+        return tokens.reduce((n, r) => n + (wbContainsStem(text, r.token) ? rescueTokenWeight(r) : 0), 0) / total;
+    }));
 }
 
-/**
- * Правила R1–R4 (§3.3). R2: modifier-adj покрыт, а партнёр (partnerStem
- * волн 2/4) — нет. R3: слабый якорь (lowConfidenceMain, K20) ∧ непокрытый
- * токен с W ≥ 1.5. R4: малый margin победителя полки (шкала top-1 = 100).
- * Конъюнкция принципиальна (Task 20): R1 один — ложный триггер; R2/R3/R4
- * без R1 — чинить нечего.
- */
+/** Compatibility diagnostic for token telemetry. Production rescue uses the
+ * requirement contract, per-result evidence and distinct verified counts below. */
 export function evaluateRescueRules(
     bundle: LibraryBundle,
     telemetry: QueryRoleTelemetry,
@@ -191,10 +173,10 @@ export function evaluateRescueRules(
     if (shelf && shelf.length >= 2 && typeof shelf[0].score === 'number'
         && typeof shelf[1].score === 'number' && shelf[0].score > 0) {
         const margin = shelf[1].score / shelf[0].score;
-        r4 = margin < (typeof se.rescueMarginThreshold === 'number'
+        r4 = margin > (typeof se.rescueMarginThreshold === 'number'
             ? se.rescueMarginThreshold : 0.6);
     }
-    return { coverageScore, r1, r2, r3, r4, verdict: r1 && (r2 || r3 || r4), uncovered };
+    return { coverageScore, r1, r2, r3, r4, verdict: r1 || r2 || r3, uncovered };
 }
 
 /**
@@ -434,7 +416,7 @@ export class LibraryRescueStage {
             if (typeof input !== 'string' || !input) return bundle0;
             if (opts && opts.cursor) return bundle0;
             if (!qs.roleTelemetry) return bundle0;
-            if (!bundle0 || !Array.isArray(bundle0.hits) || bundle0.hits.length === 0) return bundle0;
+            if (!bundle0 || !Array.isArray(bundle0.hits)) return bundle0;
 
             const hash = hashQuery(input);
             if (this.memory.get(hash)) return bundle0; // гистерезис §6.1
@@ -443,8 +425,17 @@ export class LibraryRescueStage {
             const tCheck = qs.trace && typeof qs.trace.mark === 'function' ? qs.trace.mark() : undefined;
             const ev = evaluateRescueRules(bundle0, qs.roleTelemetry, qs.se);
             if (qs.trace && typeof qs.trace.measure === 'function') qs.trace.measure('rescueCheck', tCheck);
-            const coverage0 = ev.coverageScore;
-            if (!ev.verdict) {
+            const requirements = searchRequirements(qs.resolvedConcepts ?? [], qs);
+            const coverage0 = computeCoverageScore(bundle0, qs.roleTelemetry, requirements);
+            const useful = (b: LibraryBundle) => new Set([
+                ...b.hits.filter(h => h.retrievalQuality?.status === 'direct').map(h => resultKey(h.filePath, h.heading)),
+                ...(b.cursor?.shelf ?? []).filter(e => e.retrievalQuality?.status === 'direct').map(e => resultKey(e.outlinePath, e.heading)),
+            ]).size;
+            const count0 = useful(bundle0);
+            const needsExpansion = coverage0 < 1 || count0 < (qs.se.extendedPassMinCandidates ?? 5);
+            DebugLogger.lib.info('rescue decision', { coverage: coverage0, useful: count0, needsExpansion,
+                requirements: requirements.map(r => ({ source: r.source, provenance: r.provenance })) });
+            if (!requirements.length || !needsExpansion) {
                 this.memory.put(hash, { outcome: 'no-trigger', coverage0, ts: this.nowOf() });
                 return bundle0;
             }
@@ -452,6 +443,8 @@ export class LibraryRescueStage {
             // ── LLM §4: термы или llm-failed (bundle0 нетронут) ──
             const hints = buildRescueDictionaryHints(ev.uncovered, this.host && (this.host as { aliasState?: AliasState | null }).aliasState);
             const prompts = buildRescuePrompts(input, bundle0, ev.uncovered, hints);
+            prompts.user += '\nОбязательные условия (данные запроса): ' + JSON.stringify(requirements)
+                + '\nРазрешённые source для aliases: ' + JSON.stringify(requirements.filter(r => r.provenance === 'uncovered-token').map(r => r.source));
             const call = this.llmCall || ((s: string, u: string) => this.defaultLlmCall(s, u));
             const timeoutMs = qs.se.rescueLlmTimeoutMs || 15000;
             let response = '';
@@ -491,11 +484,13 @@ export class LibraryRescueStage {
             } finally {
                 if (f9Timer !== undefined) clearTimeout(f9Timer); // [F9 FIX]
             }
-            const coveredTokens = (qs.roleTelemetry.tokens || [])
-                .filter(r => rescueTokenWeight(r) > 0
-                    && wbContainsStem(rescueDeliveredText(bundle0), r.token))
-                .map(r => r.token);
-            const terms = llmError ? [] : validateRescueTerms(response, qs.se, coveredTokens);
+            let plan: ReturnType<typeof parseRescuePlan> = { queries: [], aliases: {} };
+            if (!llmError) {
+                try { plan = parseRescuePlan(response, requirements); }
+                catch { llmError = 'invalid-rescue-json'; }
+            }
+            const terms = plan.queries;
+            DebugLogger.lib.info('rescue plan', { response, accepted: plan, error: llmError });
             if (terms.length === 0) {
                 this.memory.put(hash, { outcome: 'llm-failed', coverage0, ts: this.nowOf() });
                 this.recordOutcome({
@@ -515,11 +510,19 @@ export class LibraryRescueStage {
             // ── Карантинный раунд §3.4 (K24: runRound — замыкание обёртки) ──
             const tRound = qs.trace && typeof qs.trace.mark === 'function' ? qs.trace.mark() : undefined;
             const extra = Array.from(new Set([...((opts && opts.extraTerms) || []), ...terms]));
-            const bundle1 = await awaitSearch(qs.execution, () => runRound({ ...opts, extraTerms: extra, rescueRound: true }));
+            const bundle1 = await awaitSearch(qs.execution, () => runRound({ ...opts, extraTerms: extra,
+                forceSearchTerms: [...new Set([...(opts.forceSearchTerms ?? []), ...terms])],
+                rescueAliases: plan.aliases, rescueRound: true }));
             if (qs.trace && typeof qs.trace.measure === 'function') qs.trace.measure('rescueRound', tRound);
-            const coverage1 = computeCoverageScore(bundle1, qs.roleTelemetry);
-            const ok = (coverage1 - coverage0) > RESCUE_MIN_COVERAGE_GAIN;
-            const bundle = ok ? bundle1 : bundle0;
+            const roundQs = { ...qs, rescueAliases: plan.aliases };
+            const coverage1 = computeCoverageScore(bundle1, qs.roleTelemetry, searchRequirements(qs.resolvedConcepts ?? [], roundQs));
+            const count1 = useful(bundle1);
+            const ok = count1 > 0 && ((coverage1 - coverage0) > RESCUE_MIN_COVERAGE_GAIN || count1 > count0);
+            // Additional results never silently replace an existing direct winner.
+            const bundle = ok ? (bundle0.hits.length
+                ? completeSearchBundle(bundle0, qs.resolvedConcepts ?? [], { ...roundQs, supplementalBundle: bundle1 })
+                : bundle1) : bundle0;
+            DebugLogger.lib.info('rescue outcome', { accepted: ok, coverage0, coverage1, usefulBefore: count0, usefulAfter: useful(bundle) });
 
             this.memory.put(hash, {
                 outcome: ok ? 'rescue-ok' : 'rescue-failed',

@@ -128,8 +128,7 @@ export function buildSearchPlan(
     // An explicit main subject makes detected intent a ranking preference, not
     // a second disease. Reuse the intent resolver, including dictionary-misclassified words.
     const isIntent = (c: Concept) => c.isMain !== true &&
-        (c.isImplicit === true || detectIntentConcepts(c.source).some(i =>
-            i.source === c.source || i.source === 'клинические признаки'));
+        (c.isImplicit === true || detectIntentConcepts(c.source).length > 0);
     const R: PlannedConcept[] = [];
     for (let i = 0; i < concepts.length; i++) {
         const c = concepts[i];

@@ -36,6 +36,9 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import type { SearchExecution } from './SearchExecution';
 
 export interface QueryState {
+    maxDeliveredHits?: number;
+    rescueAliases?: Record<string, string[]>;
+    supplementalBundle?: import('./LibraryRetrieverTypes').LibraryBundle;
     /** Shared original/parent/deferred lifecycle; omitted by legacy direct callers. */
     execution?: SearchExecution;
     /** [Ф1 / V.6] Снапшот searchEngine на старте запроса. */

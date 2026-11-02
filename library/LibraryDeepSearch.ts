@@ -1,3 +1,4 @@
+import { qualityRank } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
@@ -235,7 +236,7 @@ export class LibraryDeepSearch {
             }
             return { c, s };
         });
-        state.scored.sort((a, b) => b.s - a.s);
+        state.scored.sort((a, b) => qualityRank(b.c.retrievalQuality) - qualityRank(a.c.retrievalQuality) || b.s - a.s);
 
         // [FIX-2.3] Debug log for concept-level alias boost.
         if (concepts && concepts.length > 0 && state.scored[0]) {
@@ -923,6 +924,7 @@ export class LibraryDeepSearch {
                 // расширенный пасс ставит его; Ф5 — bypass L0-очереди).
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
+                retrievalQuality: c.retrievalQuality,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 // [Ф7 / III.8.5] Теги priority (H1/H2) и anchorNote — рядом с
                 // domainPriority/noTranslation.
