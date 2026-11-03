@@ -1194,7 +1194,9 @@ export async function buildConcepts(
         // «синдром кушинга») обязаны участвовать в поиске.
         const stage3Synonyms = aliasEntry?.synonyms ?? [];
         concepts.push({
-            terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms])],
+            terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms,
+                ...(classification.class === 'subsubject'
+                    ? getSubsubjectAliases(classification.canonical ?? lower, aliasState) : [])])],
             source: token,
             class: classification.class,
             weight: classification.weight,
@@ -1225,7 +1227,9 @@ export async function buildConcepts(
                 ?? [];
             const stage3Synonyms = aliasEntry?.synonyms ?? [];
             concepts.push({
-                terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms])],
+                terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms,
+                ...(classification.class === 'subsubject'
+                    ? getSubsubjectAliases(classification.canonical ?? lower, aliasState) : [])])],
                 source: token,
                 class: classification.class,
                 weight: classification.weight,
