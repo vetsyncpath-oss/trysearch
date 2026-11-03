@@ -203,8 +203,8 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
         for (const entry of bundle.cursor.shelf) {
             const delivered = bundle.hits.find(h => resultKey(h.filePath, h.heading) === resultKey(entry.outlinePath, entry.heading));
             const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n')
-                ?? (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
-                ?? entry.matchExcerpt ?? '';
+                || (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
+                || entry.retrievalQuality?.evidence || entry.matchExcerpt || '';
             entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval([...(entry.headingChain ?? []), entry.heading].join('\n'), support, requirements, query, shelfProximityContext(entry));
         }
         bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);

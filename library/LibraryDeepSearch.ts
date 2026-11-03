@@ -935,7 +935,7 @@ export class LibraryDeepSearch {
                 // без строки контекста — базовое поведение).
                 matchExcerpt: confirmedSnippet
                     ? buildMatchContextExcerpt(confirmedSnippet, state.scoreTokens) || undefined
-                    : undefined,
+                    : (c.retrievalQuality?.evidence || c.sectionText || undefined),
                 // [Ф2 / III.3.3] Kind записи полки — из Candidate.kind (заполняется
                 // в collectCandidates при kindAwareCollection=ON). undefined при
                 // флаге OFF → UI без секций (базовое поведение).

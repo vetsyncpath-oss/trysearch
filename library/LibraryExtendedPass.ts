@@ -2544,6 +2544,7 @@ export class LibraryExtendedPass {
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
                 retrievalQuality: c.retrievalQuality,
+                matchExcerpt: c.retrievalQuality?.evidence || c.sectionText || undefined,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 domainPriority: c.domainPriority === true ? true : undefined,
                 // [REGRESSION-FIX v3.1 / D4] Page-hints map-хитов (B1/topics-pass)

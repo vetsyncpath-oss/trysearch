@@ -1,3 +1,4 @@
+import { shelfPreview } from './ShelfPreview';
 import { prepareShelfNavigation } from './ShelfNavigation';
 // ============================================================================
 //  LibraryUIController.ts
@@ -1724,6 +1725,7 @@ export class LibraryUIController {
         // [v1.1.1 / SHELF-PARENT-RESTORE] Восстановлена parental section (кратко —
         // только ближайший родитель, без полного breadcrumb). Это даёт контекст, в
         // какой секции находится глава, не раздувая tooltip.
+        const preview = shelfPreview(entry, footer.cursor?.searchRequirements ?? []);
         const tooltipParts: string[] = [];
         if (entry.retrievalQuality?.status === 'partial') {
             tooltipParts.push(`Частичное совпадение. Не подтверждены: ${entry.retrievalQuality.missing.join(', ')}`);
@@ -1748,14 +1750,8 @@ export class LibraryUIController {
             tooltipParts.push(`📄 Стр. ${entry.pageFrom}–${entry.pageTo} (${entry.pageCount} стр.)`);
         }
 
-        // [Волна 8 / SHELF-CONTEXT] Контекст найденного слова: ~10-20 слов
-        // вокруг первого совпадения (deep/body/obsidian-полки). Совпавшее
-        // слово помечено [скобками]; строки ≤78 симв. уже свёрнуты хелпером
-        // (нативный title-tooltip многострочен). Записи без выдержки
-        // (каскад/extended-pass, старые курсоры) — tooltip без изменений.
-        if (entry.matchExcerpt) {
-            tooltipParts.push(`🔍 Найдено в тексте: ${entry.matchExcerpt}`);
-        }
+        // The same source-backed preview appears inline and in the tooltip for every channel.
+        if (preview) tooltipParts.push(`${preview.label}: ${preview.text}`);
 
         // Status indicators (1 line)
         // [v1.2.1] Removed "★ топ-матч" from tooltip — user doesn't want it here.
@@ -1827,6 +1823,14 @@ export class LibraryUIController {
             this.renderSearchHighlight(headingEl, entry.heading, searchQuery);
         } else {
             headingEl.setText(entry.heading);
+        }
+
+        if (preview) {
+            const previewEl = headingEl.createSpan({ cls: 'ai-lib-shelf-entry-preview' });
+            previewEl.style.cssText = 'display:block;white-space:normal;font-size:0.85em;line-height:1.35;opacity:0.85';
+            previewEl.createSpan({ text: `${preview.label}: ` });
+            const textEl = previewEl.createSpan();
+            this.renderHighlightedHeading(textEl, preview.text, preview.matchedTerms);
         }
 
         // [Ф2b / Р4-2] Подзаголовок записи — объемлющая L-пилюля (только при
