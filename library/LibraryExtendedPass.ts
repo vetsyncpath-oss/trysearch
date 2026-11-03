@@ -2408,6 +2408,7 @@ export class LibraryExtendedPass {
                 await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
+            if (bundle.cursor !== cursor) return 0;
             cursor.shelf.push(...newEntries);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
@@ -2500,7 +2501,10 @@ export class LibraryExtendedPass {
             if (requirements.length) {
                 const support = c.originalBodyEvidence?.current?.() !== false
                     ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
-                c.retrievalQuality = assessRetrieval(c.heading, `${c.sectionText ?? ''}\n\n${support}`, requirements, query);
+                c.retrievalQuality = assessRetrieval(c.heading, `${c.sectionText ?? ''}\n\n${support}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false ? {
+                    pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
+                } : undefined);
                 if (c.retrievalQuality.status !== 'direct') continue;
             }
             let chain: string[] = [];

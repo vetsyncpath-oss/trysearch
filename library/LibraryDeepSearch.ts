@@ -1,4 +1,4 @@
-import { qualityRank } from './RetrievalQuality';
+import { qualityRank, assessRetrieval, searchRequirements } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
@@ -164,6 +164,10 @@ export class LibraryDeepSearch {
         const result = await awaitSearch(qs.execution, () => this.deepExtractPage(state, qs));
         const proof = state.best?.originalBodyEvidence;
         if (proof?.status === 'confirmed' && proof.current?.() !== false && state.best && state.link) {
+            const proximityContext = { pages: proof.pages.map(p => ({page: p.page, text: p.snippet})),
+                chapter: {from: proof.from, to: proof.to, verified: true} };
+            for (const hit of result.hits) if (hit.filePath === state.best.filePath && hit.heading === state.best.heading)
+                hit.proximityContext = proximityContext;
             for (const page of proof.pages) {
                 qs.execution?.check();
                 if (qs.execution?.needsYield()) await qs.execution.yield();
@@ -172,7 +176,7 @@ export class LibraryDeepSearch {
                 if (result.hits.some(h => h.pdfName === state.link!.linktext && h.pdfPage === page.page
                     && h.text?.includes(page.snippet))) continue;
                 result.hits.push({ noteName: state.best.noteName, filePath: state.best.filePath,
-                    heading: state.best.heading, source: 'section', text: page.snippet,
+                    heading: state.best.heading, source: 'section', text: page.snippet, proximityContext,
                     pdfName: state.link.linktext, pdfPage: page.page,
                     rawCite: this.host.makeCiteWithAlias(state.link.linktext, page.page) });
             }
@@ -479,6 +483,16 @@ export class LibraryDeepSearch {
         }
 
         // Confirmation may reorder hits. Keep scores/evidence attached to source identity.
+        const requirements = searchRequirements(concepts, qs);
+        for (const hit of confirmed) {
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            if (!candidate || !hit.bodySnippet || !hit.bodyPage) continue;
+            const quality = assessRetrieval(candidate.heading, hit.bodySnippet, requirements,
+                qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+                { pages: [{page: hit.bodyPage, text: hit.bodySnippet}] });
+            if (quality.status === 'direct' && qualityRank(quality) > qualityRank(candidate.retrievalQuality))
+                candidate.retrievalQuality = quality;
+        }
         const reranked = confirmed.flatMap(hit => {
             const original = resolvedWithScore.find(r => r.hit.filePath === hit.filePath && r.hit.heading === hit.heading);
             const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);

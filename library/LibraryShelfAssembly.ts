@@ -156,10 +156,18 @@ export class LibraryShelfAssembly {
                     continue;
                 }
             }
-            if (hit) { hit.retrievalScore = c.score; hit.headingChain = c.headingChain; }
+            if (hit) {
+                hit.retrievalScore = c.score; hit.headingChain = c.headingChain;
+                const proof = c.originalBodyEvidence;
+                if (proof?.status === 'confirmed' && proof.current?.() !== false) hit.proximityContext = {
+                    pages: proof.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: proof.from, to: proof.to, verified: true},
+                };
+            }
             if (hit && requirements.length) {
                 hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements,
-                    qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '');
+                    qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+                    hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
                 if (hit.retrievalQuality.status !== 'direct') {
                     DebugLogger.lib.info('resolved hit rejected', { heading: c.heading, filePath: c.filePath,
                         reason: hit.retrievalQuality.reason, retrievalQuality: hit.retrievalQuality });

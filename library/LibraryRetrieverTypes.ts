@@ -38,6 +38,7 @@ export interface ConceptLike {
 }
 
 export interface LibraryHit {
+    proximityContext?: import('./SearchProximity').ProximityContext;
     headingChain?: string[];
     retrievalScore?: number;
     retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;

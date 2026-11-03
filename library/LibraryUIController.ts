@@ -1,3 +1,4 @@
+import { prepareShelfNavigation } from './ShelfNavigation';
 // ============================================================================
 //  LibraryUIController.ts
 //
@@ -720,7 +721,7 @@ export class LibraryUIController {
                 .setIcon('book-open')
                 .onClick(() => {
                     dropdown.remove();
-                    this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+                    this.switchShelfEntry(msgId, entry);
                 })
             );
         } else {
@@ -744,7 +745,8 @@ export class LibraryUIController {
                 .onClick(() => {
                     dropdown.remove();
                     // [D18] Instead of modal, switch to chapter then focus input
-                    this.view.handleLibrarySwitchWithQuery?.(msgId, index);
+                    const target = prepareShelfNavigation(this.view, msgId, entry);
+                    if (target >= 0) this.view.handleLibrarySwitchWithQuery?.(msgId, target);
                 })
             );
         } else {
@@ -811,7 +813,8 @@ export class LibraryUIController {
                         if (dropdown) dropdown.remove();
                         if (dropdown) {
                             // Shelf entry context
-                            this.view.handleLibrarySwitchWithPrompt?.(msgId, index, prompt);
+                            const target = prepareShelfNavigation(this.view, msgId, entry);
+                            if (target >= 0) this.view.handleLibrarySwitchWithPrompt?.(msgId, target, prompt);
                         } else {
                             // Whole chapter context — use whole chapter version
                             this.view.handleLibraryWholeChapterWithPrompt?.(msgId, prompt);
@@ -837,7 +840,8 @@ export class LibraryUIController {
                     // Раньше: dropdown.remove() + toggleBooksDropdown(footerEl,…)
                     // после rerenderLastLibraryFooter — footerEl был уже
                     // откреплён, новый dropdown рождался в отсоединённом дереве.
-                    this.view.toggleShelfSelection(msgId, index);
+                    const target = prepareShelfNavigation(this.view, msgId, entry);
+                    if (target >= 0) this.view.toggleShelfSelection(msgId, target);
                 })
             );
         }
@@ -1563,10 +1567,10 @@ export class LibraryUIController {
                 e.preventDefault();
                 if (searchState.selectedIdx >= 0 && searchState.selectedIdx < searchState.filteredIndices.length) {
                     const selectedShelfIdx = searchState.filteredIndices[searchState.selectedIdx];
-                    const entry = shelf[selectedShelfIdx];
+                    const entry = getShelf()[selectedShelfIdx];
                     if (entry) {
                         // Имитируем клик по entry — вызываем тот же handler.
-                        this.view.handleLibrarySwitchToShelfIndex(msgId, selectedShelfIdx);
+                        this.switchShelfEntry(msgId, entry, footer.cursor);
                     }
                 }
             } else if (e.key === 'Escape') {
@@ -1868,13 +1872,14 @@ export class LibraryUIController {
                 // Раньше: dropdown.remove() + toggleBooksDropdown(footerEl,…) с
                 // уже откреплённым после rerenderLastLibraryFooter элементом —
                 // dropdown «закрывался» на каждом выделении.
-                this.view.toggleShelfSelection(msgId, index);
+                const target = prepareShelfNavigation(this.view, msgId, entry, footer.cursor);
+                if (target >= 0) this.view.toggleShelfSelection(msgId, target);
                 return;
             }
             e.preventDefault();
             e.stopImmediatePropagation();
             dropdown.remove();
-            this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+            this.switchShelfEntry(msgId, entry, footer.cursor);
         };
 
         // [F4 FIX] Правый клик — context menu (вместо toggle selection).
@@ -1928,6 +1933,12 @@ export class LibraryUIController {
      *      открывается сама статья, «как книга на главе»: курсор — на
      *      заголовке совпавшего раздела (или начало заметки).
      */
+    private switchShelfEntry(msgId: string, entry: ShelfEntry, cursor?: LibraryCursor): void {
+        const index = prepareShelfNavigation(this.view, msgId, entry, cursor);
+        if (index < 0) { new Notice('Полка изменилась: откройте список глав заново.'); return; }
+        void this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+    }
+
     private openShelfEntryDirect(entry: any): void {
         try {
             if (!entry) return;

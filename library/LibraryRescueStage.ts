@@ -128,7 +128,7 @@ export function computeCoverageScore(bundle: LibraryBundle, telemetry: QueryRole
     if (!bundle?.hits?.length) return 0;
     if (requirements?.length) {
         return Math.max(...bundle.hits.map(hit => {
-            const proof = assessRetrieval(hit.heading, hit.text, requirements);
+            const proof = assessRetrieval(hit.heading, hit.text, requirements, '', hit.proximityContext ?? (hit.pdfPage ? {pages:[{page:hit.pdfPage,text:hit.text}]} : undefined));
             return proof.status === 'incidental' ? 0 : proof.matched.length / Math.max(1, proof.matched.length + proof.missing.length);
         }));
     }

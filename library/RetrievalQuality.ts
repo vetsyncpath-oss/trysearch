@@ -1,3 +1,4 @@
+import { scoreProximity, normalizeProximityContext, type ProximityConcept, type ProximityContext, type ProximityScore } from './SearchProximity';
 import { detectIntentConcepts } from '../concepts/IntentResolver';
 import { directionConflict } from './QueryConstraints';
 import { extractSpeciesMentioned } from './LibraryScoring';
@@ -10,6 +11,8 @@ import { LIBRARY_CURSOR_VERSION } from './LibraryRetrieverTypes';
 import type { ShelfEntry } from './LibraryRetrieverTypes';
 
 export interface SearchRequirement {
+    /** Soft aspects participate in ranking, not mandatory coverage. Stored once on the first requirement. */
+    aspects?: ProximityConcept[];
     source: string;
     terms: string[];
     main: boolean;
@@ -19,6 +22,7 @@ export interface SearchRequirement {
 }
 
 export interface RetrievalQuality {
+    proximity?: ProximityScore;
     status: 'direct' | 'partial' | 'incidental' | 'unverified';
     matched: string[];
     missing: string[];
@@ -52,6 +56,10 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
             : /^(остр|acute)/iu.test(r.source) ? ['острый', 'acute'] : [];
         r.terms = [...new Set([...r.terms, ...qualifiers, ...(qs?.rescueAliases?.[r.source] ?? [])])];
     }
+    if (requirements.length) requirements[0].aspects = concepts.filter(c =>
+        !requirements.some(r => r.source === c.source) && c.class === 'subsubject').map(c => ({
+            source: c.source, terms: [...new Set([...c.terms, ...(c.synonyms ?? [])])], abbreviations: c.abbreviations,
+        }));
     return requirements;
 }
 
@@ -70,11 +78,12 @@ function matches(text: string, r: SearchRequirement): { strong: boolean; weak: b
     return { strong, weak };
 }
 
-/** One bounded passage must satisfy the query; evidence is never pooled across hits. */
+/** Source-local coverage: paragraph, explicit page or verified chapter; never unrelated hits. */
 export function assessRetrieval(
     heading: string, text: string, requirements: readonly SearchRequirement[],
-    query = '',
+    query = '', context?: ProximityContext,
 ): RetrievalQuality {
+    context = normalizeProximityContext(context);
     const title = stripPdfWikilinks(heading ?? '');
     const body = stripPdfWikilinks(text ?? '');
     const contradiction = directionConflict(query, title);
@@ -82,17 +91,21 @@ export function assessRetrieval(
     const topicTitle = title.replace(/^\d+(?:\.\d+)*[.\s-]+/, '').split(/\.\s+(?=[A-ZА-Я])/)[0];
     const topicAligned = required.length > 0 && required.every(r => matches(topicTitle, r).strong);
     const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => [...extractSpeciesMentioned(r.terms.join(' '))]));
-    // Produce windows lazily. Once a direct passage is found, no later passage
-    // can improve its rank (topicAligned is fixed for the whole source).
-    function* passages(): Generator<string> {
-        if (!body.trim()) yield '';
-        for (const paragraph of body.split(/\n\s*\n/)) {
-            for (let i = 0; i < paragraph.length; i += 600) yield paragraph.slice(i, i + 1200);
-        }
+    // Distance is a rank, not a 1200-character exclusion threshold.
+    const rankingConcepts = [...requirements.filter(r => !r.species), ...requirements.flatMap(r => r.aspects ?? [])];
+    const proximity = scoreProximity(title, body, rankingConcepts, context);
+    function* passages(): Generator<{ text: string; scope?: ProximityContext }> {
+        if (!body.trim()) yield { text: '' };
+        for (const paragraph of body.split(/\n\s*\n/)) yield { text: paragraph };
+        for (const page of context?.pages ?? []) yield { text: page.text, scope: { pages: [page] } };
+        const chapter = context?.chapter;
+        if (chapter?.verified === true && context!.pages.every(p => p.page >= chapter.from && p.page <= chapter.to))
+            yield { text: context!.pages.map(p => p.text).join('\n\n'), scope: context };
     }
     let best: RetrievalQuality = { status: 'unverified', matched: [], missing: required.map(r => r.source),
-        weak: [], topicAligned, reason: 'no-source-evidence', evidence: '' };
-    for (const passage of passages()) {
+        weak: [], topicAligned, proximity, reason: 'no-source-evidence', evidence: '' };
+    for (const unit of passages()) {
+        const passage = unit.text;
         const source = `${title}\n${passage}`;
         const found = required.map(r => matches(source, r));
         const matched = required.filter((_, i) => found[i].strong).map(r => r.source);
@@ -107,18 +120,30 @@ export function assessRetrieval(
             : missing.length ? matched.length || weak.length ? 'partial' : 'unverified'
             : caution && !asksCaution ? 'incidental' : 'direct';
         const q: RetrievalQuality = { status, matched, missing, weak, topicAligned,
+            proximity: scoreProximity(title, passage, rankingConcepts, unit.scope),
             reason: contradiction ? 'opposite-direction' : speciesConflict ? 'species-conflict' : status === 'incidental' ? 'contraindication-mention'
                 : missing.length ? 'missing-required-concepts' : 'local-source-evidence',
-            evidence: passage.slice(0, 1200) };
+            evidence: passage };
         if (qualityRank(q) > qualityRank(best) || (qualityRank(q) === qualityRank(best) && matched.length > best.matched.length)) best = q;
-        if (q.status === 'direct') return q;
+        if (q.status === 'direct' && (q.proximity?.level ?? 0) >= proximity.level) return q;
     }
     return best;
 }
 
+export function shelfProximityContext(entry: ShelfEntry): ProximityContext | undefined {
+    const chapter = entry.chapterEvidence;
+    if (chapter?.verified === true) return { pages: chapter.pages.map(p => ({ page: p.page, text: p.snippet })), chapter };
+    const proof = entry.originalBodyEvidence;
+    if (proof?.status === 'confirmed' && proof.current?.() !== false)
+        return { pages: proof.pages.map(p => ({ page: p.page, text: p.snippet })), chapter: { from: proof.from, to: proof.to, verified: true } };
+    return entry.page && entry.matchExcerpt ? { pages: [{ page: entry.page, text: entry.matchExcerpt }] } : undefined;
+}
+
 export function qualityRank(q?: RetrievalQuality): number {
     if (!q) return 0;
-    return q.status === 'direct' ? (q.topicAligned ? 4 : 3) : q.status === 'partial' ? 2 : q.status === 'incidental' ? 1 : 0;
+    return q.status === 'direct' ? 100 + (q.proximity?.level ?? 0) * 10 + (q.topicAligned ? 1 : 0)
+        + Math.min(0.9, 1 / (1 + (q.proximity?.span ?? 1000)))
+        : q.status === 'partial' ? 2 : q.status === 'incidental' ? 1 : 0;
 }
 
 /** A partial source may be browsed, but never silently becomes the answer.
@@ -141,7 +166,8 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         if (seen.has(key)) return false;
         seen.add(key); return true;
     });
-    const direct = distinct.filter(e => e.retrievalQuality?.status === 'direct');
+    const direct = distinct.filter(e => e.retrievalQuality?.status === 'direct')
+        .sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
     const partial = distinct.filter(e => isShelfAlternative(e.retrievalQuality, requirements))
         .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length || b.score - a.score)
         .slice(0, Math.max(0, target - direct.length));
@@ -165,7 +191,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
     const rejected = bundle.qualityDiagnostics?.rejected ?? [];
     bundle.hits = bundle.hits.filter(hit => {
-        hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements, query);
+        hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
         if (hit.retrievalQuality.status === 'direct') return true;
         if (opts.allowPartialHit && isShelfAlternative(hit.retrievalQuality, requirements)) return true;
         rejected.push({ key: resultKey(hit.filePath, hit.heading), heading: hit.heading, ...hit.retrievalQuality });
@@ -179,7 +205,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n')
                 ?? (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
                 ?? entry.matchExcerpt ?? '';
-            entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval([...(entry.headingChain ?? []), entry.heading].join('\n'), support, requirements, query);
+            entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval([...(entry.headingChain ?? []), entry.heading].join('\n'), support, requirements, query, shelfProximityContext(entry));
         }
         bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
         // Explicit navigation may target a partial source beyond the refill cap.

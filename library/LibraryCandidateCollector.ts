@@ -2624,7 +2624,10 @@ export class LibraryCandidateCollector {
             for (const c of candidates) {
                 const proof = c.originalBodyEvidence?.current?.() !== false
                     ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
-                c.retrievalQuality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query);
+                c.retrievalQuality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false ? {
+                    pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
+                } : undefined);
             }
         }
         if (!supportedResultCount(candidates)) await verifyCandidatePages(this.host, candidates, concepts, qs);

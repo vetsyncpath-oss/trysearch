@@ -33,7 +33,7 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
             for (const page of pages) {
                 const text = texts.get(page);
                 if (!text) continue;
-                const quality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), text, requirements, query);
+                const quality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), text, requirements, query, { pages: [{ page, text }] });
                 DebugLogger.lib?.info?.('candidate page proof', { heading: c.heading, pdfPath: pdf.path, translationPath: file.path, page, chars: text.length, status: quality.status, missing: quality.missing });
                 if (quality.status !== 'direct') continue;
                 c.retrievalQuality = quality;

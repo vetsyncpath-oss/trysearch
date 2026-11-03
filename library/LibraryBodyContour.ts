@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -840,11 +840,18 @@ export class LibraryBodyContour {
         source: { bookName: string; outlinePath: string; heading: string; pdfLinktext?: string },
     ): void {
         if (!source.pdfLinktext) return;
+        const proximityContext = evidence?.verified === true ? {
+            pages: evidence.pages.map(p => ({ page: p.page, text: p.snippet })), chapter: evidence,
+        } : undefined;
+        if (proximityContext) for (const hit of bundle.hits) {
+            if (hit.filePath === source.outlinePath && hit.heading === source.heading && hit.pdfName === source.pdfLinktext)
+                hit.proximityContext = proximityContext;
+        }
         for (const support of evidence?.pages ?? []) {
             if (bundle.hits.some(h => h.pdfName === source.pdfLinktext && h.pdfPage === support.page)) continue;
             bundle.hits.push({
                 noteName: source.bookName, filePath: source.outlinePath, heading: source.heading,
-                text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
+                proximityContext, text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
                 rawCite: this.host.makeCiteWithAlias(source.pdfLinktext, support.page),
             });
         }
@@ -1244,7 +1251,7 @@ export class LibraryBodyContour {
         // постраничными — поведение не хуже исходного.
         if (opts.requirements?.length) for (const entry of shelf) {
             const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n') ?? entry.matchExcerpt ?? '';
-            entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '');
+            entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '', shelfProximityContext(entry));
         }
         const pagesIn = shelf.length;
         const dedupedShelf = dedupeBodyShelfByChapter(opts.requirements?.length
