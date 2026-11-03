@@ -1,3 +1,4 @@
+import { verifyCandidatePages } from './CandidatePageProof';
 import { assessRetrieval, searchRequirements, freshSearchBundle, isShelfAlternative } from './RetrievalQuality';
 import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
@@ -1315,6 +1316,12 @@ export class LibraryCandidateCollector {
                     coPage = [...first].some(p => rest.every(s => s.has(p)));
                 }
 
+                // Preserve page addresses for bounded source verification before recovery.
+                const pageCounts = new Map<number, number>();
+                for (const pages of corePages) for (const page of pages) pageCounts.set(page, (pageCounts.get(page) ?? 0) + 1);
+                c.indexPageHints = { translationPath: transPath, from: rangeStart, to: rangeEnd,
+                    pages: [...pageCounts.keys()].sort((a, b) => pageCounts.get(b)! - pageCounts.get(a)! || a - b).slice(0, 3) };
+
                 // L1-результаты на кандидата (для трейса/дебага + L2).
                 (c as any).l1Presence = presence;
                 (c as any).l1CoPage = coPage;
@@ -2620,6 +2627,7 @@ export class LibraryCandidateCollector {
                 c.retrievalQuality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query);
             }
         }
+        if (!supportedResultCount(candidates)) await verifyCandidatePages(this.host, candidates, concepts, qs);
         const supportedCount = supportedResultCount(candidates);
         DebugLogger.lib?.info?.('query requirement gate', {
             candidates: candidates.length, supported: supportedCount,

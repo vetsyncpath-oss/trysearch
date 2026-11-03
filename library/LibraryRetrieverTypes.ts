@@ -683,6 +683,8 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    indexPageHints?: { translationPath: string; from: number; to: number; pages: number[] };
+    resolvedPageProof?: { pdfPath: string; translationPath: string; page: number; text: string; current: () => boolean };
     headingChain?: string[];
     retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;

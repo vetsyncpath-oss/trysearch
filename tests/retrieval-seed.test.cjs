@@ -8,9 +8,9 @@ for(const cls of ['species','subsubject','intent','generic','anatomy','procedure
  const main=c('трихобластома','nosology',true,['трихобластома','trichoblastoma']);
  const extra=c(cls==='species'?'кошки':'морфология',cls,false,cls==='species'?['кошки','cat','cats','feline']:['морфология','morphology']);
  const concepts=[main,extra],stats={df:new Map([[main.terms[0],2],[extra.terms[0],20]]),corpusPages:100};
- const plan=planner.buildSearchPlan(concepts,stats);assert.equal(plan.driver.concept.source,main.source);assert.equal(plan.R_hard.length,2);
+ const plan=planner.buildSearchPlan(concepts,stats);assert.equal(plan.driver.concept.source,main.source);assert.equal(plan.R_hard.length,cls==='subsubject'?1:2);
  let sent;const p=probe();const result=await p.executeLibrarySearch({searchByTerms:async terms=>{sent=terms;return[{filePath:'main.md'}];}},null,[],[],[],{},concepts,plan);
- assert.deepEqual(sent,main.terms);assert.equal(result.results.length,1);assert.equal(plan.R_hard[1].concept,extra);
+ assert.deepEqual(sent,main.terms);assert.equal(result.results.length,1);assert.equal((cls==='subsubject'?plan.R_soft[0]:plan.R_hard[1]).concept,extra);
 });
 test('soft morphology remains in the full plan but is not an OR retrieval branch',async()=>{
  const concepts=[c('трихобластома','nosology',true),c('морфология','subsubject',false)];

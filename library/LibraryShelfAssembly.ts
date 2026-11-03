@@ -99,7 +99,13 @@ export class LibraryShelfAssembly {
             if (deliveredBooks.has(resultKey(c.filePath, c.heading))) continue;
             let hit: LibraryHit | null = null;
 
-            if (resolvePdf) {
+            const proof = c.resolvedPageProof;
+            if (resolvePdf && proof?.current()) {
+                hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
+                    text: proof.text, source: 'pdf', pdfName: proof.pdfPath, pdfPage: proof.page,
+                    rawCite: this.host.makeCiteWithAlias(proof.pdfPath, proof.page) };
+            }
+            if (resolvePdf && !hit) {
                 const link = await this.host.extractPdfLink(c.filePath, c.heading, c.headingRaw, contentCache);
                 if (link) {
                     const chap = await this.resolveChapterRelevantPages(c.filePath, link, scoreTokens, contentCache);

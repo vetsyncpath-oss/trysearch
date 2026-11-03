@@ -1136,7 +1136,10 @@ export async function buildConcepts(
         const llmResults = await Promise.all(
             tokensNeedingLlm.map(async ({ token, lower }) => {
                 try {
-                    const aliases = await getAliases(token, aliasState, plugin);
+                    const cls = classifications.get(lower);
+                    const aliases = cls?.class === 'subsubject'
+                        ? getSubsubjectAliases(cls.canonical ?? lower, aliasState)
+                        : await getAliases(token, aliasState, plugin);
                     return { lower, aliases };
                 } catch (e) {
                     DebugLogger.lib?.warn?.(

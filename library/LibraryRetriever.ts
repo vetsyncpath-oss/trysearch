@@ -1738,7 +1738,6 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 }
             }
             execution.check();
-            DebugLogger.lib?.debug?.('Search execution complete', execution.stats());
             bundle = await this.finalizeQueryQuality(bundle, qs);
             if (bundle.cursor?.resolvedHitShelf) {
                 const c = bundle.cursor;
@@ -1749,6 +1748,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     c.hasMoreInBook = c.currentPage < range.to;
                 }
             }
+            DebugLogger.lib?.debug?.('Search execution complete', execution.stats());
             this.endTrace(trace, bundle);
             // [HOTFIX-11] Дополнительный шанс при малой полке: НЕ await —
             // ответ по найденным кандидатам уже можно отдавать; расширение

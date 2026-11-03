@@ -67,3 +67,10 @@ test('a consumed cytological phrase does not suppress a separate clinical-sympto
  const {detectIntentConcepts}=load('concepts/IntentResolver');
  assert.deepEqual(detectIntentConcepts('лимфома цитологические признаки и симптомы').map(c=>c.source),['цитология','клинические признаки']);
 });
+
+test('bare section aspect is soft even with a cold corpus and uses built-in aliases',async()=>{
+ const p=await parse('трихобластома морфология');
+ assert.deepEqual(p.calls,[]);assert.deepEqual(p.plan.R_hard.map(x=>x.concept.source),['трихобластома']);
+ assert.deepEqual(p.plan.R_soft.map(x=>x.concept.source),['морфология']);
+ assert.ok(p.concepts.find(c=>c.source==='морфология').terms.includes('morphology'));
+});
