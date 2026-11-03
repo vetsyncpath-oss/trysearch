@@ -37,8 +37,12 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
                 DebugLogger.lib?.info?.('candidate page proof', { heading: c.heading, pdfPath: pdf.path, translationPath: file.path, page, chars: text.length, status: quality.status, missing: quality.missing });
                 if (quality.status !== 'direct') continue;
                 c.retrievalQuality = quality;
-                c.resolvedPageProof = { pdfPath: pdf.path, translationPath: file.path, page, text: quality.evidence || text, current };
-                c.originalBodyEvidence = { status: 'confirmed', from: page, to: page, perConcept: concepts.map(concept => requirements.some(r => r.source === concept.source)), pages: [{ page, snippet: quality.evidence || text }], current };
+                c.resolvedPageProof = Object.defineProperty(
+                    { pdfPath: pdf.path, translationPath: file.path, page, text: quality.evidence || text },
+                    'current', { value: current, enumerable: false },
+                ) as NonNullable<Candidate['resolvedPageProof']>;
+                c.originalBodyEvidence = { status: 'confirmed', from: page, to: page, perConcept: concepts.map(concept => requirements.some(r => r.source === concept.source)), pages: [{ page, snippet: quality.evidence || text }] };
+                Object.defineProperty(c.originalBodyEvidence, 'current', { value: current, enumerable: false });
                 break;
             }
         } catch (error) {

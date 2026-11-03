@@ -35,3 +35,17 @@ test('ordinary shelf delivery reuses the verified page with its own citation',as
  await s.resolvePdfAndAlternatives([f.candidate],[],true,[],bundle,concepts,f.qs);
  assert.equal(bundle.hits.length,1);assert.equal(bundle.hits[0].pdfPage,363);assert.equal(bundle.hits[0].rawCite,'Papich.pdf#page=363');assert.equal(bundle.hits[0].retrievalQuality.status,'direct');
 });
+test('page proof, candidate and complete shelf bundle support structuredClone without functions',async()=>{
+ const f=fixture();await verifyCandidatePages(f.host,[f.candidate],concepts,f.qs);
+ assert.equal(typeof f.candidate.resolvedPageProof.current,'function');
+ assert.equal(typeof f.candidate.originalBodyEvidence.current,'function');
+ const cloned=structuredClone(f.candidate);
+ assert.equal(cloned.resolvedPageProof.page,363);
+ assert.equal(cloned.originalBodyEvidence.current,undefined);
+ assert.equal(cloned.resolvedPageProof.current,undefined);
+ const bundle=load('library/RetrievalQuality').completeSearchBundle({hits:[{filePath:f.file.path,noteName:'Papich',heading:f.candidate.heading,text:f.candidate.resolvedPageProof.text,source:'pdf',pdfName:'Papich.pdf',pdfPage:363}],source:'library'},concepts,{...f.qs,shelfCandidates:[f.candidate]});
+ assert.doesNotThrow(()=>structuredClone(bundle));
+ load('pdf/TranslationDocumentStore').getTranslationDocumentStore(f.host.app).invalidate(f.file.path);
+ assert.equal(f.candidate.originalBodyEvidence.current(),false);
+ assert.equal(f.candidate.resolvedPageProof.current(),false);
+});

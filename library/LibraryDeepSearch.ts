@@ -478,11 +478,17 @@ export class LibraryDeepSearch {
             }
         }
 
-        const reranked = confirmed.map((hit, i) => ({
-            hit, originalScore: resolvedWithScore[i].originalScore,
-            finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
-        }));
-        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
+        // Confirmation may reorder hits. Keep scores/evidence attached to source identity.
+        const reranked = confirmed.flatMap(hit => {
+            const original = resolvedWithScore.find(r => r.hit.filePath === hit.filePath && r.hit.heading === hit.heading);
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            if (!original || !candidate) return [];
+            return [{ hit, originalScore: original.originalScore,
+                quality: qualityRank(candidate.retrievalQuality),
+                finalScore: original.originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost) }];
+        });
+        reranked.sort((a, b) => b.quality - a.quality
+            || Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
@@ -505,7 +511,7 @@ export class LibraryDeepSearch {
         let actualWinner = winner;
         if (currentBestBoost <= 1.0) {
             // Top-1 has no body match — find first candidate with bodyBoost > 1.0
-            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0);
+            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0 && r.quality >= (winner?.quality ?? 0));
             // [H-19 FIX] Allow same-file different-heading swap.
             // Раньше: filePath !== state.best.filePath — блокировал swap если
             // alternative в том же PDF но другая heading.

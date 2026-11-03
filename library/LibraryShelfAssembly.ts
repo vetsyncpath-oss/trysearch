@@ -100,7 +100,7 @@ export class LibraryShelfAssembly {
             let hit: LibraryHit | null = null;
 
             const proof = c.resolvedPageProof;
-            if (resolvePdf && proof?.current()) {
+            if (resolvePdf && proof?.current?.() === true) {
                 hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
                     text: proof.text, source: 'pdf', pdfName: proof.pdfPath, pdfPage: proof.page,
                     rawCite: this.host.makeCiteWithAlias(proof.pdfPath, proof.page) };
