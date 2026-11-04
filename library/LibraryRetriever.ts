@@ -1928,6 +1928,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 }
             }
 
+            // Rare-first content search must not depend on the rare word being
+            // present in a heading (e.g. rabbits inside a Lagomorphs chapter).
+            if (opts.deepMode === true) {
+                const indexedBody = await awaitSearch(qs.execution, () => this.bodyContour.tryIndexedRareBodySearch(
+                    concepts, opts, bundle, scoreTokens, qs,
+                ));
+                if (indexedBody) return indexedBody;
+            }
+
             // [STREAMLINE-2.3] Execute search — multi-pass с fallback hierarchy.
             const tStMultiPass = qs.trace?.mark(); // [PHASE 0 / G0]
             const { results, shouldReturn: searchEmpty, searchFailed } = await awaitSearch(qs.execution, () => this.cascade.executeMultiPassSearch(

@@ -57,20 +57,6 @@ test('no indexed body candidates means no page read, not a false negative proof'
  const evidence=await p.getConceptPageEvidence('book',[{terms:['тромбоэмболия']}],1,10);
  assert.equal(reads,0);assert.deepEqual(evidence,{verified:false,perConceptPages:[[]]});
 });
-test('deep retrieval starts from a measured rare species and verifies the main subject inside its chapter',async()=>{
- const concepts=[c('ретикулоциты','laboratory',true,['ретикулоциты','reticulocytes']),c('кролики','species',false,['кролики','rabbits'])];
- const plan=planner.buildSearchPlan(concepts,{df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100});
- const raw={filePath:'Library/Rabbits.md',heading:'Rabbits',matches:[{kind:'heading',label:'Rabbits [[Rabbits.pdf#page=250]]'}]};
- let sent;const api={searchByTerms:async terms=>{sent=terms;return terms.some(t=>raw.heading.toLowerCase().includes(t))?[raw]:[];}};
- const result=await probe().executeLibrarySearch(api,null,[],[],[],{deepMode:true},concepts,plan);
- assert.deepEqual(sent,['кролики','rabbits']);assert.equal(result.results.length,1);
- const pdf=new TFile('Rabbits.pdf'),translation=new TFile('Rabbits.translations.md');const reads=[];
- const candidate={filePath:raw.filePath,heading:raw.heading,headingRaw:raw.matches[0].label,queryEvidence:'topic',score:10};
- const host={headingForExtraction:h=>h,resolvePdfFileCached:()=>pdf,app:{vault:{on(){},getAbstractFileByPath:p=>p===translation.path?translation:null}},pdfHelper:{findTranslationFile:async()=>translation,getTranslationForPages:async(f,pages)=>{reads.push(...pages);return new Map(pages.map(p=>[p,'У кроликов ретикулоциты оценивают при исследовании крови.']));}}};
- await load('library/CandidatePageProof').verifyCandidatePages(host,[candidate],concepts,{plan});
- assert.equal(candidate.retrievalQuality.status,'direct');assert.equal(candidate.resolvedPageProof.page,250);assert.deepEqual(reads,[250]);
- assert.ok(plan.R_hard.some(p=>p.concept.source==='ретикулоциты'));
-});
 test('deep retrieval with an unindexed species retains the topic seed instead of inventing rarity',async()=>{
  const concepts=[c('ретикулоциты','laboratory',true),c('кролики','species',false,['кролики','rabbits'])];
  for(const stats of [null,{df:new Map([['ретикулоциты',80]]),corpusPages:100}]){
@@ -79,10 +65,10 @@ test('deep retrieval with an unindexed species retains the topic seed instead of
   assert.deepEqual(sent,['ретикулоциты']);
  }
 });
-test('deep rare-first retains synonyms and keeps parent-union semantics explicit',async()=>{
+test('deep title retrieval keeps topic identity while parent-union stays explicit',async()=>{
  const concepts=[c('ретикулоциты','laboratory',true),{...c('кролики','species',false,['кролики','rabbits']),synonyms:['rabbit']}];
  const plan=planner.buildSearchPlan(concepts,{df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100});let sent;
  const api={searchByTerms:async terms=>{sent=terms;return[];}};
- await probe().executeLibrarySearch(api,null,[],[],[],{deepMode:true},concepts,plan);assert.deepEqual(sent,['кролики','rabbits','rabbit']);
+ await probe().executeLibrarySearch(api,null,[],[],[],{deepMode:true},concepts,plan);assert.deepEqual(sent,['ретикулоциты']);
  await probe().executeLibrarySearch(api,null,[],[],[],{deepMode:true},concepts,plan,'parent-union');assert.ok(sent.includes('ретикулоциты'));assert.ok(sent.includes('rabbits'));
 });

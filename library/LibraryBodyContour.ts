@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext, freshSearchBundle } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -294,6 +294,29 @@ export class LibraryBodyContour {
      * @param bundle      Текущий bundle (мутируется — добавляется searchPath)
      * @param scoreTokens Токены для computeMatchedTerms (для подсветки в shelf)
      */
+    /** A measured rare context can live entirely in chapter text. Consult its
+     * indexed postings before unrelated title matches suppress body recovery. */
+    public async tryIndexedRareBodySearch(
+        concepts: Concept[], opts: LibraryGatherOptions, bundle: LibraryBundle,
+        scoreTokens: string[], qs: QueryState,
+    ): Promise<LibraryBundle | null> {
+        const plan = qs.plan;
+        const cache = this.host.plugin.bodySearchCache;
+        const topic = concepts.findIndex(c => c.isMain === true);
+        if (opts.deepMode !== true || opts.forceBodySearch || opts.forceLibraryMode
+            || this.host.plugin.settings?.bodySearchCacheEnabled === false
+            || !cache || typeof cache.searchBatch !== 'function'
+            || !plan || !planMatchesConcepts(plan, concepts) || plan.coldStart
+            || !plan.driver || plan.driver.unindexed || plan.driver.idx === topic
+            || plan.R_hard.length < 2) return null;
+        const result = await this.tryBodyFallback(concepts, opts, freshSearchBundle(bundle), scoreTokens, qs, undefined, true);
+        DebugLogger.lib?.info?.('deep indexed body entry', {
+            driver: plan.driver.concept.source, hits: result?.hits.length ?? 0,
+            headingIndependent: true, linearFallback: false,
+        });
+        return result?.hits.length ? result : null;
+    }
+
     public async tryBodyFallback(
         concepts: Concept[],
         opts: LibraryGatherOptions,
@@ -301,6 +324,7 @@ export class LibraryBodyContour {
         scoreTokens: string[] = [],
         qs: QueryState, // [Э3.1] состояние запроса
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
+        indexedOnly = false,
     ): Promise<LibraryBundle | null> {
         qs.execution?.check();
         if (concepts.length === 0) return null;
@@ -308,7 +332,7 @@ export class LibraryBodyContour {
             DebugLogger.lib?.info?.('tryBodyFallback: skipped (forceLibraryMode)');
             return null;
         }
-        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope));
+        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, indexedOnly));
         if (bodyMatches.length === 0) return null;
 
         // [W-5 / B-9 / Э1.7] Единое условие для бандла и курсора (пустой
@@ -338,6 +362,7 @@ export class LibraryBodyContour {
         opts: LibraryGatherOptions,
         qs: QueryState, // [Э3.1] состояние запроса
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
+        indexedOnly = false,
     ): Promise<BodyMatch[]> {
         qs.execution?.check();
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
@@ -492,6 +517,7 @@ export class LibraryBodyContour {
                         filesScanned: transPaths.length,
                         matchesFound: bodyMatches.length,
                     });
+                    if (indexedOnly) return bodyMatches;
                     // [FIX P2-12 / OVERHAUL] ЧАСТИЧНЫЙ фолбэк при непустом
                     // результате: termPages-индекс содержит только точные
                     // словарные токены — страница с «алопецией» (косвенный
@@ -619,6 +645,7 @@ export class LibraryBodyContour {
                         }
                     }
                 } else {
+                    if (indexedOnly) return [];
                     // transPaths пуст (translation plugin не загружен?) — fallback
                     bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                     // [Э5.11 / U-7] Кеш ВКЛЮЧЁН (useCache=true) — emergency-IDF
@@ -627,6 +654,10 @@ export class LibraryBodyContour {
                 }
             } catch (e) {
                 qs.execution?.check();
+                if (indexedOnly) {
+                    DebugLogger.lib?.warn?.('deep indexed body entry unavailable', { error: String(e) });
+                    return [];
+                }
                 DebugLogger.lib?.warn?.('tryBodyFallback: BodySearchCache failed, falling back to TranslationIndex', {
                     error: e instanceof Error ? e.message : String(e),
                 });
