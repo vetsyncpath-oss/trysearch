@@ -1737,7 +1737,7 @@ export class LibraryBodyContour {
             return bundle;
         }
 
-        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution, target.transFilePath));
         if (!transFile) {
             debug.warn('gatherBodySwitchToIndex: transFile not found', { pdfPath: pdfFile.path, targetIndex, page: target.page });
             // [C-19 FIX] Set navStatus для UI badge.
@@ -1915,10 +1915,6 @@ export class LibraryBodyContour {
             const f = this.host.app.vault.getAbstractFileByPath(target.transFilePath);
             if (f instanceof TFile) transFile = f;
         } catch { /* non-fatal: невалидный путь записи → фолбэк ниже (A-10) */ }
-        if (!transFile) {
-            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
-            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
-        }
 
         // PDF — для цитат/курсора/айди; при неудаче загрузка НЕ гейтится (A-6):
         // getTranslationForPage резолвит PDF сам из frontmatter перевода.
@@ -1929,6 +1925,15 @@ export class LibraryBodyContour {
             }
         } catch { /* non-fatal */ }
         if (!(pdfFile instanceof TFile)) pdfFile = null;
+        if (pdfFile) {
+            const resolved = await awaitSearch(opts.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile!, opts.execution, target.transFilePath));
+            if (resolved) transFile = resolved;
+        }
+        if (!transFile) {
+            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+
 
         // Диапазон главы — из записи (outline-резолв body-канала), кламп
         // MAX_CHAPTER_SPAN — тот же предел, что у outline-пути (A-7).

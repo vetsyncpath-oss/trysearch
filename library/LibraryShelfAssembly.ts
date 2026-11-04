@@ -359,20 +359,22 @@ export class LibraryShelfAssembly {
         // pdfHelper.findTranslationFile — у него slow path).
         const plugin = this.getTranslationPluginFast();
         if (!plugin?.pdfToMdMap) {
-            // Translation plugin не загружен — оставляем hasTranslation undefined.
-            // UI не покажет no-translation badges, но не зависнет.
+            // Missing map means unknown, not a cached negative badge.
+            for (const entry of shelf) entry.hasTranslation = entry.transFilePath
+                && this.host.app.vault.getAbstractFileByPath(entry.transFilePath) instanceof TFile ? true : undefined;
             return;
         }
 
         const debug = DebugLogger.lib;
         const t0 = Date.now();
         let resolvedCount = 0;
-        let withoutTranslationCount = 0;
+        let unknownTranslationCount = 0;
 
         for (const entry of shelf) {
             try {
-                // Если уже имеет pageCount > 0 — точно есть перевод
-                if (entry.pageCount != null && entry.pageCount > 0) {
+                // Counts and old badges are not proof that a file still exists.
+                entry.hasTranslation = undefined;
+                if (entry.transFilePath && this.host.app.vault.getAbstractFileByPath(entry.transFilePath) instanceof TFile) {
                     entry.hasTranslation = true;
                     resolvedCount++;
                     continue;
@@ -404,8 +406,8 @@ export class LibraryShelfAssembly {
                 // Fast path: O(1) lookup в pdfToMdMap.
                 const pdfF = this.host.resolvePdfFileCached(linktext, entry.outlinePath);
                 if (!(pdfF instanceof TFile)) {
-                    entry.hasTranslation = false;
-                    withoutTranslationCount++;
+                    entry.hasTranslation = undefined;
+                    unknownTranslationCount++;
                     continue;
                 }
 
@@ -421,12 +423,12 @@ export class LibraryShelfAssembly {
                         // больших файлов = зависание. pageCount заполняется
                         // лениво при клике (gatherSwitchBook).
                     } else {
-                        entry.hasTranslation = false;
-                        withoutTranslationCount++;
+                        entry.hasTranslation = undefined;
+                        unknownTranslationCount++;
                     }
                 } else {
-                    entry.hasTranslation = false;
-                    withoutTranslationCount++;
+                    entry.hasTranslation = undefined;
+                    unknownTranslationCount++;
                 }
             } catch {
                 // Не падаем на одной плохой записи — hasTranslation остаётся undefined.
@@ -436,8 +438,8 @@ export class LibraryShelfAssembly {
         debug?.info?.('preResolveShelfTranslations: done (fast path)', {
             shelfSize: shelf.length,
             withTranslation: resolvedCount,
-            withoutTranslation: withoutTranslationCount,
-            undefined: shelf.length - resolvedCount - withoutTranslationCount,
+            unknownTranslation: unknownTranslationCount,
+            undefined: shelf.length - resolvedCount - unknownTranslationCount,
             durationMs: Date.now() - t0,
         });
     }
