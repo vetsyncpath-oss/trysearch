@@ -16,15 +16,15 @@ test('source scope reads metadata only, includes library/linked/tagged sources, 
   readTagsByPath:p=>p.includes('tagged')?['данные_книги','гастроэнтерология']:[],aliasState:{domainRegistry:new Map([['gastro',{tags:['гастроэнтерология']}]])}};
  assert.deepEqual(librarySourceFiles(host,['gastro']).map(f=>f.path),['Elsewhere/tagged.md','Library/general.md','Elsewhere/linked.md']);assert.equal(reads,0);
 });
-test('shelf fills five from ranked partial sources without weakening the primary answer',()=>{
+test('shelf retains more than five ranked partial sources without weakening the primary answer',()=>{
  const b={note:null,hits:[{...hit}],source:'library',alternatives:[]};
  const candidates=Array.from({length:7},(_,i)=>({filePath:'alt'+i,noteName:'book'+i,heading:'Vomiting '+i,score:100-i,queryEvidence:'related',retrievalQuality:q.assessRetrieval('Vomiting '+i,'',req)}));
  q.completeSearchBundle(b,concepts,{shelfCandidates:candidates});
- assert.equal(b.hits.length,1);assert.equal(b.cursor.shelf.length,5);
+ assert.equal(b.hits.length,1);assert.equal(b.cursor.shelf.length,8);
  assert.equal(b.cursor.shelf[0].heading,hit.heading);
- assert.deepEqual(b.cursor.shelf.slice(1).map(e=>e.outlinePath),['alt0','alt1','alt2','alt3']);
+ assert.deepEqual(b.cursor.shelf.slice(1).map(e=>e.outlinePath),['alt0','alt1','alt2','alt3','alt4','alt5','alt6']);
  assert.ok(b.cursor.shelf.slice(1).every(e=>e.retrievalQuality.status==='partial'&&!e.isTopMatch));
- q.completeSearchBundle(b,concepts,{shelfCandidates:candidates});assert.equal(b.cursor.shelf.length,5);
+ q.completeSearchBundle(b,concepts,{shelfCandidates:candidates});assert.equal(b.cursor.shelf.length,8);
 });
 test('explicit shelf navigation can open a partial source; automatic answer validation cannot',()=>{
  const make=()=>({note:null,hits:[{...hit,heading:'Vomiting'}],source:'library',cursor:{searchRequirements:req,shelf:[entry('Vomiting','primary')],currentIndex:0}});

@@ -2631,6 +2631,8 @@ export class LibraryCandidateCollector {
             }
         }
         if (!supportedResultCount(candidates)) await verifyCandidatePages(this.host, candidates, concepts, qs);
+        // Capture alternatives before fallback can replace or return the primary pool.
+        qs.shelfCandidates = candidates.slice(0, 48);
         const supportedCount = supportedResultCount(candidates);
         DebugLogger.lib?.info?.('query requirement gate', {
             candidates: candidates.length, supported: supportedCount,
@@ -2711,7 +2713,7 @@ export class LibraryCandidateCollector {
                     afterDedup: candidates.length,
                     duplicatesRemoved: beforeMerge - candidates.length,
                 });
-            } else if (chain.bodyBundle && supportedCount === 0) {
+            } else if (chain.bodyBundle?.hits.length && supportedCount === 0) {
                 // With no supported topic, weak provider matches cannot veto body recovery.
                 qs.trace?.pass('bodyFallbackAfterExplosion'); // счётчик пассов
                 return { candidates: [], fallbackBundle: chain.bodyBundle };
@@ -2746,7 +2748,7 @@ export class LibraryCandidateCollector {
                 reason: 'unverified-source',
             });
         }
-        qs.shelfCandidates = candidates.slice(0, 48);
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...(qs.shelfCandidates ?? []), ...candidates]).slice(0, 48);
         return { candidates, fallbackBundle: null };
     }
 

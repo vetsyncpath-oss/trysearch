@@ -22,6 +22,8 @@ export interface SearchRequirement {
 }
 
 export interface RetrievalQuality {
+    aspectMatched?: string[];
+    aspectMissing?: string[];
     proximity?: ProximityScore;
     status: 'direct' | 'partial' | 'incidental' | 'unverified';
     matched: string[];
@@ -38,7 +40,7 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
     const hard = plan && plan.R.every(p => concepts[p.idx] === p.concept)
         ? plan.R_hard : buildSearchPlan(concepts, null).R_hard;
     const requirements: SearchRequirement[] = hard.map(p => ({
-        source: p.concept.source, terms: [...p.concept.terms],
+        source: p.concept.source, terms: [...new Set([p.concept.source, ...p.concept.terms, ...(p.concept.synonyms ?? [])])],
         main: p.concept.isMain === true, species: p.concept.class === 'species',
         abbreviations: [...(p.concept.abbreviations ?? [])], provenance: 'concept',
     }));
@@ -57,7 +59,7 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
         r.terms = [...new Set([...r.terms, ...qualifiers, ...(qs?.rescueAliases?.[r.source] ?? [])])];
     }
     if (requirements.length) requirements[0].aspects = concepts.filter(c =>
-        !requirements.some(r => r.source === c.source) && c.class === 'subsubject').map(c => ({
+        !requirements.some(r => r.source === c.source) && c.class !== 'species').map(c => ({
             source: c.source, terms: [...new Set([...c.terms, ...(c.synonyms ?? [])])], abbreviations: c.abbreviations,
         }));
     return requirements;
@@ -119,13 +121,16 @@ export function assessRetrieval(
         const status = contradiction || speciesConflict ? 'partial' : !required.length ? 'unverified'
             : missing.length ? matched.length || weak.length ? 'partial' : 'unverified'
             : caution && !asksCaution ? 'incidental' : 'direct';
+        const aspects = requirements.flatMap(r => r.aspects ?? []);
+        const aspectMatched = aspects.filter(a => matches(source, { ...a, abbreviations: a.abbreviations ?? [] } as SearchRequirement).strong).map(a => a.source);
         const q: RetrievalQuality = { status, matched, missing, weak, topicAligned,
+            aspectMatched, aspectMissing: aspects.filter(a => !aspectMatched.includes(a.source)).map(a => a.source),
             proximity: scoreProximity(title, passage, rankingConcepts, unit.scope),
             reason: contradiction ? 'opposite-direction' : speciesConflict ? 'species-conflict' : status === 'incidental' ? 'contraindication-mention'
                 : missing.length ? 'missing-required-concepts' : 'local-source-evidence',
             evidence: passage };
         if (qualityRank(q) > qualityRank(best) || (qualityRank(q) === qualityRank(best) && matched.length > best.matched.length)) best = q;
-        if (q.status === 'direct' && (q.proximity?.level ?? 0) >= proximity.level) return q;
+        if (q.status === 'direct' && !q.aspectMissing?.length && (q.proximity?.level ?? 0) >= proximity.level) return q;
     }
     return best;
 }
@@ -141,25 +146,31 @@ export function shelfProximityContext(entry: ShelfEntry): ProximityContext | und
 
 export function qualityRank(q?: RetrievalQuality): number {
     if (!q) return 0;
-    return q.status === 'direct' ? 100 + (q.proximity?.level ?? 0) * 10 + (q.topicAligned ? 1 : 0)
+    const aspectTotal = (q.aspectMatched?.length ?? 0) + (q.aspectMissing?.length ?? 0);
+    const aspectCoverage = aspectTotal ? (q.aspectMatched?.length ?? 0) / aspectTotal : 0;
+    return q.status === 'direct' ? 100 + 50 * aspectCoverage + (q.proximity?.level ?? 0) * 10 + (q.topicAligned ? 1 : 0)
         + Math.min(0.9, 1 / (1 + (q.proximity?.span ?? 1000)))
         : q.status === 'partial' ? 2 : q.status === 'incidental' ? 1 : 0;
 }
 
-/** A partial source may be browsed, but never silently becomes the answer.
- * It must cover a main subject (or half the requirements when none is main),
- * with no explicit direction/species conflict or incidental-only evidence. */
+/** A partial source remains explicitly partial, including fallback delivery.
+ * It must cover a subject anchor, with no explicit direction/species conflict
+ * or incidental-only evidence. */
 export function isShelfAlternative(q: RetrievalQuality | undefined, requirements: readonly SearchRequirement[]): boolean {
     if (!q || q.status !== 'partial' || q.reason !== 'missing-required-concepts' || !q.matched.length) return false;
     const required = requirements.filter(r => !r.species);
     const mains = required.filter(r => r.main);
-    return q.matched.length >= Math.ceil(required.length / 2)
-        && (!mains.length || mains.some(r => q.matched.includes(r.source)));
+    // A long modifier tail must not exclude a chapter about the actual subject.
+    // Without an explicit main (e.g. a procedure), anchor to the first concept,
+    // never to an uncovered modifier alone.
+    const anchors = mains.length ? mains : required.filter(r => r.provenance === 'concept').slice(0, 1);
+    return anchors.length ? anchors.some(r => q.matched.includes(r.source))
+        : q.matched.length >= Math.ceil(required.length / 2);
 }
 
-/** Keep direct sources first; fill only the shortfall from the best existing
- * partial candidates. No I/O, LLM call or fabricated source is needed. */
-export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], target = 5): ShelfEntry[] {
+/** Keep direct sources first, then bounded subject-backed alternatives.
+ * Five is a minimum goal, not a cap on useful partial chapters. No I/O. */
+export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], capacity = 24): ShelfEntry[] {
     const seen = new Set<string>();
     const distinct = entries.filter(e => {
         const key = resultKey(e.outlinePath, e.heading);
@@ -169,8 +180,9 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
     const direct = distinct.filter(e => e.retrievalQuality?.status === 'direct')
         .sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
     const partial = distinct.filter(e => isShelfAlternative(e.retrievalQuality, requirements))
-        .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length || b.score - a.score)
-        .slice(0, Math.max(0, target - direct.length));
+        .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
+            || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0) || b.score - a.score)
+        .slice(0, Math.max(0, capacity - direct.length));
     for (const e of partial) e.isTopMatch = false;
     return [...direct, ...partial];
 }
@@ -213,7 +225,8 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             && !bundle.cursor.shelf.includes(current)) bundle.cursor.shelf.push(current);
         const index = current ? bundle.cursor.shelf.indexOf(current) : -1;
         // Never silently point a cursor at a different chapter's text.
-        if (index >= 0 && (current?.retrievalQuality?.status === 'direct' || opts.allowPartialHit)) bundle.cursor.currentIndex = index;
+        if (index >= 0 && (current?.retrievalQuality?.status === 'direct' || opts.allowPartialHit
+            || (!bundle.hits.length && isShelfAlternative(current?.retrievalQuality, requirements)))) bundle.cursor.currentIndex = index;
         else delete bundle.cursor;
     }
     bundle.source = bundle.hits.length ? 'library' : 'none';
@@ -250,8 +263,10 @@ let resolvedSequence = 0;
 /** Branch-local results meet only here. Existing primary order is stable;
  * relative scores from independent channels are never compared. */
 export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>): LibraryBundle {
+    const originalHits = [...bundle.hits];
     validateSearchBundle(bundle, concepts, qs);
     const extra = qs.supplementalBundle;
+    const extraOriginalHits = extra && extra !== bundle ? [...extra.hits] : [];
     if (extra && extra !== bundle) {
         validateSearchBundle(extra, concepts, qs);
         if (!bundle.hits.length && extra.hits.length) bundle = extra;
@@ -261,6 +276,22 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
                 const key = resultKey(hit.filePath, hit.heading);
                 if (!keys.has(key) && bundle.hits.length < Math.max(1, qs.maxDeliveredHits ?? 6)) { keys.add(key); bundle.hits.push(hit); }
             }
+        }
+    }
+    // A source-backed partial result is preferable to a false empty result.
+    // Preserve its explicit partial status and missing concepts; never fabricate text.
+    if (!bundle.hits.length) {
+        const requirements = searchRequirements(concepts, qs);
+        const partialHits = [...originalHits, ...extraOriginalHits].filter(h => h.text?.trim()
+            && isShelfAlternative(h.retrievalQuality, requirements));
+        partialHits.sort((a, b) => (b.retrievalQuality?.matched.length ?? 0) - (a.retrievalQuality?.matched.length ?? 0)
+            || (b.retrievalQuality?.proximity?.level ?? 0) - (a.retrievalQuality?.proximity?.level ?? 0));
+        if (partialHits.length) {
+            bundle.hits = [partialHits[0]];
+            bundle.source = 'library';
+            // Do not attach a different chapter's cursor to this fallback text.
+            const current = bundle.cursor?.shelf[bundle.cursor.currentIndex];
+            if (current && resultKey(current.outlinePath, current.heading) !== resultKey(partialHits[0].filePath, partialHits[0].heading)) delete bundle.cursor;
         }
     }
     ensureHitShelf(bundle);

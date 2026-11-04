@@ -1517,7 +1517,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         const cursor = bundle.cursor;
         const original = bundle;
         bundle = completeSearchBundle(bundle, qs.resolvedConcepts ?? [], qs);
-        if (bundle.hits.length || !cursor) return bundle;
+        if (bundle.hits.some(h => h.retrievalQuality?.status === 'direct') || !cursor) return bundle;
         // A rejected top page must not hide other verified chapters already found.
         // Opening is bounded, shares cancellation, and is validated again on actual text.
         for (let index = 0; index < Math.min(3, cursor.shelf.length); index++) {
@@ -1525,7 +1525,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             const next = await awaitSearch(qs.execution, () => this.cursorNav.gatherSwitchToShelfIndex(cursor, index, { execution: qs.execution }));
             const checked = completeSearchBundle(next, qs.resolvedConcepts ?? [], qs);
             DebugLogger.lib.info('quality refill', { target: cursor.shelf[index]?.heading, hits: checked.hits.length });
-            if (checked.hits.length) {
+            if (checked.hits.some(h => h.retrievalQuality?.status === 'direct')) {
                 if (checked.qualityDiagnostics && original.qualityDiagnostics)
                     checked.qualityDiagnostics.rejected.unshift(...original.qualityDiagnostics.rejected);
                 return checked;

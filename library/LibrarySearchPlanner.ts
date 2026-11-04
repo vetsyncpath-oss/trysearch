@@ -124,7 +124,8 @@ export function buildSearchPlan(
     const corpusPages = dfCorpus?.corpusPages ?? 0;
 
     // R = концепты с термами ≥ 3 символов (§10.2).
-    const hasSubject = concepts.some(c => c.isMain === true && !SOFT_CLASSES.has(String(c.class)));
+    const hasSubject = concepts.some(c => (c.isMain === true || c.class === 'procedure')
+        && !SOFT_CLASSES.has(String(c.class)) && !detectIntentConcepts(c.source).length);
     // An explicit main subject makes detected intent a ranking preference, not
     // a second disease. Reuse the intent resolver, including dictionary-misclassified words.
     const isIntent = (c: Concept) => c.isMain !== true &&
@@ -192,8 +193,13 @@ export function buildSearchPlan(
 
     // A flat term list is an OR query. Additional concepts remain in R/R_hard
     // for verification; their aliases must not independently broaden retrieval.
-    const seed = driver ?? anchorHint ?? R[0] ?? null;
-    const terms = new Set((seed?.concept.terms ?? []).filter(t => t.length >= 3).map(t => t.toLowerCase()));
+    // Body/index verification may be rare-first, but a title provider must start
+    // from the topic. Otherwise adding an indexed modifier changes the entire
+    // retrieved pool (and loses chapters whose translation contains that modifier).
+    const topic = R.find(p => p.concept.isMain === true && !p.soft && p.concept.class !== 'species')
+        ?? R.find(p => p.concept.class === 'procedure' && !p.soft);
+    const seed = topic ?? driver ?? anchorHint ?? R[0] ?? null;
+    const terms = new Set((seed ? [seed.concept.source, ...seed.concept.terms, ...(seed.concept.synonyms ?? [])] : []).filter(t => t.length >= 3).map(t => t.toLowerCase()));
 
     return {
         R,

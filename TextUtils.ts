@@ -575,12 +575,25 @@ export function searchTermKey(term: string): string {
     return word;
 }
 
+/** Short vowel + й nouns have a three-letter stem, below the general stem
+ * floor (край/края, слой/слоев, гной/гноем). Enumerate whole forms instead of
+ * lowering that floor and enabling broad prefix/acronym matches. */
+function shortJotNounForms(word: string): string[] {
+    if (!/^[а-я]{2}[аео]й$/.test(word)) return [];
+    const stem = word.slice(0, -1);
+    return ['я', 'ю', 'ем', 'е', 'и', 'ев', 'ям', 'ями', 'ях'].map(end => stem + end);
+}
+
 /** One matching rule for single-word presence and TF; exact matches counted once. */
 function countInflectionMatches(haystack: string, needle: string, maxCount: number): number {
     if (!haystack || !needle || maxCount <= 0) return 0;
     const word = foldYo(needle.toLowerCase());
     let count = wbCountOccurrences(haystack, needle, maxCount);
     if (count >= maxCount) return count;
+    for (const form of shortJotNounForms(word)) {
+        count += wbCountOccurrences(haystack, form, maxCount - count);
+        if (count >= maxCount) return count;
+    }
     const key = searchTermKey(word);
     if (key.length < 4 || !/^[а-яa-z]+$/.test(key)) return count;
     const text = foldYo(haystack.toLowerCase());
@@ -1235,6 +1248,12 @@ export function termPagesGet(
     termLower: string,
 ): number[] | undefined {
     const term = foldYo(termLower.toLowerCase().trim());
+    const forms = shortJotNounForms(term);
+    if (forms.length) {
+        const pages = new Set<number>(termPages.get(term) ?? []);
+        for (const form of forms) for (const page of termPages.get(form) ?? []) pages.add(page);
+        return pages.size ? [...pages].sort((a, b) => a - b) : undefined;
+    }
     const direct = termPages.get(term);
     const key = searchTermKey(term);
     if (key === term) return direct;

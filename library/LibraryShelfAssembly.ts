@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, resultKey } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, qualityRank, resultKey, isShelfAlternative } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -91,6 +91,7 @@ export class LibraryShelfAssembly {
         const deliveredBooks = new Set<string>();
         const requirements = qs ? searchRequirements(concepts, qs) : [];
         const rejected = new Set<Candidate>();
+        const partialHits: LibraryHit[] = [];
         const requestedSpecies = new Set(concepts.filter(c => c.class === 'species')
             .flatMap(c => [...extractSpeciesMentioned(c.terms.join(' '))]));
         // Bounded refill; one delivered fragment per book remains the default.
@@ -168,6 +169,10 @@ export class LibraryShelfAssembly {
                 hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements,
                     qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
                     hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                if (isShelfAlternative(hit.retrievalQuality, requirements)) {
+                    partialHits.push(hit);
+                    continue; // keep searching for a full match before using partial text
+                }
                 if (hit.retrievalQuality.status !== 'direct') {
                     DebugLogger.lib.info('resolved hit rejected', { heading: c.heading, filePath: c.filePath,
                         reason: hit.retrievalQuality.reason, retrievalQuality: hit.retrievalQuality });
@@ -176,6 +181,13 @@ export class LibraryShelfAssembly {
             }
             if (hit) { bundle.hits.push(hit); deliveredBooks.add(resultKey(c.filePath, c.heading)); }
             else DebugLogger.lib.info('resolved hit unavailable', { heading: c.heading, filePath: c.filePath, reason: 'empty-extraction' });
+        }
+
+        if (!bundle.hits.length && partialHits.length) {
+            partialHits.sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
+                || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0));
+            bundle.hits.push(partialHits[0]);
+            deliveredBooks.add(resultKey(partialHits[0].filePath, partialHits[0].heading));
         }
 
         for (const c of unselected.filter(c => !deliveredBooks.has(resultKey(c.filePath, c.heading)) && !rejected.has(c)).slice(0, 5)) {

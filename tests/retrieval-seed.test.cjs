@@ -17,11 +17,11 @@ test('soft morphology remains in the full plan but is not an OR retrieval branch
  const plan=planner.buildSearchPlan(concepts,{df:new Map([['трихобластома',2],['морфология',90]]),corpusPages:100});
  assert.equal(plan.R_soft.length,1);assert.deepEqual(plan.phase1SearchTerms,['трихобластома']);assert.equal(plan.R.length,2);
 });
-test('a genuinely rare species can drive retrieval without deleting the main requirement',async()=>{
+test('rare species drives body verification while title retrieval retains the main topic',async()=>{
  const concepts=[c('ретикулоциты','laboratory',true),c('кролики','species',false,['кролики','rabbits'])];
  const plan=planner.buildSearchPlan(concepts,{df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100});
  let sent;await probe().executeLibrarySearch({searchByTerms:async terms=>{sent=terms;return[];}},null,[],[],[],{},concepts,plan);
- assert.deepEqual(sent,['кролики','rabbits']);assert.equal(plan.R_hard.length,2);
+ assert.deepEqual(sent,['ретикулоциты']);assert.equal(plan.driver.concept.source,'кролики');assert.equal(plan.R_hard.length,2);
 });
 test('cold-start and missing plans do not restore broad additional-term OR queries',async()=>{
  const concepts=[c('тромбоэмболия','nosology',true),c('кошки','species',false)];let sent;

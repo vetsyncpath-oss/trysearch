@@ -1750,8 +1750,7 @@ export class LibraryUIController {
             tooltipParts.push(`📄 Стр. ${entry.pageFrom}–${entry.pageTo} (${entry.pageCount} стр.)`);
         }
 
-        // The same source-backed preview appears inline and in the tooltip for every channel.
-        if (preview) tooltipParts.push(`${preview.label}: ${preview.text}`);
+        // Source preview is inline; tooltip keeps navigation and status only.
 
         // Status indicators (1 line)
         // [v1.2.1] Removed "★ топ-матч" from tooltip — user doesn't want it here.

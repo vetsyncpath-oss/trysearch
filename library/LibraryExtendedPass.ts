@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, type SearchRequirement } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, isShelfAlternative, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
@@ -2505,7 +2505,7 @@ export class LibraryExtendedPass {
                     pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
                     chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
                 } : undefined);
-                if (c.retrievalQuality.status !== 'direct') continue;
+                if (c.retrievalQuality.status !== 'direct' && !isShelfAlternative(c.retrievalQuality, requirements)) continue;
             }
             let chain: string[] = [];
             try {
