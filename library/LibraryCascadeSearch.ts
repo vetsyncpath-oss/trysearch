@@ -110,8 +110,8 @@ export class LibraryCascadeSearch {
                 maxHits,
             });
 
-            // Parent alternatives are routes to original-body verification. Normal
-            // retrieval uses one seed regardless of species/anatomy/subsubject class.
+            // Heading retrieval stays topic-first. Indexed rare-first content
+            // retrieval runs independently before this provider in deep mode.
             const retrievalTerms = retrievalMode === 'parent-union'
                 ? concepts.flatMap(c => c.terms).filter(t => t.length >= 3)
                 : plan?.phase1SearchTerms ?? [];
@@ -120,6 +120,7 @@ export class LibraryCascadeSearch {
             const sent = new Set(phase1SearchTerms);
             DebugLogger.lib?.info?.('Phase 1: provider retrieval seed', {
                 retrievalMode, driver: plan?.driver?.concept.source ?? null,
+                seedStrategy: retrievalMode === 'parent-union' ? 'parent-union' : 'topic-first',
                 requiredConcepts: plan?.R_hard.map(p => p.concept.source) ?? [],
                 seedTerms: phase1SearchTerms,
                 additionalTermsExcluded: [...new Set(additionalTerms.map(t => t.toLowerCase()))]

@@ -1,3 +1,6 @@
+// Default command now runs the 27-query diagnostic batch (GoldenBatchRunner).
+// The historical benchmark below remains available via runLegacyBaseline;
+// deep / weight / lattice developer commands retain their original suites.
 // ============================================================================
 //  GoldenRunner.ts
 //
@@ -28,7 +31,7 @@
 //                               при первом запуске).
 //
 //  Запуск: dev-команды main.ts — «Librarian: Golden baseline run (dev)»
-//  (runBaseline), weight sweep (runWeightSweep), mode lattice
+//  (runLegacyBaseline), weight sweep (runWeightSweep), mode lattice
 //  (runModeLattice). Не вызывается из продакшн-потока поиска.
 //
 //  Критерии закрытия ворота baseline (решение принимает разработчик по
@@ -41,6 +44,7 @@
 //  SearchTrace.ts: модуль без зависимостей, юнит-тестируется без Obsidian.
 // ============================================================================
 
+import { runGoldenBatch } from './GoldenBatchRunner';
 import { TFile, Notice } from 'obsidian';
 import type NoteAIAssistantPlugin from '../main';
 import type { LibraryBundle } from './LibraryRetrieverTypes';
@@ -322,7 +326,12 @@ export class GoldenRunner {
      * Основной сценарий: N traced-прогонов (default 3) + 1 trace-off прогон.
      * Возвращает путь отчёта (или бросает исключение).
      */
-    async runBaseline(runs = 3): Promise<string> {
+    async runBaseline(runs = 1): Promise<string> {
+        return runGoldenBatch(this.plugin, runs);
+    }
+
+    /** Historical regression suite, retained for explicit developer use. */
+    async runLegacyBaseline(runs = 3): Promise<string> {
         if (runs < 2) runs = 2; // детерминизм требует ≥2 прогонов
         const retriever: LibraryRetriever = this.plugin.libraryRetriever;  // измерительный контур — полный тип (harness, не потребитель)
         if (!retriever?.gather) {
@@ -708,7 +717,7 @@ export class GoldenRunner {
      *
      * Это КАРТА режимов, а не ворота: отчёт содержит снапшоты всех ячеек
      * (stableKey на запись — для оффлайн-диффа двух прогонов решётки);
-     * детерминизм-ворота остаются в runBaseline (3× прогоны).
+     * детерминизм-ворота остаются в runLegacyBaseline (3× прогоны).
      *
      * Определения осей:
      *   - cache on/off — settings.bodySearchCacheEnabled (выбор body-движка:
@@ -1484,7 +1493,7 @@ function computeMetrics(runsSnapshots: GoldenSnapshotEntry[][], markup: GoldenMa
         for (const e of run) {
             let qViol = false;
             for (const c of e.trace?.candidates ?? []) {
-                const s = (c as { score?: unknown }).score;
+                const s = c.rawScore ?? c.score;
                 if (typeof s === 'number' && Number.isFinite(s)) {
                     candidateScoreValues.push(s);
                     if (s < SHELF_SCORE_FLOOR || s > SHELF_SCORE_MAX) qViol = true;

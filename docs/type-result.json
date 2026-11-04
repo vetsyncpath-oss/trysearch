@@ -1,0 +1,22 @@
+{
+  "original": 249,
+  "current": 253,
+  "newDiagnostics": [
+    {
+      "key": "library/GoldenBatchRunner.ts 2307 Cannot find module 'obsidian' or its corresponding type declarations.",
+      "line": 1
+    },
+    {
+      "key": "library/GoldenBatchRunner.ts 2339 Property 'app' does not exist on type 'NoteAIAssistantPlugin'.",
+      "line": 54
+    },
+    {
+      "key": "library/GoldenBatchRunner.ts 2339 Property 'app' does not exist on type 'NoteAIAssistantPlugin'.",
+      "line": 73
+    },
+    {
+      "key": "library/GoldenBatchRunner.ts 2339 Property 'manifest' does not exist on type 'NoteAIAssistantPlugin'.",
+      "line": 79
+    }
+  ]
+}

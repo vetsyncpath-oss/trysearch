@@ -17,6 +17,7 @@
 
 import { wbContainsStem } from '../TextUtils';
 import { getEffectiveDomainTags } from './LibraryThematicTags';
+import { librarySourceFiles } from './LibrarySearchScope';
 import type { LibraryRetriever } from './LibraryRetriever';
 
 export class LibraryDomainIndex {
@@ -125,7 +126,7 @@ export class LibraryDomainIndex {
         for (const domain of domainMetadata.keys()) {
             this.host.domainChaptersCache.set(domain, []);
         }
-        const allFiles = this.host.app.vault.getMarkdownFiles();
+        const allFiles = librarySourceFiles(this.host);
         // [N12 FIX / ВОЛНА 6] Порциями по ~100 файлов с yieldToEventLoop:
         // тело имело модификатор async и НОЛЬ await (прогон V2; S4/L-36
         // «мёртвый защитный код») — обход getMarkdownFiles/тегов/стем-матчинга

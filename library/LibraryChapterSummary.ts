@@ -720,7 +720,9 @@ export class LibraryChapterSummary {
             // Формат строки: «▸ Heading — [[cite]]:» — cite уже содержит
             // «стр. N», номер страницы не дублируется; tableTag — суффикс
             // heading'а.
-            parts.push(`▸ ${cleanHeading}${tableTag} — ${cite}:\n${h.text}`);
+            const partial = h.retrievalQuality?.status === 'partial'
+                ? `Частично соответствующий источник, выбранный на полке. Не подтверждены условия: ${h.retrievalQuality.missing.join(', ')}.\n` : '';
+            parts.push(`${partial}▸ ${cleanHeading}${tableTag} — ${cite}:\n${h.text}`);
         }
 
         // Cross-book references: другие книги полки (не текущая) с match по

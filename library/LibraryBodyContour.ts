@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext, freshSearchBundle } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -293,6 +294,29 @@ export class LibraryBodyContour {
      * @param bundle      Текущий bundle (мутируется — добавляется searchPath)
      * @param scoreTokens Токены для computeMatchedTerms (для подсветки в shelf)
      */
+    /** A measured rare context can live entirely in chapter text. Consult its
+     * indexed postings before unrelated title matches suppress body recovery. */
+    public async tryIndexedRareBodySearch(
+        concepts: Concept[], opts: LibraryGatherOptions, bundle: LibraryBundle,
+        scoreTokens: string[], qs: QueryState,
+    ): Promise<LibraryBundle | null> {
+        const plan = qs.plan;
+        const cache = this.host.plugin.bodySearchCache;
+        const topic = concepts.findIndex(c => c.isMain === true);
+        if (opts.deepMode !== true || opts.forceBodySearch || opts.forceLibraryMode
+            || this.host.plugin.settings?.bodySearchCacheEnabled === false
+            || !cache || typeof cache.searchBatch !== 'function'
+            || !plan || !planMatchesConcepts(plan, concepts) || plan.coldStart
+            || !plan.driver || plan.driver.unindexed || plan.driver.idx === topic
+            || plan.R_hard.length < 2) return null;
+        const result = await this.tryBodyFallback(concepts, opts, freshSearchBundle(bundle), scoreTokens, qs, undefined, true);
+        DebugLogger.lib?.info?.('deep indexed body entry', {
+            driver: plan.driver.concept.source, hits: result?.hits.length ?? 0,
+            headingIndependent: true, linearFallback: false,
+        });
+        return result?.hits.length ? result : null;
+    }
+
     public async tryBodyFallback(
         concepts: Concept[],
         opts: LibraryGatherOptions,
@@ -300,6 +324,7 @@ export class LibraryBodyContour {
         scoreTokens: string[] = [],
         qs: QueryState, // [Э3.1] состояние запроса
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
+        indexedOnly = false,
     ): Promise<LibraryBundle | null> {
         qs.execution?.check();
         if (concepts.length === 0) return null;
@@ -307,7 +332,7 @@ export class LibraryBodyContour {
             DebugLogger.lib?.info?.('tryBodyFallback: skipped (forceLibraryMode)');
             return null;
         }
-        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope));
+        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, indexedOnly));
         if (bodyMatches.length === 0) return null;
 
         // [W-5 / B-9 / Э1.7] Единое условие для бандла и курсора (пустой
@@ -337,6 +362,7 @@ export class LibraryBodyContour {
         opts: LibraryGatherOptions,
         qs: QueryState, // [Э3.1] состояние запроса
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
+        indexedOnly = false,
     ): Promise<BodyMatch[]> {
         qs.execution?.check();
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
@@ -491,6 +517,7 @@ export class LibraryBodyContour {
                         filesScanned: transPaths.length,
                         matchesFound: bodyMatches.length,
                     });
+                    if (indexedOnly) return bodyMatches;
                     // [FIX P2-12 / OVERHAUL] ЧАСТИЧНЫЙ фолбэк при непустом
                     // результате: termPages-индекс содержит только точные
                     // словарные токены — страница с «алопецией» (косвенный
@@ -618,6 +645,7 @@ export class LibraryBodyContour {
                         }
                     }
                 } else {
+                    if (indexedOnly) return [];
                     // transPaths пуст (translation plugin не загружен?) — fallback
                     bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                     // [Э5.11 / U-7] Кеш ВКЛЮЧЁН (useCache=true) — emergency-IDF
@@ -626,6 +654,10 @@ export class LibraryBodyContour {
                 }
             } catch (e) {
                 qs.execution?.check();
+                if (indexedOnly) {
+                    DebugLogger.lib?.warn?.('deep indexed body entry unavailable', { error: String(e) });
+                    return [];
+                }
                 DebugLogger.lib?.warn?.('tryBodyFallback: BodySearchCache failed, falling back to TranslationIndex', {
                     error: e instanceof Error ? e.message : String(e),
                 });
@@ -661,7 +693,7 @@ export class LibraryBodyContour {
         // по Veterinary Surgical Oncology без перевода) больше не выполняется.
         // Применяется ТОЛЬКО при полном обходе (не в fast-path-скоупе —
         // анти-двойной-счёт III.5.6). Трейс-лог до/после — данные для ворот G4.
-        if (domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
+        if (bodyMatches.length > 0 && domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
             const domains = this.host.intake.queryDomains(qs, concepts);
             if (domains.length > 0) {
                 try {
@@ -790,6 +822,8 @@ export class LibraryBodyContour {
                 topBookName, topOutlinePath } =
             await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
                 execution: qs.execution,
+                requirements: searchRequirements(concepts, qs),
+                qualityQuery: qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
                 reverseLookupLimit: maxHits * 5,
                 kindWarmup: qs.se.kindAwareCollection === true,
                 trace: qs.trace ?? null, // [W1 / SPECIES-BY-NAME] счётчик speciesPenaltyByName
@@ -799,6 +833,7 @@ export class LibraryBodyContour {
                 // [KS-4 / P0-d] база капа полки основного body-пути.
                 maxHits,
             }));
+        if (shelf.length === 0) return bundle;
 
         // [Ф2 / III.3.5 — C5-гэп] preResolveShelfTranslations для body-полки:
         // до Ф2 вызывался ТОЛЬКО из deep-резолва — записи body-полки оставались
@@ -836,11 +871,18 @@ export class LibraryBodyContour {
         source: { bookName: string; outlinePath: string; heading: string; pdfLinktext?: string },
     ): void {
         if (!source.pdfLinktext) return;
+        const proximityContext = evidence?.verified === true ? {
+            pages: evidence.pages.map(p => ({ page: p.page, text: p.snippet })), chapter: evidence,
+        } : undefined;
+        if (proximityContext) for (const hit of bundle.hits) {
+            if (hit.filePath === source.outlinePath && hit.heading === source.heading && hit.pdfName === source.pdfLinktext)
+                hit.proximityContext = proximityContext;
+        }
         for (const support of evidence?.pages ?? []) {
             if (bundle.hits.some(h => h.pdfName === source.pdfLinktext && h.pdfPage === support.page)) continue;
             bundle.hits.push({
                 noteName: source.bookName, filePath: source.outlinePath, heading: source.heading,
-                text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
+                proximityContext, text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
                 rawCite: this.host.makeCiteWithAlias(source.pdfLinktext, support.page),
             });
         }
@@ -974,6 +1016,8 @@ export class LibraryBodyContour {
         concepts: Concept[] = [],
         opts: {
             execution?: import('./SearchExecution').SearchExecution;
+            requirements?: import('./RetrievalQuality').SearchRequirement[];
+            qualityQuery?: string;
             reverseLookupLimit?: number;
             kindWarmup?: boolean;
             /** [W1 / SPECIES-BY-NAME] Трейс вызывающего (qs.trace) — счётчик
@@ -1236,8 +1280,13 @@ export class LibraryBodyContour {
         // visited/currentPage/isTopMatch пересчитываются по новым индексам.
         // Записи без outline-резолва (за REVERSE_LOOKUP_LIMIT) остаются
         // постраничными — поведение не хуже исходного.
+        if (opts.requirements?.length) for (const entry of shelf) {
+            const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n') ?? entry.matchExcerpt ?? '';
+            entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '', shelfProximityContext(entry));
+        }
         const pagesIn = shelf.length;
-        const dedupedShelf = dedupeBodyShelfByChapter(shelf);
+        const dedupedShelf = dedupeBodyShelfByChapter(opts.requirements?.length
+            ? selectShelfEntries(shelf, opts.requirements) : shelf);
         if (dedupedShelf.length !== pagesIn) {
             DebugLogger.lib?.info?.('bodyBuildShelf: chapter dedup', {
                 pagesIn,
@@ -1376,7 +1425,8 @@ export class LibraryBodyContour {
         // [Ф2b] За флагом — пара топ-ГЛАВЫ (после G-пересортировки), а не
         // глобально лучшей CD-страницы: G-множитель coPages может поднять
         // многостраничную главу над одностраничной (поведение V7).
-        const effTopPair = concentrationTopPair ?? topPair;
+        finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+        const effTopPair = (finalShelf[0] && pairOf.get(finalShelf[0])) ?? concentrationTopPair ?? topPair;
         const top = effTopPair.m;
         const topHeading = effTopPair.heading; // = bodyMatchHeading(top.page, topOutline)
         const topOutline = effTopPair.outline;
@@ -1718,9 +1768,9 @@ export class LibraryBodyContour {
             return bundle;
         }
 
-        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution, target.transFilePath));
         if (!transFile) {
-            debug.warn('gatherBodySwitchToIndex: transFile not found');
+            debug.warn('gatherBodySwitchToIndex: transFile not found', { pdfPath: pdfFile.path, targetIndex, page: target.page });
             // [C-19 FIX] Set navStatus для UI badge.
             bundle.navStatus = 'cursor-translation-missing';
             return bundle;
@@ -1732,9 +1782,9 @@ export class LibraryBodyContour {
             transFile, target.page, pdfFile, this.host.headingForExtraction(target.heading),
          undefined, qs.execution));
         if (!pageText) {
-            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page });
+            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page, pdfPath: pdfFile.path, translationPath: transFile.path, heading: target.heading, targetIndex });
             // [C-19 FIX] Set navStatus + fallback hit (как bodyFetchPage).
-            bundle.navStatus = 'cursor-translation-missing';
+            bundle.navStatus = 'cursor-translation-page-empty';
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: target.bookName, outlinePath: target.outlinePath,
                 heading: target.heading,
@@ -1896,10 +1946,6 @@ export class LibraryBodyContour {
             const f = this.host.app.vault.getAbstractFileByPath(target.transFilePath);
             if (f instanceof TFile) transFile = f;
         } catch { /* non-fatal: невалидный путь записи → фолбэк ниже (A-10) */ }
-        if (!transFile) {
-            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
-            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
-        }
 
         // PDF — для цитат/курсора/айди; при неудаче загрузка НЕ гейтится (A-6):
         // getTranslationForPage резолвит PDF сам из frontmatter перевода.
@@ -1910,6 +1956,15 @@ export class LibraryBodyContour {
             }
         } catch { /* non-fatal */ }
         if (!(pdfFile instanceof TFile)) pdfFile = null;
+        if (pdfFile) {
+            const resolved = await awaitSearch(opts.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile!, opts.execution, target.transFilePath));
+            if (resolved) transFile = resolved;
+        }
+        if (!transFile) {
+            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+
 
         // Диапазон главы — из записи (outline-резолв body-канала), кламп
         // MAX_CHAPTER_SPAN — тот же предел, что у outline-пути (A-7).

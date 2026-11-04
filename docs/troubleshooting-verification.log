@@ -1,0 +1,245 @@
+✔ phrase verification preserves adjacency, inflections and sentence boundaries (4.194598ms)
+✔ postings co-occurrence cannot verify phrases or embedded abbreviations (2.20698ms)
+✔ language fragments and out-of-range neighbours cannot prove a phrase (0.514195ms)
+✔ chapter AND keeps page evidence separate and selects the rare anchor (0.804002ms)
+✔ chapter AND never combines different chapters, files or unknown boundaries (0.583ms)
+✔ rare-first candidate expansion excludes common-term pages in other chapters (0.260884ms)
+✔ cache: chapter AND recovers split-page query, page AND remains strict (65.177319ms)
+✔ cache: partial pages are aggregated before result caps (44.409421ms)
+✔ linear: chapter AND recovers split-page query, page AND remains strict (18.121586ms)
+✔ linear: partial pages are aggregated before result caps (36.469283ms)
+✔ references excluded from cache results cannot contribute chapter evidence (52.57599ms)
+✔ collector does not upgrade a candidate based only on phrase postings or a neighbouring chapter (241.75897ms)
+✔ evidence verification rejects a file invalidated during the text read (14.934528ms)
+✔ support context retains distinct page citations without duplicating an existing hit (9.811941ms)
+✔ outline ranges distinguish a real chapter end from an estimated last section (0.312671ms)
+✔ chapter scoring retains best page strength and does not count split evidence as co-page matches (46.661097ms)
+✔ shared body orchestration enables chapter matching and uses the rare driver (30.284894ms)
+✔ bodyCheckPass: confirms phrases through actual page text (13.519284ms)
+✔ a1TermPagesCitizenship: confirms phrases through actual page text (12.714169ms)
+ℹ tests 19
+ℹ suites 0
+ℹ pass 19
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 602.667224
+[PdfTranslationHelper] getTranslationForPages failed: Error: temporary
+    at plugin.storage.parseMarkdownOverlay (/workspace/work/pr-validation/tests/document-store.test.cjs:117:64)
+    at eval (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:459:35)
+    at TranslationDocumentStore.view (eval at load (/workspace/work/pr-validation/tests/runtime.cjs:11:2), <anonymous>:119:23)
+    at eval (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:458:88)
+    at async PdfTranslationHelper.loadOverlayDocument (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:458:24)
+    at async PdfTranslationHelper.getTranslationForPages (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:414:28)
+    at async PdfTranslationHelper.getTranslationForPage (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:404:23)
+    at async TestContext.<anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:118:15)
+    at async Test.run (node:internal/test_runner/test:1389:7)
+    at async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+[PdfTranslationHelper] getTranslationForPages failed: Error: Overlay parser returned no page data
+    at eval (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:461:23)
+    at TranslationDocumentStore.view (eval at load (/workspace/work/pr-validation/tests/runtime.cjs:11:2), <anonymous>:119:23)
+    at eval (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:458:88)
+    at async PdfTranslationHelper.loadOverlayDocument (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:458:24)
+    at async PdfTranslationHelper.getTranslationForPages (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:414:28)
+    at async PdfTranslationHelper.getTranslationForPage (eval at <anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:72:1), <anonymous>:404:23)
+    at async TestContext.<anonymous> (/workspace/work/pr-validation/tests/document-store.test.cjs:132:15)
+    at async Test.run (node:internal/test_runner/test:1389:7)
+    at async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+✔ concurrent readers share one read and one parse; warm views retain identity (1.673665ms)
+✔ modify during read rejects stale data and old finally cannot drop replacement (0.710832ms)
+✔ same-mtime modify, size changes, delete/recreate and rename invalidate views (0.67604ms)
+✔ read/parse failures are retriable; legitimate null views are memoized (5.298323ms)
+✔ byte budget evicts LRU documents and oversized documents are usable but not retained (0.488056ms)
+✔ clear during pending read cannot repopulate; stores are isolated by vault (0.328135ms)
+✔ real PDF single/bulk paths share raw parse across windows, headings and settings (1.489467ms)
+✔ body page view and PDF extraction share read but retain distinct extraction semantics (27.539377ms)
+✔ parser replacement and PDF identity cannot reuse old rendered text (0.70987ms)
+✔ PDF parse error is unavailable, not a permanently negative page (1.338249ms)
+✔ heading position reuses overlays already parsed by page extraction (0.955601ms)
+✔ malformed parser response is retriable and not a cached absence (0.395747ms)
+✔ invalidation of an evicted snapshot cannot yield stale evidence (0.154483ms)
+✔ body index rebuild cannot commit a snapshot modified during asynchronous indexing (17.00871ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 163.898804
+✔ exact queries, incremental logs, full output and continued errors (5.32327ms)
+✔ batch lock rejects overlap and releases after failure (3.231275ms)
+✔ invalid run counts rejected (0.331841ms)
+✔ snapshot preserves repeated references, cycles and nonfinite scores (0.181654ms)
+✔ logger captures with console disabled, failing sink does not break search (0.138579ms)
+✔ trace invariant detects shelf, navigation and error changes (15.873387ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 43.990646
+✔ q04: source verification retains tube plurals and Russian instrument inflections (2.801977ms)
+✔ q06: rare intent cannot displace AKI or add a duplicate hard constraint (3.192716ms)
+✔ q03/q06: topics map claims need co-page original-query proof; references excluded (0.491642ms)
+✔ q06: collector does not return unrelated articles when recovery is empty (243.058708ms)
+✔ topics pass exports only verified original-query pages and evidence contract (22.634307ms)
+✔ q07: increased GGT rejects decreased heading, not mixed or neutral headings (0.597381ms)
+✔ q08: wrong-species extracted content rejected, next candidate refills result (12.452977ms)
+✔ same-book alternatives survive grouping and missing extraction can refill (7.185159ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 303.136243
+✔ warm postings jump directly to original body beyond the old first-120-pages window (288.676178ms)
+✔ the rarer species drives parent body reads while the main concept remains mandatory (2.772653ms)
+✔ phrase co-occurrence and acronym substrings in postings cannot become body proof (1.907888ms)
+✔ empty postings trigger bounded backfill and partial coverage is not negative proof (1.772273ms)
+✔ an indexed main cannot bypass an unindexed additional body requirement (2.61115ms)
+✔ page budget exhaustion is partial; only a fully checked translated chapter proves absence (6.019161ms)
+✔ a thirtieth route is reached before consuming 120 pages of earlier anatomical chapters (20.194006ms)
+✔ one positive route does not wait for all remaining chapters to be exhausted (1.589278ms)
+✔ candidate budget preserves later books and de-duplicates the same route (0.235275ms)
+✔ foreground continuation resumes remaining routes without repeating confirmed page loads (1.520023ms)
+✔ cancelled continuation performs no remaining body reads or promotion (0.820237ms)
+✔ a translation changed during page loading cannot confirm a parent route (0.323598ms)
+✔ late file changes invalidate retained proof and block deferred shelf commits (1.283155ms)
+✔ warm-only peek neither reads nor rebuilds missing and stale entries (17.385959ms)
+✔ parent collection skips expanded body passes while ordinary collection retains them (81.232941ms)
+✔ incremental original proof does not double-check a page or mutate published masks (0.252822ms)
+✔ deferred parent continuation is scheduled only once even after a synchronous pass (14.404671ms)
+✔ document version guard rejects same-stat modification and file replacement without an extra read (0.334234ms)
+✔ same-stat edits cannot leak old query-local page text into another parent route (0.864334ms)
+✔ late invalidation of early positives does not hide an unchecked later valid route (2.415534ms)
+✔ cursor replacement during badge pre-resolution prevents a resumed shelf commit (0.351881ms)
+✔ parent round keeps its original query continuation when isolating the retrieval plan (22.890483ms)
+✔ detached guards survive document eviction, ignore unrelated edits, and clear explicitly (0.553755ms)
+✔ copied rescue continuation marks its captured query as deferred and keeps evidence serializable (1.11335ms)
+✔ comparison rounds finish their bounded pass because their merged shelf has no continuation (0.792285ms)
+✔ real comparison orchestrator isolates parent continuation state for both participants (3.884781ms)
+ℹ tests 26
+ℹ suites 0
+ℹ pass 26
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 483.239003
+✔ parents lead to original-body verification beyond the first three anatomical headings (86.450562ms)
+✔ unavailable text and incomplete chapter are not negative proof or eligible parent results (14.331211ms)
+✔ anatomy alone cannot confirm an original main concept even if it is frequent (13.895894ms)
+✔ parent body evidence cannot borrow an original phrase from the next chapter (16.268173ms)
+✔ parent verification reuses page reads within a query but not across queries (28.606076ms)
+✔ shared body verifier requires phrase adjacency and keeps page-specific evidence (0.813237ms)
+✔ deep body confirmation can replace an unsupported winner with concentration=false (24.570999ms)
+✔ deep body confirmation can replace an unsupported winner with concentration=true (18.46704ms)
+✔ verified parent evidence outside the short confirmation window remains usable (12.955225ms)
+✔ a relevant later parent route survives a long anatomical candidate list (15.143426ms)
+✔ an unbounded chapter cannot merge main and additional evidence across pages (14.333243ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 252.587443
+✔ normal OR retrieval excludes independent species branches, preserving verification concepts (3.885172ms)
+✔ normal OR retrieval excludes independent subsubject branches, preserving verification concepts (1.05412ms)
+✔ normal OR retrieval excludes independent intent branches, preserving verification concepts (0.227163ms)
+✔ normal OR retrieval excludes independent generic branches, preserving verification concepts (0.242757ms)
+✔ normal OR retrieval excludes independent anatomy branches, preserving verification concepts (0.269206ms)
+✔ normal OR retrieval excludes independent procedure branches, preserving verification concepts (0.207773ms)
+✔ soft morphology remains in the full plan but is not an OR retrieval branch (0.178148ms)
+✔ a genuinely rare species can drive retrieval without deleting the main requirement (0.307554ms)
+✔ cold-start and missing plans do not restore broad additional-term OR queries (0.315145ms)
+✔ anchor note terms cannot silently widen a concept query; fallback API uses termsOverride (0.525122ms)
+✔ explicit parent-union preserves all alternative routes and an empty seed does not imply no search path (9.453552ms)
+✔ explicit force terms remain observable retrieval extensions (0.208725ms)
+✔ flat OR provider no longer floods the collector input with morphology-only matches (0.846878ms)
+✔ no indexed body candidates means no page read, not a false negative proof (42.091171ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 83.608966
+✔ abbreviations and short aliases require entire alphanumeric tokens (4.24874ms)
+✔ dictionary loading and concept construction preserve abbreviation identity (191.035474ms)
+✔ actual collector rejects AUR substring noise before scoring (62.648123ms)
+✔ provider evidence distinguishes a topic, incidental mention and acronym (0.906668ms)
+✔ parent retrieval repairs a stale plan even when noisy provider returns 18 entries (24.872734ms)
+✔ zero supported topics trigger synchronous recovery despite 14 weak entries (43.259844ms)
+✔ deferred expansion is not cancelled by a large incidental body shelf (19.326707ms)
+✔ domain bonus survives concentration aggregation and preserves CD payload (7.677934ms)
+✔ parent combination is retained only as a related retrieval candidate (125.845716ms)
+✔ parent round isolates its plan and retrieves parents without repeating noisy acronym (48.084031ms)
+✔ frontmatter aliases need actual source evidence; genuine metadata matches survive (0.776221ms)
+✔ confirmed parent recovery replaces an unsupported primary pool despite normalized scores (0.603901ms)
+✔ sufficient topic shelf still cancels unnecessary deferred work (12.297542ms)
+✔ failed statistics provider does not break a new round plan (0.175735ms)
+✔ coverage and concentration use exact acronym rules and preserve TF caps (0.28539ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 564.417883
+✔ new gather cancels the previous same-channel query before its provider returns (25.192706ms)
+✔ independent gather channels complete concurrently and explicit cancel targets one (17.733754ms)
+✔ external AbortSignal and already aborted requests never become empty successful gathers (18.752711ms)
+✔ cancelled provider cannot trigger the normal search-error fallback (153.7277ms)
+✔ consumer cancellation detaches a shared read while another query succeeds with one I/O (0.64961ms)
+✔ late failure of detached shared operation is observed without retrying or unhandled rejection (1.833155ms)
+✔ deferred launch timer is removed on cancellation (20.690925ms)
+✔ budget survives warm microtask waits and yields to a heartbeat before completion (33.940684ms)
+✔ real chapter candidate loop yields and cancels before scanning all warm candidates (8.076765ms)
+✔ real parent verifier cannot promote a candidate after a cancelled page load (129.008256ms)
+✔ cancelled deferred expansion cannot append a late returned candidate to the shelf (0.570942ms)
+✔ clear also invalidates a snapshot evicted before its consumer resumes (0.211219ms)
+✔ bounded I/O preserves input order and never exceeds three concurrent jobs (2.658491ms)
+✔ real BodyConfirmer stops queued hit checks and never returns neutral hits on cancellation (9.167951ms)
+✔ cancelled PDF loader does not parse the late document; the next query reuses its read (6.463401ms)
+✔ Force Deep preserves rare-first plan and aborts its body-only pass without outline fallback (18.559499ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 461.06426
+✔ index lookup, coverage and TF agree on supported inflections (51.817014ms)
+✔ concept DF unions aliases and folded postings without double counting (2.202893ms)
+✔ planner and concentration scoring agree on common alias noise (1.37857ms)
+✔ BM25 chapter window does not divide loaded length by book page count (1.401294ms)
+✔ parallel body searches return their own diagnostic masks (55.149721ms)
+✔ in-flight chapter read cannot repopulate invalidated cache (8.759915ms)
+✔ partial chapter cache loads the selected missing page (10.530406ms)
+✔ linear cache key preserves concept positions and search policy (8.427605ms)
+✔ Force Deep uses the shared rare-first plan and all concepts without outline API (24.678421ms)
+✔ comparison rounds rebuild the plan for their own concepts (10.739602ms)
+✔ collector sees inflected indexed concept in chapter (196.168558ms)
+✔ corpus snapshots are reused until index mutation and stay isolated (26.066064ms)
+✔ BM25 reuses file length statistics for subsequent candidate pages (0.326653ms)
+✔ soft-only plans do not select an exclusive retrieval driver (0.181884ms)
+✔ chapter rarity cannot promote soft or anchored concepts to required (3.131394ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 413.348794

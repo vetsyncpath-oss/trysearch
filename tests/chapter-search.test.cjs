@@ -129,3 +129,40 @@ for(const method of ['bodyCheckPass','a1TermPagesCitizenship']){
   }
  });
 }
+for (const engine of ['cache','linear']) test(`${engine}: rare species in chapter body finds Lagomorphs without a title alias`,async()=>{
+ const pages=new Map([page(250,'Ретикулоциты оценивают в мазке крови.'),page(251,'Кролики кролики кролики. Особенности крови.'),page(252,'У кроликов имеются видовые особенности.'),page(299,'Ретикулоциты ретикулоциты ретикулоциты у другого вида.')]);
+ const index=engine==='cache'?cacheProbe(pages,new Map([['ретикулоцит',[250,299]],['кролик',[251,252]]])):linearProbe(pages);
+ const opts={...evidenceOpts,resolveChapter:async(_,p)=>p<260?{from:250,to:254,title:'Гематология лагоморфов',verified:true}:{from:299,to:301,title:'Другие виды',verified:true}};
+ const found=engine==='cache'?(await index.searchBatch(['book'],concepts,opts)).matches:await index.findRareTerms(concepts,opts);
+ assert.equal(found.length,1);assert.equal(found[0].chapterEvidence.title,'Гематология лагоморфов');
+ assert.deepEqual(found[0].chapterEvidence.perConcept,[true,true]);
+ assert.ok(found[0].chapterEvidence.pages.some(p=>p.page===250));assert.ok(found[0].page===251||found[0].page===252);
+ assert.ok(!concepts[1].terms.some(t=>/лагоморф/i.test(t)));
+});
+test('ordinary deep entry finds a rare species in body before a title provider can suppress recovery',async()=>{
+ const {planner}=require('./runtime.cjs');
+ const pages=new Map([page(250,'Ретикулоциты оценивают в мазке крови.'),page(251,'Кролики кролики кролики. Особенности крови.')]);
+ const cache=cacheProbe(pages,new Map([['ретикулоцит',[250]],['кролик',[251]]]));
+ const stats={df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100};cache.getDfCorpus=()=>stats;cache.filesWithTerm=()=>['book'];
+ const Body=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['tryIndexedRareBodySearch','tryBodyFallback','acquireBodyMatches'],{...u,...planner,DebugLogger,isMainConcept:c=>c.isMain===true});
+ const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gatherInner','prepareSearchPlan','validateGatherPreconditions'],{DebugLogger,TFile,buildSearchPlan:planner.buildSearchPlan,detectKindIntent:()=>null,isLowConfidenceMainAnchor:()=>false,LIBRARY_CURSOR_VERSION:1});
+ const host=new Retriever();let providerCalls=0,linearCalls=0;
+ host.plugin={settings:{bodySearchCacheEnabled:true},bodySearchCache:cache};host.DEFAULT_MAX_HITS=6;
+ host.libraryApi=()=>({searchByTerms:()=>{providerCalls++;throw Error('title provider must not be needed');}});
+ host.intake={resolveGatherInput:async()=>({concepts,scoreTokens:['ретикулоциты','кролики'],note:null}),detectDomainsFromConcepts:()=>[]};
+ host.chapterMap={resolveConcentrationChapterForPdfPage:async()=>({chapterFrom:250,chapterTo:255,evidenceTo:254,chapterTitle:'Гематология лагоморфов'})};
+ host.translationIndex={getAllTransPathsSync:()=>['book'],findRareTerms:()=>{linearCalls++;throw Error('unexpected full scan');}};
+ const body=new Body();body.host=host;host.bodyContour=body;
+ body.gatherDeepFromBodyMatches=async matches=>{assert.equal(matches.length,1);assert.deepEqual(matches[0].chapterEvidence.perConcept,[true,true]);return{source:'library',hits:[{heading:matches[0].chapterEvidence.title,text:matches[0].chapterEvidence.pages.map(p=>p.snippet).join('\n\n')}]};};
+ const qs={se:{deepSearchConcentrationMode:true}};
+ const result=await host.gatherInner('ретикулоциты кролики',{deepMode:true},qs);
+ assert.equal(result.hits[0].heading,'Гематология лагоморфов');assert.match(result.hits[0].text,/ретикулоциты/i);assert.match(result.hits[0].text,/кролики/i);
+ assert.equal(providerCalls,0);assert.equal(linearCalls,0);assert.equal(qs.plan.driver.concept.source,'кролики');
+ // An indexed miss stays cheap and leaves the normal cascade available.
+ const acquire=cache.searchBatch.bind(cache);cache.searchBatch=async()=>({matches:[]});
+ assert.equal(await body.tryIndexedRareBodySearch(concepts,{deepMode:true},{hits:[],source:'none'},[],qs),null);assert.equal(linearCalls,0);
+ cache.searchBatch=async()=>{throw Error('index temporarily unavailable');};
+ assert.equal(await body.tryIndexedRareBodySearch(concepts,{deepMode:true},{hits:[],source:'none'},[],qs),null);assert.equal(linearCalls,0);
+ assert.equal(await body.tryIndexedRareBodySearch(concepts,{deepMode:false},{hits:[],source:'none'},[],qs),null);
+ cache.searchBatch=acquire;
+});

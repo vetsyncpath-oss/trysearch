@@ -882,6 +882,26 @@ export async function buildConcepts(
 
     if (!queryStr) return concepts;
 
+    // Recognize requests for an aspect of a subject before token classification
+    // or LLM alias generation. Preserve the phrase as a soft concept for ranking
+    // and page focus; its constituent words must not become independent subjects.
+    const implicitIntents = options.useIntentResolver ? detectIntentConcepts(queryStr) : [];
+    const sectionPhrases = new Set<string>();
+    for (const intent of implicitIntents) {
+        if (!intent.matchedPhrases?.length) continue;
+        const canonical = intent.source.toLowerCase();
+        for (const phrase of intent.matchedPhrases) {
+            sectionPhrases.add(phrase.toLowerCase());
+            usedTokens.add(phrase.toLowerCase());
+            for (const word of phrase.toLowerCase().split(/[^\p{L}\p{N}_]+/u)) if (word) usedTokens.add(word);
+        }
+        concepts.push({
+            ...intent, isMain: false, canonicalSubsubject: canonical, classificationSource: 'intent-phrase',
+            terms: [...new Set([canonical, ...getSubsubjectAliases(canonical, aliasState), ...intent.matchedPhrases])],
+            ...resolveDomainMetadata(aliasState.aliasMetadata?.get(canonical), aliasState.domainRegistry),
+        });
+    }
+
     // ─── Stage 1: Multi-word phrases from aliasCache ──────────────────────
     // Curated multi-word terms (e.g. "mast cell tumor", "active charcoal")
     // take priority — they're high-confidence matches that should NOT be
@@ -894,6 +914,7 @@ export async function buildConcepts(
     const queryWords = queryStr.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(w => w.length >= 3);
     for (const phrase of multiWordPhrases) {
         const lower = phrase.toLowerCase();
+        if (sectionPhrases.has(lower)) continue;
         const phraseWords = phrase.split(/[\s-]+/).map(w => w.toLowerCase()).filter(w => w.length >= 3);
 
         const classification: ConceptClassification = await classifyConcept(
@@ -1115,7 +1136,10 @@ export async function buildConcepts(
         const llmResults = await Promise.all(
             tokensNeedingLlm.map(async ({ token, lower }) => {
                 try {
-                    const aliases = await getAliases(token, aliasState, plugin);
+                    const cls = classifications.get(lower);
+                    const aliases = cls?.class === 'subsubject'
+                        ? getSubsubjectAliases(cls.canonical ?? lower, aliasState)
+                        : await getAliases(token, aliasState, plugin);
                     return { lower, aliases };
                 } catch (e) {
                     DebugLogger.lib?.warn?.(
@@ -1170,7 +1194,9 @@ export async function buildConcepts(
         // «синдром кушинга») обязаны участвовать в поиске.
         const stage3Synonyms = aliasEntry?.synonyms ?? [];
         concepts.push({
-            terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms])],
+            terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms,
+                ...(classification.class === 'subsubject'
+                    ? getSubsubjectAliases(classification.canonical ?? lower, aliasState) : [])])],
             source: token,
             class: classification.class,
             weight: classification.weight,
@@ -1190,7 +1216,7 @@ export async function buildConcepts(
     // Pass 2: Add generic tokens ONLY if no non-generic concepts were found.
     // This prevents empty result while keeping generic noise out when real
     // concepts exist.
-    if (concepts.length === 0) {
+    if (!concepts.some(c => c.classificationSource !== 'intent-phrase')) {
         for (const { token, lower, classification } of genericTokens) {
             // Канон — как в Pass 1 (синонимы из канонического входа).
             const aliasEntry = aliasState.aliasMetadata?.get(classification.canonical ?? lower)
@@ -1201,7 +1227,9 @@ export async function buildConcepts(
                 ?? [];
             const stage3Synonyms = aliasEntry?.synonyms ?? [];
             concepts.push({
-                terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms])],
+                terms: [...new Set([lower, ...cachedAliases, ...stage3Synonyms,
+                ...(classification.class === 'subsubject'
+                    ? getSubsubjectAliases(classification.canonical ?? lower, aliasState) : [])])],
                 source: token,
                 class: classification.class,
                 weight: classification.weight,
@@ -1222,7 +1250,7 @@ export async function buildConcepts(
     // (from SUBSUBJECT_SYNONYMS) and de-duplicate against existing subsubject
     // concepts.
     if (options.useIntentResolver) {
-        const implicitConcepts: IntentConcept[] = detectIntentConcepts(queryStr);
+        const implicitConcepts: IntentConcept[] = implicitIntents;
 
         for (const implicit of implicitConcepts) {
             // For IntentConcept, source IS the canonical subsubject term.

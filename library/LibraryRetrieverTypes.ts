@@ -38,6 +38,10 @@ export interface ConceptLike {
 }
 
 export interface LibraryHit {
+    proximityContext?: import('./SearchProximity').ProximityContext;
+    headingChain?: string[];
+    retrievalScore?: number;
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     noteName: string;
     filePath: string;
     heading: string;
@@ -56,6 +60,11 @@ export interface LibraryHit {
 }
 
 export interface LibraryBundle {
+    qualityDiagnostics?: {
+        requirements: import('./RetrievalQuality').SearchRequirement[];
+        rejected: Array<{ key: string; heading: string } & import('./RetrievalQuality').RetrievalQuality>;
+        distinctHits: number; switchable: number; target: number; relevance: 'unjudged';
+    };
     note: TFile | null;
     hits: LibraryHit[];
     source: 'library' | 'none';
@@ -74,6 +83,7 @@ export interface LibraryBundle {
         // [CUR-3] Новые статусы для ошибок навигации:
         | 'cursor-pdf-unavailable'     // плагин перевода не загружен
         | 'cursor-pdf-missing'          // PDF не найден в vault (rename/delete)
+        | 'cursor-translation-page-empty' // файл есть, текст страницы не извлечён
         | 'cursor-translation-missing'  // .translations.md отсутствует
         | 'start-of-chapter';           // [CUR-12] зарезервировано для будущего
     /**
@@ -117,6 +127,9 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    searchRequirements?: import('./RetrievalQuality').SearchRequirement[];
+    originalQuery?: string;
+    resolvedHitShelf?: boolean;
     /** [PHASE 5-В / Д4] Стабильный id сессии (переживает shallow-копии). */
     cursorId?: string;
     outlinePath: string;
@@ -306,6 +319,7 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     chapterEvidence?: import('./ChapterSearch').ChapterEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
@@ -512,6 +526,8 @@ export interface LibraryGatherOptions {
     maxHits?: number;
     resolvePdf?: boolean;
     extraTerms?: string[];
+    /** Validated, query-local alias hypotheses for uncovered requirements. */
+    rescueAliases?: Record<string, string[]>;
     anchorFile?: TFile | null;
     wBook?: number;
     forceBook?: string;
@@ -668,6 +684,10 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    indexPageHints?: { translationPath: string; from: number; to: number; pages: number[] };
+    resolvedPageProof?: { pdfPath: string; translationPath: string; page: number; text: string; current: () => boolean };
+    headingChain?: string[];
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
     filePath: string;

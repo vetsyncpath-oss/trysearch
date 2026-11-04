@@ -59,8 +59,8 @@ test('empty postings trigger bounded backfill and partial coverage is not negati
  assert.deepEqual(f.reads.map(r=>r.pages),[pages(8),pages(8).map(p=>p+8)]);
 });
 test('an indexed main cannot bypass an unindexed additional body requirement',async()=>{
- const morphology=concept('морфология','subsubject');
- const f=fixture({book:{length:300,postings:retentionPostings(250),texts:{250:'urinary retention',12:'Морфология поражения'}}});
+ const morphology=concept('уретра','anatomy');
+ const f=fixture({book:{length:300,postings:retentionPostings(250),texts:{250:'urinary retention',12:'Уретра поражена'}}});
  const c=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([c],[main,morphology],f.qs),[c]);
  assert.deepEqual(f.reads[0].pages,[250]);assert.deepEqual(c.originalBodyEvidence.perConcept,[true,true]);
 });
