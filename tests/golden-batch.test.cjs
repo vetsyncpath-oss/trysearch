@@ -30,7 +30,7 @@ test('exact queries, incremental logs, full output and continued errors',async()
   return{hits:[],cursor:{shelf:[{heading:query,score:42,pages:[2,3]}]},trace:{query},source:'library'};
  });
  const report=await runGoldenBatch(f.plugin),summary=f.files.get(report);
- assert.equal(calls,37);assert.equal(summary.completed.length,37);assert.equal(summary.status,'completed-with-errors');assert.equal(summary.corpusChanged,false);
+ assert.equal(calls,38);assert.equal(summary.completed.length,38);assert.equal(summary.status,'completed-with-errors');assert.equal(summary.corpusChanged,false);
  const q1=f.files.get(summary.completed[0].file),q2=f.files.get(summary.completed[1].file);
  assert.equal(q1.logs[0].message,'query diagnostics');assert.deepEqual(q1.bundle.cursor.shelf[0].pages,[2,3]);
  assert.equal(q2.error.message,'fixture failure');assert.equal(q2.status,'error');assert.equal(q2.bundle,undefined);
@@ -67,7 +67,7 @@ test('trace invariant detects shelf, navigation and error changes',()=>{
 });
 
 test("additional queries preserve exact spelling and order",()=>{
- assert.deepEqual(DIAGNOSTIC_QUERIES.slice(10),["атопический дерматит диагностика", "АИГА", "разрыв мочевого пузыря", "повышение ГГТ", "понижение ГГТ", "аускультация брюшной полости", "токсоплазмоз ПЦР", "диагностическая лапаротомия", "хроническая рвота собака", "острая задержка мочи кошка", "мегаколон", "уремия", "побочные эффекты антикоагулянты", "атаксия дифференциальная диагностика", "нейтропения причины", "коллоидные растворы введение", "респираторный дистресс-синдром", "трихобластома морфология", "трихобластома морфологическая картина", "эритропоэтин при анемии", "мандибулэктомия", "мандибулэктомия край", "пододерматит", "пододерматит терапия", "инфузионная терапия основные принципы", "хроническая болезнь почек антибиотики", "гиповолемия коррекция"]);
+ assert.deepEqual(DIAGNOSTIC_QUERIES.slice(10),["атопический дерматит диагностика", "АИГА", "разрыв мочевого пузыря", "повышение ГГТ", "понижение ГГТ", "аускультация брюшной полости", "токсоплазмоз ПЦР", "диагностическая лапаротомия", "хроническая рвота собака", "острая задержка мочи кошка", "мегаколон", "уремия", "побочные эффекты антикоагулянты", "атаксия дифференциальная диагностика", "нейтропения причины", "коллоидные растворы введение", "респираторный дистресс-синдром", "трихобластома морфология", "трихобластома морфологическая картина", "эритропоэтин при анемии", "мандибулэктомия", "мандибулэктомия край", "пододерматит", "пододерматит терапия", "инфузионная терапия основные принципы", "хроническая болезнь почек антибиотики", "гиповолемия коррекция", "ретикулоциты кролики"]);
 });
 
 test('golden distinguishes execution success from verified alternatives and missing shelf entries',()=>{
@@ -81,7 +81,7 @@ test('golden independently opens shelf targets and persists navigation failures'
  let opened=0;
  f.plugin.libraryRetriever.gatherSwitchToShelfIndex=async(cursor,index)=>{opened++;cursor.shelf[index].visited=true;return{hits:[{filePath:'other',heading:'wrong',text:'text'}]};};
  const file=await runGoldenBatch(f.plugin,1,'deep');const summary=f.files.get(file);
- assert.equal(summary.mode,'deep');assert.equal(opened,37);
+ assert.equal(summary.mode,'deep');assert.equal(opened,38);
  assert.equal(summary.completed[0].navigation[0].status,'empty-or-different-target');
  assert.ok(f.files.get(summary.completed[0].navigation[0].file).bundle);
 });

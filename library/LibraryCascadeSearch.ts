@@ -110,16 +110,25 @@ export class LibraryCascadeSearch {
                 maxHits,
             });
 
-            // Parent alternatives are routes to original-body verification. Normal
-            // retrieval uses one seed regardless of species/anatomy/subsubject class.
+            // Deep search must retain the measured rare-first entry point: a
+            // species chapter can contain the main subject only in its body.
+            // Without measured rarity, retain the topic seed rather than treating
+            // an unknown index term as rare. Ordinary search remains topic-first.
+            const rareDriver = opts.deepMode === true && plan?.coldStart === false
+                && plan.driver && !plan.driver.unindexed ? plan.driver : null;
             const retrievalTerms = retrievalMode === 'parent-union'
                 ? concepts.flatMap(c => c.terms).filter(t => t.length >= 3)
-                : plan?.phase1SearchTerms ?? [];
+                : rareDriver
+                    ? [rareDriver.concept.source, ...rareDriver.concept.terms, ...(rareDriver.concept.synonyms ?? [])]
+                        .filter(t => t.length >= 3)
+                    : plan?.phase1SearchTerms ?? [];
             const phase1SearchTerms = [...new Set([...retrievalTerms, ...forceTerms]
                 .map(t => t.trim().toLowerCase()).filter(Boolean))];
             const sent = new Set(phase1SearchTerms);
             DebugLogger.lib?.info?.('Phase 1: provider retrieval seed', {
                 retrievalMode, driver: plan?.driver?.concept.source ?? null,
+                seedStrategy: retrievalMode === 'parent-union' ? 'parent-union'
+                    : rareDriver ? 'deep-indexed-rare-first' : 'topic-first',
                 requiredConcepts: plan?.R_hard.map(p => p.concept.source) ?? [],
                 seedTerms: phase1SearchTerms,
                 additionalTermsExcluded: [...new Set(additionalTerms.map(t => t.toLowerCase()))]
