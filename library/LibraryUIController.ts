@@ -1,3 +1,5 @@
+import { shelfPreview } from './ShelfPreview';
+import { prepareShelfNavigation } from './ShelfNavigation';
 // ============================================================================
 //  LibraryUIController.ts
 //
@@ -720,7 +722,7 @@ export class LibraryUIController {
                 .setIcon('book-open')
                 .onClick(() => {
                     dropdown.remove();
-                    this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+                    this.switchShelfEntry(msgId, entry);
                 })
             );
         } else {
@@ -744,7 +746,8 @@ export class LibraryUIController {
                 .onClick(() => {
                     dropdown.remove();
                     // [D18] Instead of modal, switch to chapter then focus input
-                    this.view.handleLibrarySwitchWithQuery?.(msgId, index);
+                    const target = prepareShelfNavigation(this.view, msgId, entry);
+                    if (target >= 0) this.view.handleLibrarySwitchWithQuery?.(msgId, target);
                 })
             );
         } else {
@@ -811,7 +814,8 @@ export class LibraryUIController {
                         if (dropdown) dropdown.remove();
                         if (dropdown) {
                             // Shelf entry context
-                            this.view.handleLibrarySwitchWithPrompt?.(msgId, index, prompt);
+                            const target = prepareShelfNavigation(this.view, msgId, entry);
+                            if (target >= 0) this.view.handleLibrarySwitchWithPrompt?.(msgId, target, prompt);
                         } else {
                             // Whole chapter context — use whole chapter version
                             this.view.handleLibraryWholeChapterWithPrompt?.(msgId, prompt);
@@ -837,7 +841,8 @@ export class LibraryUIController {
                     // Раньше: dropdown.remove() + toggleBooksDropdown(footerEl,…)
                     // после rerenderLastLibraryFooter — footerEl был уже
                     // откреплён, новый dropdown рождался в отсоединённом дереве.
-                    this.view.toggleShelfSelection(msgId, index);
+                    const target = prepareShelfNavigation(this.view, msgId, entry);
+                    if (target >= 0) this.view.toggleShelfSelection(msgId, target);
                 })
             );
         }
@@ -1106,6 +1111,7 @@ export class LibraryUIController {
             'cursor-version-mismatch': 'Отрывок может быть нерелевантным — устаревший cursor. Переформулируйте запрос.',
             'cursor-pdf-unavailable': 'Отрывок может быть нерелевантным — плагин перевода PDF не загружен. Активируйте плагин перевода или выберите другую главу на полке (📚).',
             'cursor-pdf-missing': 'Отрывок может быть нерелевантным — PDF не найден. Попробуйте «вся глава».',
+            'cursor-translation-page-empty': 'Файл перевода найден, но текст выбранной страницы не удалось извлечь. Попробуйте другую страницу или главу.',
             'cursor-translation-missing': 'Отрывок может быть нерелевантным — перевод не найден. Попробуйте другую главу.',
         };
         const text = messages[navStatus] ?? '⚠️ Ошибка навигации по курсору';
@@ -1562,10 +1568,10 @@ export class LibraryUIController {
                 e.preventDefault();
                 if (searchState.selectedIdx >= 0 && searchState.selectedIdx < searchState.filteredIndices.length) {
                     const selectedShelfIdx = searchState.filteredIndices[searchState.selectedIdx];
-                    const entry = shelf[selectedShelfIdx];
+                    const entry = getShelf()[selectedShelfIdx];
                     if (entry) {
                         // Имитируем клик по entry — вызываем тот же handler.
-                        this.view.handleLibrarySwitchToShelfIndex(msgId, selectedShelfIdx);
+                        this.switchShelfEntry(msgId, entry, footer.cursor);
                     }
                 }
             } else if (e.key === 'Escape') {
@@ -1719,7 +1725,11 @@ export class LibraryUIController {
         // [v1.1.1 / SHELF-PARENT-RESTORE] Восстановлена parental section (кратко —
         // только ближайший родитель, без полного breadcrumb). Это даёт контекст, в
         // какой секции находится глава, не раздувая tooltip.
+        const preview = shelfPreview(entry, footer.cursor?.searchRequirements ?? []);
         const tooltipParts: string[] = [];
+        if (entry.retrievalQuality?.status === 'partial') {
+            tooltipParts.push(`Частичное совпадение. Не подтверждены: ${entry.retrievalQuality.missing.join(', ')}`);
+        }
 
         // Parental section — ближайший родитель (headingChain[0]), 1 строка.
         // headingChain[length-1] = H1 (корневой, слишком общий) — не показываем.
@@ -1740,14 +1750,7 @@ export class LibraryUIController {
             tooltipParts.push(`📄 Стр. ${entry.pageFrom}–${entry.pageTo} (${entry.pageCount} стр.)`);
         }
 
-        // [Волна 8 / SHELF-CONTEXT] Контекст найденного слова: ~10-20 слов
-        // вокруг первого совпадения (deep/body/obsidian-полки). Совпавшее
-        // слово помечено [скобками]; строки ≤78 симв. уже свёрнуты хелпером
-        // (нативный title-tooltip многострочен). Записи без выдержки
-        // (каскад/extended-pass, старые курсоры) — tooltip без изменений.
-        if (entry.matchExcerpt) {
-            tooltipParts.push(`🔍 Найдено в тексте: ${entry.matchExcerpt}`);
-        }
+        // Source preview is inline; tooltip keeps navigation and status only.
 
         // Status indicators (1 line)
         // [v1.2.1] Removed "★ топ-матч" from tooltip — user doesn't want it here.
@@ -1809,6 +1812,9 @@ export class LibraryUIController {
 
         // Heading с подсветкой matchedTerms (если есть) или searchQuery.
         const headingEl = item.createSpan({ cls: 'ai-lib-shelf-entry-heading' });
+        if (entry.retrievalQuality?.status === 'partial') {
+            item.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: ' · Частичное совпадение' });
+        }
         if (entry.matchedTerms && Array.isArray(entry.matchedTerms) && entry.matchedTerms.length > 0) {
             this.renderHighlightedHeading(headingEl, entry.heading, entry.matchedTerms);
         } else if (searchQuery) {
@@ -1816,6 +1822,14 @@ export class LibraryUIController {
             this.renderSearchHighlight(headingEl, entry.heading, searchQuery);
         } else {
             headingEl.setText(entry.heading);
+        }
+
+        if (preview) {
+            const previewEl = headingEl.createSpan({ cls: 'ai-lib-shelf-entry-preview' });
+            previewEl.style.cssText = 'display:block;white-space:normal;font-size:0.85em;line-height:1.35;opacity:0.85';
+            previewEl.createSpan({ text: `${preview.label}: ` });
+            const textEl = previewEl.createSpan();
+            this.renderHighlightedHeading(textEl, preview.text, preview.matchedTerms);
         }
 
         // [Ф2b / Р4-2] Подзаголовок записи — объемлющая L-пилюля (только при
@@ -1861,13 +1875,14 @@ export class LibraryUIController {
                 // Раньше: dropdown.remove() + toggleBooksDropdown(footerEl,…) с
                 // уже откреплённым после rerenderLastLibraryFooter элементом —
                 // dropdown «закрывался» на каждом выделении.
-                this.view.toggleShelfSelection(msgId, index);
+                const target = prepareShelfNavigation(this.view, msgId, entry, footer.cursor);
+                if (target >= 0) this.view.toggleShelfSelection(msgId, target);
                 return;
             }
             e.preventDefault();
             e.stopImmediatePropagation();
             dropdown.remove();
-            this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+            this.switchShelfEntry(msgId, entry, footer.cursor);
         };
 
         // [F4 FIX] Правый клик — context menu (вместо toggle selection).
@@ -1921,6 +1936,12 @@ export class LibraryUIController {
      *      открывается сама статья, «как книга на главе»: курсор — на
      *      заголовке совпавшего раздела (или начало заметки).
      */
+    private switchShelfEntry(msgId: string, entry: ShelfEntry, cursor?: LibraryCursor): void {
+        const index = prepareShelfNavigation(this.view, msgId, entry, cursor);
+        if (index < 0) { new Notice('Полка изменилась: откройте список глав заново.'); return; }
+        void this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+    }
+
     private openShelfEntryDirect(entry: any): void {
         try {
             if (!entry) return;
@@ -2079,7 +2100,8 @@ export class LibraryUIController {
         return navStatus === 'cursor-version-mismatch'
             || navStatus === 'cursor-pdf-unavailable'
             || navStatus === 'cursor-pdf-missing'
-            || navStatus === 'cursor-translation-missing';
+            || navStatus === 'cursor-translation-missing'
+            || navStatus === 'cursor-translation-page-empty';
     }
 
     // [P3.0 INLINE] Старый renderStaleFooter удалён — заменён на renderStaleInline

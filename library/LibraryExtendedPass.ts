@@ -1,3 +1,5 @@
+import { assessRetrieval, searchRequirements, isShelfAlternative, type SearchRequirement } from './RetrievalQuality';
+import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
@@ -33,6 +35,7 @@ import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdf
 import { TranslationIndex, BodyConfirmer } from './BodySearch';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, computeThematicBoostByKind } from './LibraryThematicTags';
+import { librarySourceFiles } from './LibrarySearchScope';
 import { buildParentRoundConcepts, isMainConcept, isLowConfidenceMainAnchor } from '../concepts/ConceptBuilder';
 import type { LibraryBundle, ShelfEntry, LibraryGatherOptions, Candidate, OutlineMatch } from './LibraryRetrieverTypes';
 import { extractSectionFromOutline, buildHeadingChain, extractHeadingsWithPages } from './LibraryOutlineIndex';
@@ -355,7 +358,7 @@ export class LibraryExtendedPass {
         // [Ф4 / E6 — Док. 5, III.5.5] restrictToFiles: domain-scoped под-пасс скан
         // заголовки ТОЛЬКО доменных книг (расширение области, не сужение: за ним
         // при пустом результате следует общий скан — вызывающий).
-        const allFiles = this.host.app.vault.getMarkdownFiles();
+        const allFiles = librarySourceFiles(this.host, qs.domains ?? []);
         const outlineFiles = allFiles.filter(f =>
             !f.path.endsWith('.translations.md') && !f.path.startsWith('Templates/')
             && (!o?.restrictToFiles || o.restrictToFiles.has(f.path))
@@ -1389,7 +1392,7 @@ export class LibraryExtendedPass {
             // parentless-mains), но topics-главы не теряем: конверсия в записи
             // полки (тот же паттерн, что у фоновой подгрузки) + дедуп + бейджи.
             try {
-                const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false);
+                const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false, searchRequirements(concepts, qs), qs.roleTelemetry?.tokens.map(t => t.token).join(' '));
                 if (newEntries.length > 0) {
                     try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries)); } catch { qs.execution?.check(); /* non-fatal */ }
                     bodyBundle.cursor.shelf.push(...newEntries);
@@ -1596,6 +1599,7 @@ export class LibraryExtendedPass {
         // ── Резолв outline-глав + группировка по главам ──
         interface ChapterAgg {
             outline: OutlineMatch;
+            transPath: string;
             bestType: PassKeyType;
             pages: Set<number>;
         }
@@ -1616,6 +1620,7 @@ export class LibraryExtendedPass {
                 } else {
                     chapters.set(dedupKey, {
                         outline,
+                        transPath: hit.transPath,
                         bestType: hit.keyType,
                         pages: new Set([hit.page]),
                     });
@@ -1637,7 +1642,27 @@ export class LibraryExtendedPass {
             if (qs.execution?.needsYield()) await qs.execution.yield();
 
             if (out.length >= TOPICS_PASS_MAX_CANDIDATES) break;
-            const raw = KEY_BASE[agg.bestType] + Math.min(16, (agg.pages.size - 1) * 4);
+            const proposed = [...agg.pages].sort((a, b) => a - b);
+            const required = qs.plan?.R_hard.map(p => p.idx)
+                ?? concepts.map((c, i) => isMainConcept(c) ? i : -1).filter(i => i >= 0);
+            let pages: number[] = [];
+            try {
+                const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
+                    agg.transPath, concepts, proposed[0], proposed[proposed.length - 1], qs.execution));
+                pages = confirmedTopicPages(agg.outline.heading, proposed, required, evidence);
+            } catch (error) {
+                qs.execution?.check();
+                debug?.debug?.('topics-pass: page verification unavailable', {
+                    heading: agg.outline.heading, error: String(error),
+                });
+            }
+            if (!pages.length) {
+                debug?.debug?.('topics-pass: rejected unconfirmed map candidate', {
+                    heading: agg.outline.heading, proposed, required,
+                });
+                continue;
+            }
+            const raw = KEY_BASE[agg.bestType] + Math.min(16, (pages.length - 1) * 4);
             const candidate = {
                 filePath: agg.outline.outlinePath,
                 noteName: agg.outline.bookName,
@@ -1648,14 +1673,15 @@ export class LibraryExtendedPass {
                 chapterEvidence: raw,
                 score: raw,
                 matchKind: 'heading', // строка карты = структурный заголовок секции
-                conceptCoverage: 0.5,
-                matchedConceptCount: 1,
-                headingMatchedConcepts: 1,
+                queryEvidence: 'topic',
+                conceptCoverage: required.length / Math.max(1, concepts.length),
+                matchedConceptCount: required.length,
+                headingMatchedConcepts: 0,
                 headingDiversityBonus: 1.0,
                 coveragePenalty: 1.0,
             } as Candidate;
             // [W2 page-focus] Страница хита — стартовая для deep (курсор).
-            (candidate as any).mapRescuePages = [...agg.pages].sort((a, b) => a - b);
+            (candidate as any).mapRescuePages = pages;
             // [FIX v3.2 / RARE-SUBJECT] Лучший тип ключа главы → main-coverage
             // гейт победы (topicsPassCoversMain в runQueryFallbackChain и в
             // фоновой второй ступени): key-3-only кандидаты не «выигрывают»
@@ -2228,7 +2254,7 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf);
+            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, searchRequirements(ctx.concepts, ctx.qs), ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' '));
             if (newEntries.length === 0) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: все кандидаты уже на полке (дедуп)', {
                     candidates: candidates.length, durationMs: Date.now() - t0,
@@ -2382,6 +2408,7 @@ export class LibraryExtendedPass {
                 await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
+            if (bundle.cursor !== cursor) return 0;
             cursor.shelf.push(...newEntries);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
@@ -2459,6 +2486,8 @@ export class LibraryExtendedPass {
         // метку — tooltip «🔎+ подгружено расширенным поиском (фоном)» лгал
         // о происхождении синхронно добавленных глав.
         background: boolean = true,
+        requirements: SearchRequirement[] = [],
+        query: string = '',
     ): ShelfEntry[] {
         const existingKeys = new Set<string>(existingShelf.map(shelfEntryKey));
         // [HOTFIX-11] Ключ дедупа кандидата — по filePath (outline-заметка) как
@@ -2469,6 +2498,15 @@ export class LibraryExtendedPass {
         const headingsByFile = new Map<string, Array<{ level: number; heading: string }>>();
         for (const idx of keep) {
             const c = candidates[idx];
+            if (requirements.length) {
+                const support = c.originalBodyEvidence?.current?.() !== false
+                    ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
+                c.retrievalQuality = assessRetrieval(c.heading, `${c.sectionText ?? ''}\n\n${support}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false ? {
+                    pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
+                } : undefined);
+                if (c.retrievalQuality.status !== 'direct' && !isShelfAlternative(c.retrievalQuality, requirements)) continue;
+            }
             let chain: string[] = [];
             try {
                 if (c.filePath && !headingsByFile.has(c.filePath)) {
@@ -2505,6 +2543,8 @@ export class LibraryExtendedPass {
                 kind: c.kind,
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
+                retrievalQuality: c.retrievalQuality,
+                matchExcerpt: c.retrievalQuality?.evidence || c.sectionText || undefined,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 domainPriority: c.domainPriority === true ? true : undefined,
                 // [REGRESSION-FIX v3.1 / D4] Page-hints map-хитов (B1/topics-pass)

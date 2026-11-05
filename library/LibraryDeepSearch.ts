@@ -1,3 +1,4 @@
+import { qualityRank, assessRetrieval, searchRequirements } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
@@ -163,6 +164,10 @@ export class LibraryDeepSearch {
         const result = await awaitSearch(qs.execution, () => this.deepExtractPage(state, qs));
         const proof = state.best?.originalBodyEvidence;
         if (proof?.status === 'confirmed' && proof.current?.() !== false && state.best && state.link) {
+            const proximityContext = { pages: proof.pages.map(p => ({page: p.page, text: p.snippet})),
+                chapter: {from: proof.from, to: proof.to, verified: true} };
+            for (const hit of result.hits) if (hit.filePath === state.best.filePath && hit.heading === state.best.heading)
+                hit.proximityContext = proximityContext;
             for (const page of proof.pages) {
                 qs.execution?.check();
                 if (qs.execution?.needsYield()) await qs.execution.yield();
@@ -171,7 +176,7 @@ export class LibraryDeepSearch {
                 if (result.hits.some(h => h.pdfName === state.link!.linktext && h.pdfPage === page.page
                     && h.text?.includes(page.snippet))) continue;
                 result.hits.push({ noteName: state.best.noteName, filePath: state.best.filePath,
-                    heading: state.best.heading, source: 'section', text: page.snippet,
+                    heading: state.best.heading, source: 'section', text: page.snippet, proximityContext,
                     pdfName: state.link.linktext, pdfPage: page.page,
                     rawCite: this.host.makeCiteWithAlias(state.link.linktext, page.page) });
             }
@@ -235,7 +240,7 @@ export class LibraryDeepSearch {
             }
             return { c, s };
         });
-        state.scored.sort((a, b) => b.s - a.s);
+        state.scored.sort((a, b) => qualityRank(b.c.retrievalQuality) - qualityRank(a.c.retrievalQuality) || b.s - a.s);
 
         // [FIX-2.3] Debug log for concept-level alias boost.
         if (concepts && concepts.length > 0 && state.scored[0]) {
@@ -477,11 +482,27 @@ export class LibraryDeepSearch {
             }
         }
 
-        const reranked = confirmed.map((hit, i) => ({
-            hit, originalScore: resolvedWithScore[i].originalScore,
-            finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
-        }));
-        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
+        // Confirmation may reorder hits. Keep scores/evidence attached to source identity.
+        const requirements = searchRequirements(concepts, qs);
+        for (const hit of confirmed) {
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            if (!candidate || !hit.bodySnippet || !hit.bodyPage) continue;
+            const quality = assessRetrieval(candidate.heading, hit.bodySnippet, requirements,
+                qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+                { pages: [{page: hit.bodyPage, text: hit.bodySnippet}] });
+            if (quality.status === 'direct' && qualityRank(quality) > qualityRank(candidate.retrievalQuality))
+                candidate.retrievalQuality = quality;
+        }
+        const reranked = confirmed.flatMap(hit => {
+            const original = resolvedWithScore.find(r => r.hit.filePath === hit.filePath && r.hit.heading === hit.heading);
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            if (!original || !candidate) return [];
+            return [{ hit, originalScore: original.originalScore,
+                quality: qualityRank(candidate.retrievalQuality),
+                finalScore: original.originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost) }];
+        });
+        reranked.sort((a, b) => b.quality - a.quality
+            || Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
@@ -504,7 +525,7 @@ export class LibraryDeepSearch {
         let actualWinner = winner;
         if (currentBestBoost <= 1.0) {
             // Top-1 has no body match — find first candidate with bodyBoost > 1.0
-            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0);
+            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0 && r.quality >= (winner?.quality ?? 0));
             // [H-19 FIX] Allow same-file different-heading swap.
             // Раньше: filePath !== state.best.filePath — блокировал swap если
             // alternative в том же PDF но другая heading.
@@ -914,7 +935,7 @@ export class LibraryDeepSearch {
                 // без строки контекста — базовое поведение).
                 matchExcerpt: confirmedSnippet
                     ? buildMatchContextExcerpt(confirmedSnippet, state.scoreTokens) || undefined
-                    : undefined,
+                    : (c.retrievalQuality?.evidence || c.sectionText || undefined),
                 // [Ф2 / III.3.3] Kind записи полки — из Candidate.kind (заполняется
                 // в collectCandidates при kindAwareCollection=ON). undefined при
                 // флаге OFF → UI без секций (базовое поведение).
@@ -923,6 +944,7 @@ export class LibraryDeepSearch {
                 // расширенный пасс ставит его; Ф5 — bypass L0-очереди).
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
+                retrievalQuality: c.retrievalQuality,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 // [Ф7 / III.8.5] Теги priority (H1/H2) и anchorNote — рядом с
                 // domainPriority/noTranslation.

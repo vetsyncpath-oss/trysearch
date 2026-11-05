@@ -90,8 +90,8 @@ export class LibraryCursorNavigator {
         const contentCache = new Map<string, string>();
         let link: { linktext: string; page: number; raw: string } | null = null;
 
-        if (target.pdfLinktext && target.page !== undefined && target.rawCite) {
-            link = { linktext: target.pdfLinktext, page: target.page, raw: target.rawCite };
+        if (target.pdfLinktext && target.page !== undefined) {
+            link = { linktext: target.pdfLinktext, page: target.page, raw: target.rawCite || this.host.makeCiteWithAlias(target.pdfLinktext, target.page) };
         } else {
             link = await awaitSearch(opts.execution, () => this.host.extractPdfLink(
                 target.outlinePath, target.heading, target.headingRaw || '', contentCache
@@ -109,7 +109,7 @@ export class LibraryCursorNavigator {
         const pdfFile = this.host.resolvePdfFileCached(link.linktext, target.outlinePath);
         if (!(pdfFile instanceof TFile)) return { link, pdfFile: null, transFile: null };
 
-        const transFile = await awaitSearch(opts.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, opts.execution));
+        const transFile = await awaitSearch(opts.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, opts.execution, target.transFilePath));
         return { link, pdfFile, transFile };
     }
 
@@ -791,7 +791,7 @@ export class LibraryCursorNavigator {
         // (SE-снапшот на старте, без трейса).
         const qs = this.host.newQueryState();
         qs.execution = opts.execution;
-        if (cursor.isBodyShelf) {
+        if (cursor.isBodyShelf && cursor.shelf[targetIndex]?.pdfLinktext && cursor.shelf[targetIndex]?.page !== undefined) {
             return this.host.bodyContour.gatherBodySwitchToIndex(cursor, targetIndex, opts, qs);
         }
         const bundle: LibraryBundle = { note: null, hits: [], source: 'none', cursor };

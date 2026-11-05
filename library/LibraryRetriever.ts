@@ -1,3 +1,4 @@
+import { completeSearchBundle, validateSearchBundle } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
@@ -1512,6 +1513,27 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
     public cancelSearch(channel?: string): void { this.searchExecutions.cancel(channel); }
 
+    private async finalizeQueryQuality(bundle: LibraryBundle, qs: QueryState): Promise<LibraryBundle> {
+        const cursor = bundle.cursor;
+        const original = bundle;
+        bundle = completeSearchBundle(bundle, qs.resolvedConcepts ?? [], qs);
+        if (bundle.hits.some(h => h.retrievalQuality?.status === 'direct') || !cursor) return bundle;
+        // A rejected top page must not hide other verified chapters already found.
+        // Opening is bounded, shares cancellation, and is validated again on actual text.
+        for (let index = 0; index < Math.min(3, cursor.shelf.length); index++) {
+            if (cursor.shelf[index].retrievalQuality?.status !== 'direct') continue;
+            const next = await awaitSearch(qs.execution, () => this.cursorNav.gatherSwitchToShelfIndex(cursor, index, { execution: qs.execution }));
+            const checked = completeSearchBundle(next, qs.resolvedConcepts ?? [], qs);
+            DebugLogger.lib.info('quality refill', { target: cursor.shelf[index]?.heading, hits: checked.hits.length });
+            if (checked.hits.some(h => h.retrievalQuality?.status === 'direct')) {
+                if (checked.qualityDiagnostics && original.qualityDiagnostics)
+                    checked.qualityDiagnostics.rejected.unshift(...original.qualityDiagnostics.rejected);
+                return checked;
+            }
+        }
+        return bundle;
+    }
+
     async gather(input: TFile | string, opts: LibraryGatherOptions = {}): Promise<LibraryBundle> {
         const execution = this.searchExecutions.begin(opts.cancellationKey, opts.signal);
         opts = { ...opts, signal: execution.signal, execution };
@@ -1573,7 +1595,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         trace?.setMode(this.buildQueryModeVector(qs, opts.cursor ? 'continue' : 'gather', opts));
         // [F8 FIX / ВОЛНА 7] Счётчик активных gather(): честный подсчёт
         // конкурентности для бестрейсовых запросов (see beginTrace).
-            const bundle0 = await awaitSearch(execution, () => this.gatherInner(input, opts, qs));
+            const bundle0 = await this.finalizeQueryQuality(await awaitSearch(execution, () => this.gatherInner(input, opts, qs)), qs);
             // [ВОЛНА 6 / RS] Точка схождения всех путей (rs-rescue-wave6-spec
             // §2): пост-rescue полку видит endTrace (воронка честна) и
             // deferred-пасс (двойного расширения нет). Guard обёртки — первая
@@ -1582,7 +1604,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // (K24: раунд 2 — замыкание в gatherInner МИМО обёртки).
             let bundle = bundle0;
             if (qs.se.rescueEnabled === true && opts.rescueRound !== true
-                && bundle0 && Array.isArray(bundle0.hits) && bundle0.hits.length > 0) {
+                && bundle0 && Array.isArray(bundle0.hits)) {
                 // [F1 FIX / ВОЛНА 5] Раунд 2 работает с КЛОНОМ per-round полей qs
                 // (эталон: ComparisonSearch:135-136, InChapterSearch:288; общий qs
                 // по ссылке — корневая причина F1). Per-query поля (se-снапшот,
@@ -1604,9 +1626,10 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         // консолидирует comparison повторно (раунд 1 уже
                         // слил вторую главу — дубль-слияние в одном трейсе).
                         rescueQs = { ...qs, extendedPassTried: false, deferredCtx: null,
-                            parentBodyContinuation: undefined, deferredPassScheduled: false };
+                            parentBodyContinuation: undefined, deferredPassScheduled: false, supplementalBundle: undefined };
                         (rescueQs as any).rescueRound = roundOpts.rescueRound === true;
-                        return this.gatherInner(input, roundOpts, rescueQs);
+                        return this.gatherInner(input, roundOpts, rescueQs).then(result =>
+                            this.finalizeQueryQuality(result, rescueQs!));
                     });
                 // [F1 FIX] Sync-back победителя: `bundle !== bundle0` — детектор
                 // победы раунда 2 (bundle1 — свежий объект gatherInner, ссылочно
@@ -1614,6 +1637,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 // === null → пропускаем). Победил раунд 1 — состояние qs уже
                 // корректно (клон его не трогал).
                 if (rescueQs && bundle !== bundle0) {
+                    qs.rescueAliases = rescueQs.rescueAliases;
+                    qs.supplementalBundle = rescueQs.supplementalBundle;
                     qs.extendedPassTried = rescueQs.extendedPassTried;
                     qs.deferredCtx = rescueQs.deferredCtx;
                     qs.parentBodyContinuation = rescueQs.parentBodyContinuation;
@@ -1713,6 +1738,16 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 }
             }
             execution.check();
+            bundle = await this.finalizeQueryQuality(bundle, qs);
+            if (bundle.cursor?.resolvedHitShelf) {
+                const c = bundle.cursor;
+                const range = await awaitSearch(execution, () => this.getChapterRange(c.outlinePath, c.heading, c.currentPage, c.pdfLinktext));
+                if (range) {
+                    c.chapterFrom = range.from; c.chapterTo = range.to;
+                    c.availablePages = Array.from({ length: Math.max(0, Math.min(200, range.to - range.from + 1)) }, (_, i) => range.from + i);
+                    c.hasMoreInBook = c.currentPage < range.to;
+                }
+            }
             DebugLogger.lib?.debug?.('Search execution complete', execution.stats());
             this.endTrace(trace, bundle);
             // [HOTFIX-11] Дополнительный шанс при малой полке: НЕ await —
@@ -2073,7 +2108,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
             // [STREAMLINE-2.7] Resolve PDF + build hits + alternatives
             const tStResolvePdf = qs.trace?.mark(); // [PHASE 0 / G0]
-            await awaitSearch(qs.execution, () => this.shelfAssembly.resolvePdfAndAlternatives(selected, unselected, resolvePdf, scoreTokens, bundle));
+            await awaitSearch(qs.execution, () => this.shelfAssembly.resolvePdfAndAlternatives(selected, unselected, resolvePdf, scoreTokens, bundle, concepts, qs));
             qs.trace?.measure('resolvePdfAndAlternatives', tStResolvePdf); // [PHASE 0 / G0]
             // [PHASE 0 / G0] финальные счётчики воронки
             qs.trace?.funnel({
@@ -2226,13 +2261,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      * дословно; body-полка (isBodyShelf) не тронута.
      */
     public async gatherSwitchToShelfIndex(cursor: LibraryCursor, targetIndex: number, opts: LibraryDeepOptions = {},) {
-        if (cursor && cursor.isBodyShelf !== true) {
-            const target = cursor.shelf?.[targetIndex];
-            if (this.isBodyChapterSwitchTarget(target)) {
-                return this.bodyContour.gatherBodyChapterSwitch(cursor, targetIndex, opts);
-            }
+        const target = cursor?.shelf?.[targetIndex];
+        const result = cursor?.isBodyShelf !== true && this.isBodyChapterSwitchTarget(target)
+            ? await this.bodyContour.gatherBodyChapterSwitch(cursor, targetIndex, opts)
+            : await this.cursorNav.gatherSwitchToShelfIndex(cursor, targetIndex, opts);
+        if (result.cursor) {
+            result.cursor.searchRequirements = cursor.searchRequirements;
+            result.cursor.originalQuery = cursor.originalQuery;
         }
-        return this.cursorNav.gatherSwitchToShelfIndex(cursor, targetIndex, opts);
+        return validateSearchBundle(result, [], {}, { allowPartialHit: target?.retrievalQuality?.status === 'partial' });
     }
 
     /**
@@ -2253,7 +2290,12 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     /** [Э3.3] Делегат → LibraryBodyContour.gatherBodySwitchToIndex (перенос, карта §5.1); тип возврата выводится. */
     public async gatherBodySwitchToIndex(cursor: LibraryCursor, targetIndex: number, opts: LibraryDeepOptions = {}, qs: QueryState = this.newQueryState(),) {
         qs.execution?.check();
-        return this.bodyContour.gatherBodySwitchToIndex(cursor, targetIndex, opts, qs);
+        const result = await this.bodyContour.gatherBodySwitchToIndex(cursor, targetIndex, opts, qs);
+        if (result.cursor) {
+            result.cursor.searchRequirements = cursor.searchRequirements;
+            result.cursor.originalQuery = cursor.originalQuery;
+        }
+        return validateSearchBundle(result, [], {}, { allowPartialHit: cursor.shelf[targetIndex]?.retrievalQuality?.status === 'partial' });
     }
 
     /** [Э3.3] Делегат → LibraryChapterSummary.gatherMultipleShelfChapters (перенос, карта §5.1); тип возврата выводится. */

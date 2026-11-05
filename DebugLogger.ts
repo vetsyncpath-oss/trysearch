@@ -48,7 +48,31 @@ const NS_STYLE: Record<string, string> = {
     Cache:    'color: #f48; font-weight: bold;',  // [C-5 FIX] BodySearchCache pipeline
 };
 
+export interface DiagnosticLogEvent {
+    at: string;
+    namespace: string;
+    level: LogLevel;
+    message: string;
+    args: unknown[];
+}
+
 export class DebugLogger {
+    private static diagnosticSinks = new Set<(event: DiagnosticLogEvent) => void>();
+
+    /** Scoped file diagnostics; does not change console settings. */
+    static subscribe(sink: (event: DiagnosticLogEvent) => void): () => void {
+        this.diagnosticSinks.add(sink);
+        return () => { this.diagnosticSinks.delete(sink); };
+    }
+
+    private static emit(ns: string, level: LogLevel, message: string, args: unknown[]): void {
+        if (!this.diagnosticSinks.size) return;
+        for (const sink of this.diagnosticSinks) {
+            try { sink({ at: new Date().toISOString(), namespace: ns, level, message, args }); }
+            catch { /* Diagnostics must not change search behavior. */ }
+        }
+    }
+
     private static enabled = false;
     private static minLevel: LogLevel = 'warn';
 
@@ -72,6 +96,7 @@ export class DebugLogger {
      * префиксом `[NS]` и уровнем.
      */
     static log(ns: string, level: LogLevel, msg: string, ...args: any[]): void {
+        DebugLogger.emit(ns, level, msg, args);
         if (!DebugLogger.shouldLog(level)) return;
         const nsStyle = NS_STYLE[ns] || 'color: #888; font-weight: bold;';
         const lvlStyle = LEVEL_STYLE[level];
@@ -87,6 +112,7 @@ export class DebugLogger {
      *   end();
      */
     static group(ns: string, title: string, expanded = false): () => void {
+        DebugLogger.emit(ns, 'trace', title, []);
         if (!DebugLogger.enabled) return () => {};
         const nsStyle = NS_STYLE[ns] || 'color: #888; font-weight: bold;';
         // [V6 FIX] expanded=true → console.group (раскрытая), false → console.groupCollapsed

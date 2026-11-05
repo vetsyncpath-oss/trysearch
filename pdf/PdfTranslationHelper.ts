@@ -238,34 +238,12 @@ export class PdfTranslationHelper {
     //  FILE RESOLUTION — Delegated to translation plugin's pdfToMdMap
     // =========================================================================
 
-    async findTranslationFile(pdfFile: TFile, execution?: SearchExecution): Promise<TFile | null> {
+    async findTranslationFile(pdfFile: TFile, execution?: SearchExecution, knownTranslationPath?: string): Promise<TFile | null> {
         execution?.check();
         const plugin = this.getPlugin();
         if (!plugin) {
             DebugLogger.pdf.warn('findTranslationFile: translation plugin not available');
             return null;
-        }
-
-        // [P0-B / translation-memo] Мемо-кэш: положительный хит — до reconnect();
-        // отрицательный — TTL 60s. Один и тот же PDF без перевода больше НЕ
-        // гоняет slow path (isReady + storage-обход) при каждом вызове.
-        const memoHit = this.translationFileMemo.get(pdfFile.path);
-        if (memoHit) {
-            if (memoHit.file) {
-                DebugLogger.pdf.debug(`findTranslationFile: memo hit (positive)`, {
-                    pdfPath: pdfFile.path, mdPath: memoHit.file.path,
-                });
-                return memoHit.file;
-            }
-            if (Date.now() - memoHit.ts < PdfTranslationHelper.TRANSLATION_MEMO_NEGATIVE_TTL_MS) {
-                DebugLogger.pdf.debug(`findTranslationFile: memo hit (negative, TTL)`, {
-                    pdfPath: pdfFile.path,
-                    ageMs: Date.now() - memoHit.ts,
-                });
-                return null;
-            }
-            // Отрицательный мемо протух — идём в обычный путь и перезапишем.
-            this.translationFileMemo.delete(pdfFile.path);
         }
 
         // Fast path: O(1) map lookup
@@ -291,8 +269,45 @@ export class PdfTranslationHelper {
             DebugLogger.pdf.warn(`findTranslationFile: pdfToMdMap has no entry for path`, {
                 pdfPath: pdfFile.path,
                 mapSize: allKeys.length,
-                similarKeys: similarKeys.length ? similarKeys : '(none — путь реально отсутствует)',
+                similarKeys: similarKeys.length ? similarKeys : '(none in map — source/storage resolution follows)',
             });
+        }
+
+        // A shelf entry can carry the exact file that supplied its search snippet.
+        // Prefer a live mapping above, then this source identity, before negative memo.
+        if (knownTranslationPath) {
+            const known = this.app.vault.getAbstractFileByPath(knownTranslationPath);
+            if (known instanceof TFile && known.extension === 'md') {
+                this.translationFileMemo.set(pdfFile.path, { file: known, ts: Date.now() });
+                DebugLogger.pdf.debug('findTranslationFile: shelf source hit', {
+                    pdfPath: pdfFile.path, mdPath: known.path,
+                });
+                return known;
+            }
+        }
+
+        // Live mapping takes precedence over stale positive and negative memo entries.
+        // [P0-B / translation-memo] Мемо-кэш: положительный хит — до reconnect();
+        // отрицательный — TTL 60s. Один и тот же PDF без перевода больше НЕ
+        // гоняет slow path (isReady + storage-обход) при каждом вызове.
+        const memoHit = this.translationFileMemo.get(pdfFile.path);
+        if (memoHit) {
+            if (memoHit.file && this.app.vault.getAbstractFileByPath(memoHit.file.path) === memoHit.file
+                    && (!mdPath || mdPath === memoHit.file.path)) {
+                DebugLogger.pdf.debug(`findTranslationFile: memo hit (positive)`, {
+                    pdfPath: pdfFile.path, mdPath: memoHit.file.path,
+                });
+                return memoHit.file;
+            }
+            if (!memoHit.file && Date.now() - memoHit.ts < PdfTranslationHelper.TRANSLATION_MEMO_NEGATIVE_TTL_MS) {
+                DebugLogger.pdf.debug(`findTranslationFile: memo hit (negative, TTL)`, {
+                    pdfPath: pdfFile.path,
+                    ageMs: Date.now() - memoHit.ts,
+                });
+                return null;
+            }
+            // Отрицательный мемо протух — идём в обычный путь и перезапишем.
+            this.translationFileMemo.delete(pdfFile.path);
         }
 
         // Slow path: storage resolution
