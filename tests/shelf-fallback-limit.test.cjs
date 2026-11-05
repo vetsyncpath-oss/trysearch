@@ -85,9 +85,9 @@ test('comparison of a manually selected weak chapter remains labelled unverified
  assert.equal(result.hits[0].retrievalQuality.status,'unverified');
 });
 
-test('normal cold linear search indexes at most 96 new files and reports the remaining scope',async()=>{
+test('normal cold linear search indexes at most 60 new files and reports the remaining scope',async()=>{
  const source=fs.readFileSync(require('node:path').join(__dirname,'../library/BodySearch.ts'),'utf8');const match=source.match(/export const LINEAR_L1_MAX_FILES_DEFAULT\s*=\s*(\d+)/);
- assert.ok(match);const limit=Number(match[1]);assert.equal(limit,96);
+ assert.ok(match);const limit=Number(match[1]);assert.equal(limit,60);
  const chapter=load('library/ChapterSearch'),paths=Array.from({length:100},(_,i)=>`book-${i}.translations.md`),reports=[];let requested;
  const C=methodClass('library/BodySearch.ts','TranslationIndex',['findRareTerms','scoreMatch','scoreFilesFromTermsCache','hashConcepts'],
   {...u,...score,...chapter,DebugLogger,pickLinearSource:()=> 'L1',LINEAR_L1_MAX_FILES_DEFAULT:limit});
@@ -95,7 +95,7 @@ test('normal cold linear search indexes at most 96 new files and reports the rem
   getBodySearchCache:()=>null,getAllTransPaths:()=>paths,buildFileTermsForCandidates:async(_c,cap)=>{requested=cap;for(const path of paths.slice(0,cap))p.fileTermsCache.set(path,new Set(['уремия']));},
   parseFile:async path=>({pdfPath:path+'.pdf',pages:new Map([[1,{ru:'Уремия',en:''}]])})});
  await p.findRareTerms([concept('уремия')],{minConcepts:1,onIncomplete:r=>reports.push(r)});
- assert.equal(requested,96);assert.deepEqual(reports,[{reason:'linear-files',total:100,remaining:4}]);assert.equal(p.queryCache.size,0);
+ assert.equal(requested,60);assert.deepEqual(reports,[{reason:'linear-files',total:100,remaining:40}]);assert.equal(p.queryCache.size,0);
 });
 
 test('coverage filter preserves real discarded candidates for the shelf and rejects missing paths',async()=>{
