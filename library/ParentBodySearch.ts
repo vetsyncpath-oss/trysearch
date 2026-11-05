@@ -263,14 +263,20 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             firstConfirmedMs, cachedPages: textCache.size, textCacheBytes: cacheBytes, ...stats });
         return output.length ? output : null;
     };
-    const fullPass = !!qs.deferredCtx || qs.parentBodyFullPass === true;
+    // A call-level override takes precedence over the saved setting. If no
+    // continuation can run, complete the bounded candidate set synchronously
+    // instead of silently discarding the routes after the foreground budget.
+    const deferredEnabled = opts.deferredExtendedPass !== undefined
+        ? opts.deferredExtendedPass === true
+        : qs.se.deferredExtendedPass === true;
+    const fullPass = !!qs.deferredCtx || qs.parentBodyFullPass === true || !deferredEnabled;
     const target = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundResults;
     const lookahead = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundLookahead;
     let result = await run(target, lookahead);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.
     while (!result && pending()) result = await run(target, lookahead);
-    if (pending() && !fullPass && qs.se.deferredExtendedPass === true) {
+    if (pending() && !fullPass && deferredEnabled) {
         qs.parentBodyContinuation = {
             resume: async () => {
                 qs.execution?.check();

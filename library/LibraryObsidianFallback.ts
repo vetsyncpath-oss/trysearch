@@ -140,7 +140,7 @@ export class LibraryObsidianFallback {
 
     private obsidianBuildResult(
         candidates: Array<{
-            file: TFile; heading: string; matchedConcepts: number;
+            file: TFile; heading: string; headingChain?: string[]; markdownSectionVerified?: boolean; matchedConcepts: number;
             matchedTerms: string[]; score: number; excerpt: string; retrievalQuality?: RetrievalQuality;
         }>,
         concepts: Concept[],
@@ -157,7 +157,9 @@ export class LibraryObsidianFallback {
         for (const candidate of candidates.slice(0, hitCount)) {
             bundle.hits.push({
                 noteName: candidate.file.basename, filePath: candidate.file.path,
-                heading: candidate.heading, text: candidate.excerpt.slice(0, maxChars),
+                heading: candidate.heading, headingChain: candidate.headingChain,
+                markdownSectionVerified: candidate.markdownSectionVerified,
+                text: candidate.excerpt.slice(0, maxChars),
                 source: 'section', retrievalQuality: candidate.retrievalQuality,
                 tags: this.host.readTagsByPath(candidate.file.path),
             });
@@ -168,6 +170,8 @@ export class LibraryObsidianFallback {
             outlinePath: c.file.path,
             bookName: c.file.basename,
             heading: c.heading,
+            headingChain: c.headingChain,
+            markdownSectionVerified: c.markdownSectionVerified,
             headingRaw: '',
             score: c.score,
             rawScore: c.score, // [Ф1] сырой балл (концепты×10 + термины) — до нормализации
@@ -248,7 +252,7 @@ export class LibraryObsidianFallback {
         concepts: Concept[],
         qs?: QueryState,
     ): Promise<Array<{
-        file: TFile; heading: string; matchedConcepts: number;
+        file: TFile; heading: string; headingChain?: string[]; markdownSectionVerified?: boolean; matchedConcepts: number;
         matchedTerms: string[]; score: number; excerpt: string; retrievalQuality?: RetrievalQuality;
     }>> {
         const debug = DebugLogger.lib;
@@ -256,7 +260,7 @@ export class LibraryObsidianFallback {
         // не было — латентность терминального слоя была неизмерима).
         const tScan = Date.now();
         const candidates: Array<{
-            file: TFile; heading: string; matchedConcepts: number;
+            file: TFile; heading: string; headingChain?: string[]; markdownSectionVerified?: boolean; matchedConcepts: number;
             matchedTerms: string[]; score: number; excerpt: string; retrievalQuality?: RetrievalQuality;
         }> = [];
 
@@ -278,48 +282,75 @@ export class LibraryObsidianFallback {
             try {
                 filesScanned++;
                 const content = await this.host.app.vault.cachedRead(file);
-                const lowContent = content.toLowerCase();
+                // A heading belongs only to its own section and descendants.
+                // Never pair the first heading of a note with paragraphs under
+                // an unrelated sibling heading. Keep only the actual ancestors
+                // of each section; do not treat headings inside fenced code or
+                // YAML frontmatter as document structure.
+                const sections: Array<{ headings: string[]; text: string }> = [];
+                const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
+                let start = 0;
+                if (lines[0]?.trim() === '---') {
+                    const end = lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
+                    if (end > 0) start = end + 1;
+                }
+                const headingStack: Array<{ level: number; text: string }> = [];
+                let body: string[] = [];
+                let fence: { marker: string; length: number } | null = null;
+                const flush = () => {
+                    const text = body.join('\n').trim();
+                    if (text) sections.push({ headings: headingStack.map(h => h.text), text });
+                    body = [];
+                };
+                for (let i = start; i < lines.length; i++) {
+                    const line = lines[i];
+                    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+                    if (fenceMatch) {
+                        const marker = fenceMatch[1][0];
+                        if (!fence) fence = { marker, length: fenceMatch[1].length };
+                        else if (marker === fence.marker && fenceMatch[1].length >= fence.length
+                            && !fenceMatch[2].trim()) fence = null;
+                        continue;
+                    }
+                    if (fence) continue;
+                    const heading = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
+                    if (!heading) { body.push(line); continue; }
+                    flush();
+                    const level = heading[1].length;
+                    while (headingStack.length && headingStack[headingStack.length - 1].level >= level) headingStack.pop();
+                    headingStack.push({ level, text: heading[2].replace(/[ \t]+#+[ \t]*$/, '').trim() });
+                }
+                flush();
 
-                let matchedConcepts = 0;
-                const matchedTerms: string[] = [];
-                // [FIX P3-19 = M3.3-класс / OVERHAUL] Два дефекта сборки хитов:
-                // (а) matchedTerms.push ВНУТРИ some() — терм дублировался, если
-                // совпадал у 2+ концептов (двойной учёт в сниппете/телеметрии);
-                // (б) сырой includes без word-boundary/свёртки — «rat» матчился
-                // в «transition», «газ» в «газета», ё-формы терялись. Теперь
-                // wbContainsStem (та же морфология, что весь конвейер) +
-                // дедуп термов Set-ом.
-                const matchedTermSet = new Set<string>();
-                for (const c of concepts) {
-                    const conceptMatched = c.terms.some(t => {
-                        const tl = foldYo(t.toLowerCase());
-                        if (tl.length < 3) return false;
-                        if (wbContainsStem(foldYo(lowContent), tl)) {
+                for (const section of sections) {
+                    qs?.execution?.check();
+                    if (qs?.execution?.needsYield()) await qs.execution.yield();
+                    const heading = section.headings[section.headings.length - 1] ?? file.basename;
+                    const headingChain = section.headings.slice(0, -1);
+                    const headingContext = [...headingChain, heading].join('\n');
+                    const localContent = foldYo(`${headingContext}\n${section.text}`.toLowerCase());
+                    let matchedConcepts = 0;
+                    const matchedTermSet = new Set<string>();
+                    for (const c of concepts) {
+                        if (c.terms.some(t => {
+                            const term = foldYo(t.toLowerCase());
+                            if (term.length < 3 || !wbContainsStem(localContent, term)) return false;
                             matchedTermSet.add(t);
                             return true;
-                        }
-                        return false;
+                        })) matchedConcepts++;
+                    }
+                    if (matchedConcepts === 0) continue;
+                    const retrievalQuality = assessRetrieval(headingContext, section.text, requirements, query);
+                    if (retrievalQuality.status !== 'direct') { rejectedLocalEvidence++; continue; }
+                    const excerpt = retrievalQuality.evidence || section.text.slice(0, 1200).trim();
+                    candidates.push({
+                        file, heading, headingChain, markdownSectionVerified: true, matchedConcepts,
+                        matchedTerms: [...matchedTermSet],
+                        score: matchedConcepts * 10 + matchedTermSet.size,
+                        excerpt, retrievalQuality,
                     });
-                    if (conceptMatched) matchedConcepts++;
+                    if (candidates.length >= 20) break;
                 }
-                matchedTerms.push(...matchedTermSet);
-
-                if (matchedConcepts === 0) continue;
-
-                const headingMatch = content.match(/^#{1,6}\s+(.+)$/m);
-                const heading = headingMatch?.[1] ?? file.basename;
-
-                // indexOf(canonicalAlias) is -1 for an inflected match and
-                // formerly clipped the beginning of the file instead of evidence.
-                const retrievalQuality = assessRetrieval(heading, content, requirements, query);
-                if (retrievalQuality.status !== 'direct') { rejectedLocalEvidence++; continue; }
-                const excerpt = retrievalQuality.evidence || content.slice(0, 1200).trim();
-
-                candidates.push({
-                    file, heading, matchedConcepts, matchedTerms,
-                    score: matchedConcepts * 10 + matchedTerms.length,
-                    excerpt, retrievalQuality,
-                });
                 // Terminal recovery needs a bounded set of usable sources,
                 // not an exhaustive re-ranking of the entire library.
                 if (candidates.length >= 20) break;

@@ -1089,6 +1089,17 @@ export class BodySearchCache {
         return out;
     }
 
+    /** Whether this exact translation has a current index entry. A missing,
+     * deleted or changed file is unknown, not negative search evidence. */
+    public hasIndexedFile(transPath: string): boolean {
+        const entry = this.cache?.files.get(transPath);
+        if (!entry) return false;
+        try {
+            const file = this.app.vault.getAbstractFileByPath(transPath);
+            return file instanceof TFile && file.stat.mtime === entry.mtime;
+        } catch { return false; }
+    }
+
     /**
      * [KS-3 / L0] Снимок числа записей кеша (для pickLinearSource; до загрузки
      * кеша — 0 → линейный движок честно уходит в L1).
@@ -2255,11 +2266,28 @@ export class BodySearchCache {
                     // finalText = snippet + [Полная страница…]). Golden-дельта
                     // (заявлена в CHANGES_E5 §дельта-лист): textPreview/textChars
                     // top-хитов body-запросов; скоринг/полки не затронуты.
-                    const snippet = extractBestSnippet(
-                        chapterMode ? combined : (pageData.ru.length > 50 ? pageData.ru : pageData.en),
-                        concepts,
-                        800,
-                    );
+                    const snippetSource = chapterMode ? combined
+                        : (checkConceptsCoverage(pageData.ru, concepts).matchedConcepts >= checkConceptsCoverage(pageData.en, concepts).matchedConcepts && pageData.ru.trim()
+                            ? pageData.ru : (pageData.en || pageData.ru));
+                    let snippet = extractBestSnippet(snippetSource, concepts, 800);
+                    if (chapterMode) {
+                        // Keep separate local windows when a page proves hard
+                        // concepts that do not fit in one snippet.
+                        for (const i of opts.hardConceptIdx ?? []) {
+                            if (!coverage.perConcept[i] || !concepts[i]
+                                || checkConceptsCoverage(snippet, [concepts[i]]).perConcept[0]) continue;
+                            let extra = extractBestSnippet(combined, [concepts[i]], 800);
+                            // extractBestSnippet uses literal positions; recover
+                            // inflected aliases with overlapping verified windows.
+                            if (!checkConceptsCoverage(extra, [concepts[i]]).perConcept[0]) {
+                                for (let start = 0; start < combined.length; start += 400) {
+                                    const window = combined.slice(start, start + 1200);
+                                    if (checkConceptsCoverage(window, [concepts[i]]).perConcept[0]) { extra = window; break; }
+                                }
+                            }
+                            if (extra && !snippet.includes(extra)) snippet += `\n\n${extra}`;
+                        }
+                    }
 
                     // [Ф2b] Пер-файловый буфер: страницы файла копятся здесь,
                     // отбор (top-30 по BM25) — в конце итерации файла.

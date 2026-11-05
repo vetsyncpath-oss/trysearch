@@ -38,6 +38,10 @@ export interface ConceptLike {
 }
 
 export interface LibraryHit {
+    /** Heading ancestry was derived from this exact local Markdown section. */
+    markdownSectionVerified?: boolean;
+    /** Participants independently supported by this source in a comparison. */
+    comparisonParticipants?: string[];
     proximityContext?: import('./SearchProximity').ProximityContext;
     headingChain?: string[];
     retrievalScore?: number;
@@ -60,6 +64,10 @@ export interface LibraryHit {
 }
 
 export interface LibraryBundle {
+    /** At least one body-search pass left part of its scope unchecked. */
+    searchIncomplete?: { reason: 'unindexed-files' | 'linear-files' | 'provider-timeout'; total: number; remaining: number };
+    /** The two original participants; the instruction is added only at formatting time. */
+    comparisonParticipants?: [string, string];
     qualityDiagnostics?: {
         requirements: import('./RetrievalQuality').SearchRequirement[];
         rejected: Array<{ key: string; heading: string } & import('./RetrievalQuality').RetrievalQuality>;
@@ -127,6 +135,7 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    comparisonParticipants?: [string, string];
     searchRequirements?: import('./RetrievalQuality').SearchRequirement[];
     originalQuery?: string;
     resolvedHitShelf?: boolean;
@@ -319,6 +328,9 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    markdownSectionVerified?: boolean;
+    /** Participants that this particular comparison source must support. */
+    comparisonParticipants?: string[];
     retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     chapterEvidence?: import('./ChapterSearch').ChapterEvidence;
@@ -517,6 +529,8 @@ export interface AltSource {
 }
 
 export interface LibraryGatherOptions {
+    /** Maximum time to wait for one external outline search; default 30 seconds. */
+    providerTimeoutMs?: number;
     /** Abort the current request; cancellation rejects with AbortError. */
     signal?: AbortSignal;
     /** Calls in the same channel supersede each other. Independent callers use different keys. */
@@ -783,6 +797,8 @@ export interface OutlineMatch {
     headingRaw: string;
     chapterFrom: number;
     chapterTo: number;
+    /** False means chapterTo is only the latest observed page, not a proven end. */
+    chapterEndKnown?: boolean;
     /** Стартовая страница heading-ссылки (для выбора ближайшего при нескольких) */
     headingPage: number;
 }

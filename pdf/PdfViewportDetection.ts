@@ -36,10 +36,32 @@ export function getCurrentVisiblePageFromDom(pdfView: any): number | null {
         return findCurrentPageNumber(pdfView, 5);
     }
 
+    // `.pdfViewer` normally covers the *whole document*. Its rectangle is
+    // not the visible scrollport. Prefer the nearest scrolling ancestor.
+    let scrollport: HTMLElement | null = null;
+    for (let el = viewerContainer.parentElement; el; el = el.parentElement) {
+        let overflow = '';
+        try { overflow = typeof getComputedStyle === 'function' ? getComputedStyle(el).overflowY : ''; } catch { /* mock/hidden view */ }
+        const hasMetrics = Number.isFinite(el.clientHeight) && el.clientHeight > 0
+            && Number.isFinite(el.scrollHeight);
+        if ((hasMetrics && el.scrollHeight > el.clientHeight + 1)
+            || (!hasMetrics && /^(auto|scroll|overlay)$/.test(overflow))) {
+            scrollport = el;
+            break;
+        }
+        if (el === container) break;
+    }
+    const viewport = scrollport ?? pdfView?.contentEl ?? container;
+    const viewportRect = viewport.getBoundingClientRect();
+    const containerRect = container.getBoundingClientRect();
+    // The view itself can extend outside the browser window.
+    const visibleTop = Math.max(viewportRect.top, containerRect.top, 0);
+    const visibleBottom = Math.min(viewportRect.bottom, containerRect.bottom,
+        typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : viewportRect.bottom);
+
     // 1. Find the most visible .page element.
     const pageElements = viewerContainer.querySelectorAll('.page[data-page-number]');
     if (pageElements && pageElements.length > 0) {
-        const containerRect = viewerContainer.getBoundingClientRect();
         let bestPage: number | null = null;
         let bestVisibility = 0;
 
@@ -49,9 +71,7 @@ export function getCurrentVisiblePageFromDom(pdfView: any): number | null {
 
             const rect = pageEl.getBoundingClientRect();
             // Visible height in the container viewport.
-            const visibleTop = Math.max(rect.top, containerRect.top);
-            const visibleBottom = Math.min(rect.bottom, containerRect.bottom);
-            const visibleHeight = Math.max(0, visibleBottom - visibleTop);
+            const visibleHeight = Math.max(0, Math.min(rect.bottom, visibleBottom) - Math.max(rect.top, visibleTop));
             const pageHeight = rect.height || 1;
             const visibilityRatio = visibleHeight / pageHeight;
 
@@ -69,18 +89,25 @@ export function getCurrentVisiblePageFromDom(pdfView: any): number | null {
     // 2. Try .canvasWrapper elements.
     const wrappers = viewerContainer.querySelectorAll('.canvasWrapper');
     if (wrappers && wrappers.length > 0) {
-        // First canvasWrapper with non-empty children = current page.
+        // Rendered wrappers may belong to cached, off-screen pages. Select by
+        // intersection with the scrollport, never by the first rendered node.
+        let bestPage: number | null = null;
+        let bestHeight = 0;
         for (let i = 0; i < wrappers.length; i++) {
             const wrapper = wrappers[i] as HTMLElement;
-            if (wrapper.children.length > 0) {
+            if (wrapper.children.length > 0 && typeof wrapper.getBoundingClientRect === 'function') {
+                const rect = wrapper.getBoundingClientRect();
+                const height = Math.max(0, Math.min(rect.bottom, visibleBottom) - Math.max(rect.top, visibleTop));
+                if (height <= bestHeight) continue;
                 // canvasWrapper doesn't have data-page-number, but its parent .page does.
                 const parentPage = wrapper.closest('.page[data-page-number]') as HTMLElement | null;
                 if (parentPage) {
                     const pageNum = parseInt(parentPage.getAttribute('data-page-number') || '0', 10);
-                    if (pageNum) return pageNum;
+                    if (pageNum) { bestPage = pageNum; bestHeight = height; }
                 }
             }
         }
+        if (bestPage !== null) return bestPage;
     }
 
     // 3. Fallback: toolbar input.

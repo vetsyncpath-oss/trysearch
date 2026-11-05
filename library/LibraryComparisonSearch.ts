@@ -153,6 +153,16 @@ export class LibraryComparisonSearch {
             }),
         ]));
 
+        // Round states are isolated; surface incomplete provider/body coverage
+        // from either participant on the original request as well.
+        const incomplete = [qsA.searchIncomplete, qsB.searchIncomplete].filter(
+            (value): value is NonNullable<QueryState['searchIncomplete']> => !!value,
+        );
+        for (const detail of incomplete) {
+            if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
+                qs.searchIncomplete = detail;
+        }
+
         const merged = this.mergeRoundBundles(rel, qs, bundleA, bundleB);
         // Сравнение уже сделало ДВА раунда — отложенный третий (HOTFIX-11)
         // не нужен: сбрасываем решение, возможно записанное раундами в ОБЩИЙ qs.
@@ -199,31 +209,47 @@ export class LibraryComparisonSearch {
 
         // [S2] Multi-pass поиск с концептами ТОЛЬКО этого участника:
         // Phase-1 OR идёт по термам участника (+ shared-фильтры).
-        const { results, shouldReturn } = await awaitSearch(qs.execution, () => this.host.cascade.executeMultiPassSearch(
+        const { results, shouldReturn, searchFailed, searchTimedOut } = await awaitSearch(qs.execution, () => this.host.cascade.executeMultiPassSearch(
             ctx.api, ctx.note, ctx.tokens, ctx.noteAliases, ctx.noteSearchTerms,
             opts, round.concepts, input, qs,
         ));
+        if (searchTimedOut) qs.searchIncomplete = { reason: 'provider-timeout', total: 1, remaining: 1 };
         if (shouldReturn) return bundle;
 
-        // Честный пустой раунд: zero-results fallback-цепочка gatherInner
-        // (runQueryFallbackChain с запроса) в раундах НЕ зеркалится — иначе
-        // расшаренный флаг extendedPassTried глушит «второй шанс» соседа;
-        // «второй шанс» участнику даёт sync-chain внутри
-        // filterAndFallbackCandidates (per-round qs выше).
+        // Each participant owns its QueryState, so a missing heading result can
+        // use the same fallback chain as an ordinary search without consuming
+        // the other participant's extended-pass state.
+        let candidates;
         if (!Array.isArray(results) || results.length === 0) {
-            DebugLogger.lib?.info?.('[Relation] cmp: round returned no results', {
+            DebugLogger.lib?.info?.('[Relation] cmp: round entering fallback chain', {
                 round: round.label,
                 source: round.concept.source,
             });
-            return bundle;
+            if (searchTimedOut && searchFailed) {
+                if (opts.forceLibraryMode) return bundle;
+                return await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(
+                    round.concepts, opts, bundle, scoreTokens, 'library-provider-timeout', qs,
+                )) ?? bundle;
+            }
+            const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(
+                round.concepts, opts, bundle, scoreTokens,
+                searchFailed ? 'cascade-search-failed' : 'comparison-round-zero-results', qs,
+            ));
+            if (chain.extendedCandidates.length) {
+                candidates = chain.extendedCandidates;
+                bundle.searchPath = 'chapter-explosion';
+            } else if (chain.bodyBundle) {
+                return chain.bodyBundle;
+            } else {
+                return bundle;
+            }
+        } else {
+            // [S1→S4] Coverage and scoring use this round's concepts only.
+            candidates = await awaitSearch(qs.execution, () => this.host.collector.collectCandidates(
+                results, scoreTokens, ctx.noteTags, round.concepts, ctx.wBook,
+                opts.forceLibraryMode === true, qs,
+            ));
         }
-
-        // [S1→S4] Кандидаты + фильтры: coverage/штрафы меряют ТОЛЬКО термами
-        // этого раунда (перекрёстных штрафов больше нет).
-        const candidates = await awaitSearch(qs.execution, () => this.host.collector.collectCandidates(
-            results, scoreTokens, ctx.noteTags, round.concepts, ctx.wBook,
-            opts.forceLibraryMode === true, qs,
-        ));
         const { candidates: filtered, fallbackBundle } =
             await awaitSearch(qs.execution, () => this.host.collector.filterAndFallbackCandidates(
                 candidates, round.concepts, opts, bundle, scoreTokens, qs,
@@ -277,11 +303,10 @@ export class LibraryComparisonSearch {
      *   - AB-дедуп: top-хиты совпали по (filePath, heading) → один ответ
      *     + хиты B в alternatives [S2-D / KL-36].
      *
-     * Успех: hits = [hitA, hitB + инструкция сравнения] — A первичный
+     * Успех: hits = [hitA, hitB] — A первичный
      * (первый упомянутый в запросе — детерминизм; курсор/полка раунда A,
      * прецедент «курсор остаётся на победителе» волны 18), B — вторым хитом
-     * с инструкцией ДОСЛОВНО из deepComparisonConsolidation (единый
-     * UX-контракт). Лишние хиты раундов (top-1 на книгу при maxHits > 1) →
+     * без добавления инструкций в текст источника. Лишние хиты раундов (top-1 на книгу при maxHits > 1) →
      * alternatives: контекст сравнения = ровно ДВЕ главы.
      */
     private mergeRoundBundles(
@@ -316,6 +341,9 @@ export class LibraryComparisonSearch {
 
         if (!hitA || !hitB) {
             const solo = hitA ? bundleA : bundleB;
+            const source = hitA ? rel.aSource! : rel.bSource!;
+            (solo as any).comparisonParticipants = [rel.aSource, rel.bSource];
+            for (const hit of solo.hits) (hit as any).comparisonParticipants = [source];
             solo.additionalNotFound = true;
             DebugLogger.lib?.info?.('[Relation] cmp: rounds single-source (other participant not found)', {
                 foundHeading: (hitA ?? hitB)!.heading.slice(0, 60),
@@ -340,23 +368,26 @@ export class LibraryComparisonSearch {
                     bundleA.alternatives, bAlternatives,
                 );
             }
+            (bundleA as any).comparisonParticipants = [rel.aSource, rel.bSource];
+            (hitA as any).comparisonParticipants = [rel.aSource, rel.bSource];
+            for (const hit of bundleA.hits.slice(1)) (hit as any).comparisonParticipants = [rel.aSource];
             return bundleA;
         }
 
-        const instruction = `[Запрос сравнивает «${rel.aSource}» и «${rel.bSource}» — `
-            + 'используйте ОБА приведённых раздела и постройте сравнение по существу.]';
-        const secondHit: LibraryHit = { ...hitB, text: `${instruction}\n${hitB.text}` };
+        const firstHit: LibraryHit = { ...hitA, comparisonParticipants: [rel.aSource!] } as LibraryHit;
+        const secondHit: LibraryHit = { ...hitB, comparisonParticipants: [rel.bSource!] } as LibraryHit;
 
         const merged: LibraryBundle = {
             ...bundleA,
-            hits: [hitA, secondHit],
+            hits: [firstHit, secondHit],
+            comparisonParticipants: [rel.aSource, rel.bSource],
             alternatives: this.mergeAlternatives(
                 this.hitsToAlternatives(bundleA, hitA),
                 this.hitsToAlternatives(bundleB, hitB),
                 bundleA.alternatives,
                 bundleB.alternatives,
             ),
-        };
+        } as LibraryBundle;
         if (merged.hits.length > 0) {
             merged.source = 'library';
             if (!merged.searchPath) merged.searchPath = 'library';

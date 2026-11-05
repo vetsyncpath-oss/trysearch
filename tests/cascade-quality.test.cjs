@@ -32,7 +32,8 @@ test('unnamed acronym alias cannot turn liver failure into renal failure',()=>{
 test('urinary retention in a drug contraindication does not prove a clinical topic',()=>{
  const r=q.searchRequirements([c('острая задержка мочи',['urinary retention','острая задержка мочи'])]);
  assert.equal(q.assessRetrieval('Trazodone','Contraindications: glaucoma, history of urinary retention.',r).status,'incidental');
- assert.equal(q.assessRetrieval('Urinary retention','Clinical signs and investigation',r).status,'direct');
+ assert.equal(q.assessRetrieval('Urinary retention','Clinical signs and investigation',r).status,'partial');
+ assert.equal(q.assessRetrieval('Acute urinary retention','Clinical signs and investigation',r).status,'direct');
 });
 test('opposite direction and explicit wrong species fail the same output gate',()=>{
  const r=q.searchRequirements([c('ГГТ',['ggt']),c('кошка',['cat','кошка'],'species',false)]);

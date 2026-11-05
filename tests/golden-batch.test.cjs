@@ -83,6 +83,8 @@ test('golden independently opens shelf targets and persists navigation failures'
  const file=await runGoldenBatch(f.plugin,1,'deep');const summary=f.files.get(file);
  assert.equal(summary.mode,'deep');assert.equal(opened,37);
  assert.equal(summary.completed[0].navigation[0].status,'empty-or-different-target');
+ assert.ok(summary.completed[0].warnings.includes('navigation-not-confirmed'));
+ assert.ok(summary.completed[0].warnings.includes('no-verified-opened-candidates'));
  assert.ok(f.files.get(summary.completed[0].navigation[0].file).bundle);
 });
 test('golden separates shelf population from direct-match coverage',()=>{
@@ -90,4 +92,13 @@ test('golden separates shelf population from direct-match coverage',()=>{
  const check=goldenQualityChecks({hits:[],cursor:{shelf:Array.from({length:5},(_,i)=>({outlinePath:'book'+i,heading:'Topic',retrievalQuality:{status:i?'partial':'direct'}}))}});
  assert.equal(check.belowTarget,false);assert.equal(check.verifiedBelowTarget,true);
  assert.equal(check.verifiedSwitchable,1);assert.equal(check.partialSwitchable,4);assert.equal(check.candidateShortfall,0);
+});
+test('incomplete search and failed navigation are warned even when the query is technically ok',async()=>{
+ const shelf=Array.from({length:5},(_,i)=>({outlinePath:'book'+i,heading:'Topic '+i,retrievalQuality:{status:'partial'}}));
+ const f=fixture(async()=>({source:'library',hits:[{filePath:'book0',heading:'Topic 0',text:'partial'}],cursor:{shelf},trace:{},searchIncomplete:{reason:'linear-files',total:49,remaining:1}}));
+ f.plugin.libraryRetriever.gatherSwitchToShelfIndex=async()=>{throw Error('navigation failed');};
+ const report=await runGoldenBatch(f.plugin),summary=f.files.get(report),first=f.files.get(summary.completed[0].file);
+ assert.equal(first.status,'ok');assert.equal(first.quality.belowTarget,false);assert.equal(first.quality.verifiedBelowTarget,true);
+ for(const warning of ['search-incomplete','fewer-than-five-verified-shelf-candidates','navigation-not-confirmed','navigation-error','no-verified-opened-candidates'])
+  assert.ok(first.warnings.includes(warning),warning);
 });

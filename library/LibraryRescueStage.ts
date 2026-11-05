@@ -314,7 +314,7 @@ export function buildRescuePrompts(
 
 // ── Сеансовая память (§6.1) ─────────────────────────────────────────────────
 
-/** rescueMemory: Map<hashQuery, исход>; LRU-cap; TTL — сессия. */
+/** Bounded diagnostic history. Outcomes do not suppress later attempts. */
 export class RescueMemory {
     private cap: number;
     private map = new Map<string, { outcome: string; coverage0?: number; coverage1?: number; terms?: string[]; ts: number }>();
@@ -419,7 +419,9 @@ export class LibraryRescueStage {
             if (!bundle0 || !Array.isArray(bundle0.hits)) return bundle0;
 
             const hash = hashQuery(input);
-            if (this.memory.get(hash)) return bundle0; // гистерезис §6.1
+            // Earlier outcomes describe a different execution. They cannot
+            // suppress a retry after the corpus, settings, or provider changes.
+            // The bounded memory remains diagnostic, not a negative cache.
 
             // ── Чек-пойнт: coverage + R1–R4 (K19: qs.roleTelemetry) ──
             const tCheck = qs.trace && typeof qs.trace.mark === 'function' ? qs.trace.mark() : undefined;
@@ -524,6 +526,7 @@ export class LibraryRescueStage {
             const bundle = ok ? (bundle0.hits.length
                 ? completeSearchBundle(bundle0, qs.resolvedConcepts ?? [], { ...roundQs, supplementalBundle: bundle1 })
                 : bundle1) : bundle0;
+            if (ok) qs.rescueAliases = { ...qs.rescueAliases, ...plan.aliases };
             DebugLogger.lib.info('rescue outcome', { accepted: ok, coverage0, coverage1, usefulBefore: count0, usefulAfter: useful(bundle) });
 
             this.memory.put(hash, {

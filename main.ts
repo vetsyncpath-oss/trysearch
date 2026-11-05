@@ -282,7 +282,9 @@ export default class NoteAIAssistantPlugin extends Plugin {
         opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor } = {},
     ): Promise<{ text: string; cursor?: LibraryCursor; searchPath?: LibrarySearchPath; navStatus?: string }> {
         const lr = this.libraryRetriever;
-        if (!lr?.available?.()) return { text: '' };
+        // A missing outline provider does not imply that local body and note
+        // searches are unavailable. Let gather choose the usable fallback.
+        if (!lr?.gather) return { text: '' };
 
         const q = (rawQuestion || '').trim();
         // [C-2 FIX] Используем rawQuestion, НЕ finalUserText (без template).
@@ -314,6 +316,11 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 // с начала, cursor return value был dead data).
                 cursor: opts.cursor,
             });
+            if (bundle?.searchIncomplete) {
+                new Notice(bundle.searchIncomplete.reason === 'provider-timeout'
+                    ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
+                    : 'Поиск по переводам охватил не все доступные файлы. Повторите поиск после завершения индексации.', 6000);
+            }
             if (bundle && bundle.source !== 'none') {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.
@@ -880,18 +887,19 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 },
             });
 
-            // Ten requested diagnostic queries, sequential public gather calls.
+            // Diagnostic queries use sequential public gather calls.
             // Results and DebugLogger events: library/golden/run-<timestamp>/.
             // Stable command ID preserves existing hotkeys.
-            this.addCommand({
+            const addGoldenCommand = this.addCommand.bind(this);
+            addGoldenCommand({
                 id: 'run-golden-baseline',
-                name: 'Librarian: Golden — 10 diagnostic queries',
+                name: 'Librarian: Golden — standard search',
                 callback: async () => {
                     if (!this.libraryRetriever) {
                         new Notice('Library retriever не инициализирован');
                         return;
                     }
-                    new Notice('⏳ Golden: 10 запросов, подробные логи в library/golden…', 15000);
+                    new Notice('⏳ Golden: обычный поиск, подробные логи в library/golden…', 15000);
                     try {
                         const runner = new GoldenRunner(this);
                         const reportPath = await runner.runBaseline(1);
@@ -900,6 +908,28 @@ export default class NoteAIAssistantPlugin extends Plugin {
                         const msg = e instanceof Error ? e.message : String(e);
                         new Notice(`❌ Golden baseline failed: ${msg}`, 10000);
                         console.error('[GoldenRunner] failed:', e);
+                    }
+                },
+            });
+
+            // Match the deep-mode entry used by the library variable without
+            // doubling every standard batch. Both modes remain independently runnable.
+            addGoldenCommand({
+                id: 'run-golden-batch-deep',
+                name: 'Librarian: Golden — deep search',
+                callback: async () => {
+                    if (!this.libraryRetriever) {
+                        new Notice('Library retriever не инициализирован');
+                        return;
+                    }
+                    new Notice('⏳ Golden: глубокий поиск, подробные логи в library/golden…', 15000);
+                    try {
+                        const reportPath = await new GoldenRunner(this).runBaseline(1, 'deep');
+                        console.log('[GoldenRunner] deep report:', reportPath);
+                    } catch (e) {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        new Notice(`❌ Golden deep failed: ${msg}`, 10000);
+                        console.error('[GoldenRunner] deep failed:', e);
                     }
                 },
             });

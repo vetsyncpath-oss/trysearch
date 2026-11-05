@@ -322,12 +322,9 @@ export class GoldenRunner {
 
     constructor(private plugin: NoteAIAssistantPlugin) {}
 
-    /**
-     * Основной сценарий: N traced-прогонов (default 3) + 1 trace-off прогон.
-     * Возвращает путь отчёта (или бросает исключение).
-     */
-    async runBaseline(runs = 1): Promise<string> {
-        return runGoldenBatch(this.plugin, runs);
+    /** Run the public diagnostic batch in the explicitly selected search mode. */
+    async runBaseline(runs = 1, mode: 'standard' | 'deep' = 'standard'): Promise<string> {
+        return runGoldenBatch(this.plugin, runs, mode);
     }
 
     /** Historical regression suite, retained for explicit developer use. */

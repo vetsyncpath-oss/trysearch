@@ -373,6 +373,10 @@ export class LibraryBodyContour {
                     : 1));
         const bodySearchOpts: any = {
             execution: qs.execution,
+            onIncomplete: (detail: NonNullable<LibraryBundle['searchIncomplete']>) => {
+                if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
+                    qs.searchIncomplete = detail;
+            },
             maxResults: maxHits * 5,
             minConcepts,
             // [P0-b / §10.3 стадии 4–5] full-AND v2 + драйверные кандидаты.
@@ -392,7 +396,7 @@ export class LibraryBodyContour {
                 if (known) return known;
                 const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveConcentrationChapterForPdfPage(pdfPath, page));
                 if (!outline || outline.evidenceTo == null) return null;
-                const range = { from: outline.chapterFrom, to: outline.evidenceTo, title: outline.chapterTitle };
+                const range = { from: outline.chapterFrom, to: outline.evidenceTo, title: outline.chapterTitle, verified: true };
                 if (!Number.isInteger(range.from) || !Number.isInteger(range.to)
                     || range.from! < 1 || range.from! > page || range.to! < page) return null;
                 const confirmed = range as ChapterRange;
@@ -439,10 +443,14 @@ export class LibraryBodyContour {
                 // скоринге). Пересечение пусто → честная пустота (rescue-раунд
                 // вызывателя); телеметрия — файлов отброшено (шаг 10).
                 if (planAligned && planHardIdx && planHardIdx.length > 0
-                    && typeof bodySearchCache.filesWithTerm === 'function') {
+                    && typeof bodySearchCache.filesWithTerm === 'function'
+                    && typeof bodySearchCache.hasIndexedFile === 'function') {
                     try {
                         const before = transPaths.length;
                         let preAnd: string[] | null = null;
+                        // An absent entry is unknown, not a negative posting.
+                        // searchBatch can rebuild these paths before examining text.
+                        const unknownPaths = transPaths.filter((path: string) => !bodySearchCache.hasIndexedFile(path));
                         // [§10.6] unindexed-концепт невидим termPages — его файлы
                         // НЕ ограничивают пересечение (верифицируется текстом
                         // стадий 4–5); иначе опечатка обнуляла бы F ложно.
@@ -450,7 +458,7 @@ export class LibraryBodyContour {
                             qs.execution?.check();
                             if (qs.execution?.needsYield()) await qs.execution.yield();
 
-                            if (p.unindexed) continue;
+                            if (p.unindexed || !planHardIdx.includes(p.idx)) continue;
                             const c = p.concept;
                             let filesOfConcept: Set<string> | null = null;
                             for (const term of c.terms) {
@@ -474,7 +482,7 @@ export class LibraryBodyContour {
                         }
                         if (preAnd !== null) {
                             const allowed = new Set(transPaths);
-                            preAnd = preAnd.filter(f => allowed.has(f));
+                            preAnd = [...new Set([...preAnd.filter(f => allowed.has(f)), ...unknownPaths])];
                             DebugLogger.lib?.info?.('[P0-b] file pre-AND (R_hard)', {
                                 filesBefore: before,
                                 filesAfter: preAnd.length,
@@ -972,7 +980,7 @@ export class LibraryBodyContour {
             }
             try {
                 const entry = bsc && typeof bsc.get === 'function' ? await bsc.get(path) : null;
-                const pageCount = (entry as any)?.termPages?.size ?? 0;
+                const pageCount = (entry as any)?.pagesCount ?? 0;
                 result.set(path, pageCount > 0 && pageCount <= PSEUDO_CHAPTER_MAX_PAGES);
             } catch { result.set(path, false); }
         }
@@ -1254,8 +1262,13 @@ export class LibraryBodyContour {
             entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '', shelfProximityContext(entry));
         }
         const pagesIn = shelf.length;
-        const dedupedShelf = dedupeBodyShelfByChapter(opts.requirements?.length
-            ? selectShelfEntries(shelf, opts.requirements) : shelf);
+        // Pick the best evidence before collapsing pages, but count all pages
+        // of each chapter before filtering distinct results for display.
+        if (opts.requirements?.length) shelf.sort((a, b) =>
+            qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
+        const byChapter = dedupeBodyShelfByChapter(shelf);
+        const dedupedShelf = opts.requirements?.length
+            ? selectShelfEntries(byChapter, opts.requirements) : byChapter;
         if (dedupedShelf.length !== pagesIn) {
             DebugLogger.lib?.info?.('bodyBuildShelf: chapter dedup', {
                 pagesIn,
@@ -1273,50 +1286,6 @@ export class LibraryBodyContour {
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
             if (entry.chapterEvidence) entry.pageHits = entry.chapterEvidence.matchedPageCount;
-        }
-
-        // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
-        // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
-        // память страниц росла с полкой — KL-11-эвикция была мёртвой).
-        // Кап = max(maxHits × 3, 24): коэффициент 3 — запас для «расширить
-        // поиск» и курсорной навигации, 24 — нижняя планка для малых maxHits.
-        // Срез СНАЧАЛА, в текущем порядке пар (концентрация: двухполосная
-        // CD-сортировка :899 уже применена — усекается линейный хвост;
-        // не-концентрация: score-desc движка). Позиционные флаги
-        // (visited/currentPage/isTopMatch) относятся к голове полки (топ-3,
-        // pairs[0]) — усечение хвоста их не задевает.
-        // Счётчик «усечено N» — полпрозрачность (debug-лог + trace; инвариант 7:
-        // полка ≤ cap). Усечение ДО финализации — нормализуется итоговая партия.
-        const shelfCap = Math.max((opts.maxHits ?? this.host.DEFAULT_MAX_HITS) * 3, 24);
-        if (finalShelf.length > shelfCap) {
-            const truncatedCount = finalShelf.length - shelfCap;
-            // [KS-4] Срез хвоста: топ по двухполосной сортировке остаётся.
-            finalShelf.length = shelfCap;
-            opts.trace?.pass?.('shelfTruncated', truncatedCount);
-            DebugLogger.lib?.info?.('[KS-4] bodyBuildShelf: полка усечена до капа', {
-                cap: shelfCap,
-                truncated: truncatedCount,
-                maxHits: opts.maxHits ?? this.host.DEFAULT_MAX_HITS,
-            });
-            // [KS-4 / KL-11] Оживление LRU-эвикции: страницы файлов, чьи записи
-            // усечены (за пределами окна полки/курсора), вытесняются из
-            // pages-LRU первыми — память кеша отслеживает видимую полку.
-            try {
-                const bsc = (this.host.plugin as any).bodySearchCache;
-                if (bsc && typeof bsc.trimPagesLru === 'function') {
-                    const keep = new Set<string>();
-                    for (const e of finalShelf) {
-                        opts.execution?.check();
-                        if (opts.execution?.needsYield()) await opts.execution.yield();
-
-                        if (e.transFilePath) keep.add(e.transFilePath);
-                    }
-                    const evicted = bsc.trimPagesLru(keep);
-                    if (evicted > 0) {
-                        opts.trace?.pass?.('pagesLruTrimmed', evicted);
-                    }
-                }
-            } catch { opts.execution?.check(); /* телеметрический вызов — не имеет права ломать полку */ }
         }
 
         // ── [Ф2b / §4-8] G-АГРЕГАТ И ТОП-ГЛАВА КОНЦЕНТРАЦИОННОГО РЕЖИМА ────
@@ -1395,6 +1364,45 @@ export class LibraryBodyContour {
         // глобально лучшей CD-страницы: G-множитель coPages может поднять
         // многостраничную главу над одностраничной (поведение V7).
         finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+        // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
+        // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
+        // память страниц росла с полкой — KL-11-эвикция была мёртвой).
+        // Кап = max(maxHits × 3, 24): коэффициент 3 — запас для «расширить
+        // поиск» и курсорной навигации, 24 — нижняя планка для малых maxHits.
+        // Усекать только после вычисления G и итогового порядка качества: иначе
+        // многостраничная глава с высоким G может исчезнуть до ранжирования.
+        const shelfCap = Math.max((opts.maxHits ?? this.host.DEFAULT_MAX_HITS) * 3, 24);
+        if (finalShelf.length > shelfCap) {
+            const truncatedCount = finalShelf.length - shelfCap;
+            // [KS-4] Срез хвоста: топ по двухполосной сортировке остаётся.
+            finalShelf.length = shelfCap;
+            opts.trace?.pass?.('shelfTruncated', truncatedCount);
+            DebugLogger.lib?.info?.('[KS-4] bodyBuildShelf: полка усечена до капа', {
+                cap: shelfCap,
+                truncated: truncatedCount,
+                maxHits: opts.maxHits ?? this.host.DEFAULT_MAX_HITS,
+            });
+            // [KS-4 / KL-11] Оживление LRU-эвикции: страницы файлов, чьи записи
+            // усечены (за пределами окна полки/курсора), вытесняются из
+            // pages-LRU первыми — память кеша отслеживает видимую полку.
+            try {
+                const bsc = (this.host.plugin as any).bodySearchCache;
+                if (bsc && typeof bsc.trimPagesLru === 'function') {
+                    const keep = new Set<string>();
+                    for (const e of finalShelf) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
+                        if (e.transFilePath) keep.add(e.transFilePath);
+                    }
+                    const evicted = bsc.trimPagesLru(keep);
+                    if (evicted > 0) {
+                        opts.trace?.pass?.('pagesLruTrimmed', evicted);
+                    }
+                }
+            } catch { opts.execution?.check(); /* телеметрический вызов — не имеет права ломать полку */ }
+        }
+
         const effTopPair = (finalShelf[0] && pairOf.get(finalShelf[0])) ?? concentrationTopPair ?? topPair;
         const top = effTopPair.m;
         const topHeading = effTopPair.heading; // = bodyMatchHeading(top.page, topOutline)

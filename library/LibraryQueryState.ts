@@ -36,6 +36,7 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import type { SearchExecution } from './SearchExecution';
 
 export interface QueryState {
+    searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
     maxDeliveredHits?: number;
     rescueAliases?: Record<string, string[]>;
     supplementalBundle?: import('./LibraryRetrieverTypes').LibraryBundle;

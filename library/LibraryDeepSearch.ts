@@ -1584,6 +1584,15 @@ export class LibraryDeepSearch {
             const aInWinner = headingHasConcept(best, aConcept);
             const bInWinner = headingHasConcept(best, bConcept);
 
+            // Metadata describes the comparison without adding synthetic text
+            // to a source that will later be used as retrieval evidence.
+            (bundle as any).comparisonParticipants = [aConcept.source, bConcept.source];
+            const winnerParticipants = [aInWinner ? aConcept.source : null, bInWinner ? bConcept.source : null]
+                .filter((source): source is string => source !== null);
+            if (winnerParticipants.length) for (const hit of bundle.hits) {
+                (hit as any).comparisonParticipants = winnerParticipants;
+            }
+
             if (aInWinner && bInWinner) {
                 // AB-глава: победитель покрывает ОБА main — второй хит был бы
                 // дублем содержания (AB-дедуп).
@@ -1606,6 +1615,7 @@ export class LibraryDeepSearch {
 
             if (!runnerUp || winnerScore <= 0
                 || runnerUp.s / winnerScore < 0.3) {
+                bundle.additionalNotFound = true;
                 DebugLogger.lib?.info?.('[Relation] cmp: second chapter too weak or missing (single-source answer)', {
                     winnerHeading: best.heading.slice(0, 60),
                     winnerScore,
@@ -1620,16 +1630,15 @@ export class LibraryDeepSearch {
 
             const secondMaxChars = Math.max(2000, Math.floor(maxChars * 0.45));
             const clipped = clip(String(runnerUp.c.sectionText ?? ''), secondMaxChars);
-            const instruction = `[Запрос сравнивает «${rel.aSource}» и «${rel.bSource}» — `
-                + 'используйте ОБА приведённых раздела и постройте сравнение по существу.]';
 
             bundle.hits.push({
                 noteName: runnerUp.c.noteName,
                 filePath: runnerUp.c.filePath,
                 heading: runnerUp.c.heading,
-                text: `${instruction}\n${clipped}`,
+                text: clipped,
                 source: 'section',
-            });
+                comparisonParticipants: [other.source],
+            } as import('./LibraryRetrieverTypes').LibraryHit);
 
             DebugLogger.lib?.info?.('[Relation] cmp: consolidate (both chapters in context)', {
                 winnerHeading: best.heading.slice(0, 50),

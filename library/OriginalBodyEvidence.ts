@@ -17,6 +17,7 @@ export class OriginalBodyVerifier {
     private perConcept: boolean[];
     private pages: OriginalBodyEvidence['pages'] = [];
     private loaded = 0;
+    private evidenceIncomplete = false;
 
     constructor(private concepts: Concept[], private required: readonly number[],
         private from: number, private to: number, private excludeReferences = true) {
@@ -38,13 +39,38 @@ export class OriginalBodyVerifier {
         if (isLikelyIndexPage(text) || (this.excludeReferences && isLikelyReferences(text))) return;
         const coverage = checkConceptsCoverage(text, this.concepts);
         const addsEvidence = this.required.some(i => coverage.perConcept[i] && !this.perConcept[i]);
-        coverage.perConcept.forEach((present, i) => { this.perConcept[i] ||= present; });
-        if (addsEvidence) this.pages.push({ page, snippet: extractBestSnippet(text, this.concepts, 800) });
+        // Preserve the original telemetry/score coverage for non-required
+        // concepts; only required proof must be backed by retained snippets.
+        coverage.perConcept.forEach((present, i) => {
+            if (!this.required.includes(i)) this.perConcept[i] ||= present;
+        });
+        if (!addsEvidence) return;
+        let snippet = extractBestSnippet(text, this.concepts, 800);
+        for (const i of this.required) {
+            if (!coverage.perConcept[i] || !this.concepts[i]
+                || checkConceptsCoverage(snippet, [this.concepts[i]]).perConcept[0]) continue;
+            let extra = extractBestSnippet(text, [this.concepts[i]], 800);
+            if (!checkConceptsCoverage(extra, [this.concepts[i]]).perConcept[0]) {
+                for (let start = 0; start < text.length; start += 400) {
+                    const window = text.slice(start, start + 1200);
+                    if (checkConceptsCoverage(window, [this.concepts[i]]).perConcept[0]) {
+                        extra = window; break;
+                    }
+                }
+            }
+            if (extra && !snippet.includes(extra)) snippet += `\n\n${extra}`;
+        }
+        // A subsequent gate sees snippets, not the full page. Claim only the
+        // evidence that is actually retained and re-verifiable there.
+        const retained = checkConceptsCoverage(snippet, this.concepts);
+        if (this.required.some(i => coverage.perConcept[i] && !retained.perConcept[i])) this.evidenceIncomplete = true;
+        retained.perConcept.forEach((present, i) => { this.perConcept[i] ||= present; });
+        this.pages.push({ page, snippet });
     }
 
     evidence(complete: boolean): OriginalBodyEvidence {
         return { status: this.confirmed ? 'confirmed' : this.loaded === 0 ? 'unavailable'
-            : complete && this.loaded === this.attempted.size ? 'not-found' : 'partial',
+            : complete && !this.evidenceIncomplete && this.loaded === this.attempted.size ? 'not-found' : 'partial',
             from: this.from, to: this.to, perConcept: [...this.perConcept], pages: [...this.pages] };
     }
 }

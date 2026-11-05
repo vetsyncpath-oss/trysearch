@@ -33,7 +33,7 @@ import type { SearchExecution } from '../library/SearchExecution';
 // ============================================================================
 
 import { App, TFile } from 'obsidian';
-import { getTranslationDocumentStore } from './TranslationDocumentStore';
+import { getTranslationDocumentStore, StaleTranslationDocumentError } from './TranslationDocumentStore';
 import type { TranslationDocument } from './TranslationDocumentStore';
 import type { PdfExtractionSettings } from '../types';
 import { DEFAULT_PDF_EXTRACTION_SETTINGS } from '../types';
@@ -113,6 +113,7 @@ function overlayParserKey(storage: TranslationPluginLike['storage']): number {
 
 export class PdfTranslationHelper {
     private translationPlugin: TranslationPluginLike | null = null;
+    private translationPluginRegistryId: string | null = null;
     private pluginId: string;
 
     // [PR-6] Настройки extraction (chrome filter, table detection, <br> conversion).
@@ -181,15 +182,27 @@ export class PdfTranslationHelper {
      * needs it to get raw OverlayItem[] with ofs[0] for font-size heading detection.
      */
     getPlugin(): TranslationPluginLike | null {
-        if (this.translationPlugin) return this.translationPlugin;
-
         const plugins = (this.app as any).plugins?.plugins;
+        if (this.translationPlugin) {
+            // A cache hit is valid only while that exact plugin is still loaded.
+            // An unregistered injected plugin is supported by lightweight hosts
+            // that do not expose Obsidian's plugin manager (e.g. unit fixtures).
+            if (!plugins && !this.translationPluginRegistryId) return this.translationPlugin;
+            if (plugins && this.translationPluginRegistryId
+                && plugins[this.translationPluginRegistryId] === this.translationPlugin
+                && this.isValidPlugin(this.translationPlugin)) return this.translationPlugin;
+            this.translationPlugin = null;
+            this.translationPluginRegistryId = null;
+            this.extractionCacheOwner = {};
+            this.translationFileMemo.clear();
+        }
         if (!plugins) return null;
 
         // Strategy 1: Try the configured plugin ID
         const candidate = plugins[this.pluginId];
         if (this.isValidPlugin(candidate)) {
             this.translationPlugin = candidate;
+            this.translationPluginRegistryId = this.pluginId;
             this.logDebug(`Connected to translation plugin: "${this.pluginId}"`);
             return this.translationPlugin;
         }
@@ -200,6 +213,7 @@ export class PdfTranslationHelper {
             if (id === this.pluginId) continue;
             if (this.isValidPlugin(p)) {
                 this.translationPlugin = p as unknown as TranslationPluginLike;
+                this.translationPluginRegistryId = id;
                 this.logDebug(`Connected to translation plugin (auto-detected): "${id}"`);
                 return this.translationPlugin;
             }
@@ -221,8 +235,10 @@ export class PdfTranslationHelper {
     /** Force a re-scan for the translation plugin. */
     reconnect(): boolean {
         this.translationPlugin = null;
+        this.translationPluginRegistryId = null;
         this.extractionCacheOwner = {};
-        getTranslationDocumentStore(this.app).clear();
+        // Parsed overlays are keyed by storage/parser identity. Do not clear the
+        // shared vault store: doing so would invalidate unrelated active searches.
         // [P0-B] Переподключение могло дать новый pdfToMdMap — сбрасываем мемо,
         // чтобы положительные/отрицательные результаты пересчитались.
         this.translationFileMemo.clear();
@@ -435,7 +451,7 @@ export class PdfTranslationHelper {
         // stale (не все headings отрезолвились). Fallback на content regex.
         if (pages.length === 0) {
             // [FIX-0.4] await async content fallback (was sync — always returned []).
-            const contentPages = await this.getAvailablePagesFromContent(translationFile);
+            const contentPages = await this.getAvailablePagesFromContent(translationFile, execution);
             if (contentPages.length > 0) {
                 this.logDebug('getAvailablePages: headings cache stale, used content fallback', {
                     headingsCount: cache.headings.length,
@@ -453,10 +469,13 @@ export class PdfTranslationHelper {
      */
     private async getAvailablePagesFromContent(translationFile: TFile, execution?: SearchExecution): Promise<number[]> {
         execution?.check();
-        try {
+        const path = translationFile.path;
+        for (let attempt = 0; attempt < 2; attempt++) try {
+            const current = this.app.vault.getAbstractFileByPath(path);
+            if (!(current instanceof TFile)) throw new StaleTranslationDocumentError();
             // [FIX-0.4] vault.cachedRead() returns Promise<string>. Previously:
             // typeof content !== 'string' (Promise is 'object') → always [].
-            const { content } = await getTranslationDocumentStore(this.app).get(translationFile, execution?.signal);
+            const { content } = await getTranslationDocumentStore(this.app).get(current, execution?.signal);
             if (typeof content !== 'string') return [];
             const pages: number[] = [];
             const pageRegex = /^#{1,6}\s*Page\s+(\d+)/gim;
@@ -471,12 +490,17 @@ export class PdfTranslationHelper {
         } catch (e) {
             if (isSearchCancelled(e)) throw e;
             execution?.check();
+            if (e instanceof StaleTranslationDocumentError) {
+                if (attempt === 0) continue;
+                throw e; // Repeated modification is unknown, not an empty file.
+            }
             DebugLogger.pdf?.warn?.('getAvailablePagesFromContent failed', {
                 path: translationFile.path,
                 error: e instanceof Error ? e.message : String(e),
             });
             return [];
         }
+        throw new StaleTranslationDocumentError();
     }
 
     /**
@@ -506,12 +530,17 @@ export class PdfTranslationHelper {
         execution?: SearchExecution,
     ): Promise<Map<number, string>> {
         execution?.check();
-        const out = new Map<number, string>();
-        if (!pages?.length) return out;
-        try {
-            const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(translationFile, pdfFile, execution));
+        if (!pages?.length) return new Map();
+        const path = translationFile.path;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          // Do not leak pages from a stale first attempt into the retry.
+          const out = new Map<number, string>();
+          try {
+            const current = this.app.vault.getAbstractFileByPath(path);
+            if (!(current instanceof TFile)) throw new StaleTranslationDocumentError();
+            const loaded = await awaitSearch(execution, () => this.loadOverlayDocument(current, pdfFile, execution));
             if (!loaded) return out;
-            const { doc, parsed, pdfKey } = loaded;
+            const { doc, parsed, pdfKey, plugin } = loaded;
             const store = getTranslationDocumentStore(this.app);
             const chromeIndex = this.buildChromeIndexCached(doc, parsed, pdfKey);
             for (const page of new Set(pages)) {
@@ -526,16 +555,26 @@ export class PdfTranslationHelper {
                 }, text => (text?.length ?? 0) * 2);
                 if (text) out.set(page, text);
             }
-        } catch (e) {
+            // The translator may have been disabled/reloaded while awaiting or
+            // yielding between pages. Retry against its current instance.
+            if (this.getPlugin() !== plugin) throw new StaleTranslationDocumentError();
+            return out;
+          } catch (e) {
             if (isSearchCancelled(e)) throw e;
             execution?.check();
+            if (e instanceof StaleTranslationDocumentError) {
+                if (attempt === 0) continue;
+                throw e;
+            }
             this.logDebug('getTranslationForPages failed:', e);
+            return out;
+          }
         }
-        return out;
+        throw new StaleTranslationDocumentError();
     }
 
     private async loadOverlayDocument(translationFile: TFile, pdfFile?: TFile, execution?: SearchExecution): Promise<{
-        doc: TranslationDocument; parsed: ParsedOverlay; pdfKey: string;
+        doc: TranslationDocument; parsed: ParsedOverlay; pdfKey: string; plugin: TranslationPluginLike;
     } | null> {
         execution?.check();
         const plugin = this.getPlugin();
@@ -545,6 +584,7 @@ export class PdfTranslationHelper {
         const store = getTranslationDocumentStore(this.app);
         const doc = await store.get(translationFile, execution?.signal);
         execution?.check();
+        if (this.getPlugin() !== plugin) throw new StaleTranslationDocumentError();
         // Parser identity and PDF identity affect raw overlays, heading/settings do not.
         const pdfKey = JSON.stringify([overlayParserKey(plugin.storage), resolvedPdf.path, resolvedPdf.stat.mtime, resolvedPdf.stat.size]);
         const parser = plugin.storage.parseMarkdownOverlay;
@@ -555,8 +595,9 @@ export class PdfTranslationHelper {
                 return parsed;
             },
             () => doc.content.length * 4));
+        if (this.getPlugin() !== plugin) throw new StaleTranslationDocumentError();
         if (!parsed?.pageOverlays) return null;
-        return { doc, parsed, pdfKey };
+        return { doc, parsed, pdfKey, plugin };
     }
 
     // =========================================================================
@@ -795,6 +836,7 @@ export class PdfTranslationHelper {
         } catch (e) {
             if (isSearchCancelled(e)) throw e;
             execution?.check();
+            if (e instanceof StaleTranslationDocumentError) throw e;
             DebugLogger.pdf.debug('getHeadingPosition: failed', {
                 page,
                 headingText: headingText?.slice(0, 50),

@@ -699,6 +699,17 @@ export class LibraryChapterSummary {
 
         const parts: string[] = [];
         if (bundle.note) parts.push(`[Тема: «${bundle.note.basename}» — главы из литературы]`);
+        if (bundle.searchIncomplete) {
+            parts.push(bundle.searchIncomplete.reason === 'provider-timeout'
+                ? '[Поиск по оглавлениям не ответил вовремя; найденные источники могут быть неполными.]'
+                : '[При поиске по переводам проверены не все доступные файлы; отсутствие других результатов не подтверждено.]');
+        }
+        if (bundle.comparisonParticipants?.length === 2) {
+            const [a, b] = bundle.comparisonParticipants;
+            parts.push(bundle.additionalNotFound
+                ? `[Запрос сравнивает «${a}» и «${b}»; один из участников не подтверждён найденными источниками.]`
+                : `[Запрос сравнивает «${a}» и «${b}» — используйте оба приведённых источника для сравнения.]`);
+        }
 
         for (const h of bundle.hits) {
             // Унифицированный citation: для pdf-хитов — формат
@@ -721,8 +732,11 @@ export class LibraryChapterSummary {
             // «стр. N», номер страницы не дублируется; tableTag — суффикс
             // heading'а.
             const partial = h.retrievalQuality?.status === 'partial'
-                ? `Частично соответствующий источник, выбранный на полке. Не подтверждены условия: ${h.retrievalQuality.missing.join(', ')}.\n` : '';
-            parts.push(`${partial}▸ ${cleanHeading}${tableTag} — ${cite}:\n${h.text}`);
+                ? `Частично соответствующий источник. Не подтверждены условия: ${h.retrievalQuality.missing.join(', ')}.\n` : '';
+            const missingAspects = h.retrievalQuality?.aspectMissing ?? [];
+            const aspects = missingAspects.length
+                ? `Запрошенные аспекты не подтверждены в проверенном фрагменте: ${missingAspects.join(', ')}.\n` : '';
+            parts.push(`${partial}${aspects}▸ ${cleanHeading}${tableTag} — ${cite}:\n${h.text}`);
         }
 
         // Cross-book references: другие книги полки (не текущая) с match по

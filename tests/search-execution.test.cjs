@@ -120,10 +120,10 @@ test('real BodyConfirmer stops queued hit checks and never returns neutral hits 
  gate.resolve();await Promise.resolve();await Promise.resolve();assert.equal(started,3);
 });
 test('cancelled PDF loader does not parse the late document; the next query reuses its read',async()=>{
- const {getTranslationDocumentStore}=load('pdf/TranslationDocumentStore');const file=new TFile('book.md'),pdf=new TFile('book.pdf'),gate=deferred();let reads=0,parses=0;
+ const {getTranslationDocumentStore,StaleTranslationDocumentError}=load('pdf/TranslationDocumentStore');const file=new TFile('book.md'),pdf=new TFile('book.pdf'),gate=deferred();let reads=0,parses=0;
  const app={vault:{getAbstractFileByPath:()=>file,on:()=>{},cachedRead:()=>{reads++;return gate.promise;}}};
- const Helper=methodClass('pdf/PdfTranslationHelper.ts','PdfTranslationHelper',['loadOverlayDocument'],{getTranslationDocumentStore,overlayParserKey:()=>1});
- const helper=new Helper();helper.app=app;helper.getPlugin=()=>({storage:{parseMarkdownOverlay:()=>{parses++;return {pageOverlays:{1:[]}};}}});
+ const Helper=methodClass('pdf/PdfTranslationHelper.ts','PdfTranslationHelper',['loadOverlayDocument'],{getTranslationDocumentStore,StaleTranslationDocumentError,overlayParserKey:()=>1});
+ const helper=new Helper(),plugin={storage:{parseMarkdownOverlay:()=>{parses++;return {pageOverlays:{1:[]}};}}};helper.app=app;helper.getPlugin=()=>plugin;
  const execution=new SearchExecution(),pending=helper.loadOverlayDocument(file,pdf,execution);await Promise.resolve();
  const rejected=assert.rejects(pending,SearchCancelledError);execution.cancel();await rejected;gate.resolve('text');await Promise.resolve();await Promise.resolve();
  assert.equal(parses,0);assert.ok(await helper.loadOverlayDocument(file,pdf,new SearchExecution()));assert.equal(reads,1);assert.equal(parses,1);

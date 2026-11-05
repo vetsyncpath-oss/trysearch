@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, isShelfAlternative, type SearchRequirement } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
@@ -155,10 +155,17 @@ export class LibraryExtendedPass {
             return null;
         }
 
-        const scopedBundle = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, {
+        // The body builder mutates the passed bundle. Keep a failed scoped
+        // attempt isolated so that it neither contaminates nor blocks the full
+        // fallback and cannot overwrite a pre-existing cursor.
+        const scopedInput: LibraryBundle = {
+            ...bundle, hits: [...bundle.hits], alternatives: bundle.alternatives?.slice(), cursor: undefined,
+        };
+        const previousHits = new Set(scopedInput.hits);
+        const scopedBundle = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, scopedInput, scoreTokens, qs, {
             scopeFiles: Array.from(scope.scopeTransPaths),
         }));
-        if (scopedBundle && scopedBundle.hits && scopedBundle.hits.length > 0) {
+        if (scopedBundle?.hits?.some(hit => !previousHits.has(hit))) {
             scopedBundle.searchPath = 'domain';
             return scopedBundle;
         }
@@ -225,14 +232,11 @@ export class LibraryExtendedPass {
         // empty scope → fallback to full vault search.
         // Fix: for each domain outline note, extract PDF linktext from headings,
         // find the corresponding translation file, and pass ITS path as scopeFile.
-        // [Ф4-б / dedupe — 2026-09-11] Сначала собираем УНИКАЛЬНЫЕ linktext'ы по
-        // ВСЕМ outline-заметкам (книга с 40 chapter-ссылками даёт 1 уникальный
-        // PDF, а не 40 вызовов resolvePdfFileCached+findTranslationFile).
-        // Значение Map — первый outlinePath, где встретился линк (sourcePath для
-        // корректного резолва относительных линков, как в исходном цикле).
-        // findTranslationFile дополнительно мемоизирован (P0-B) — двойная защита.
+        // A link is relative to its outline. Deduplicate link/source pairs first,
+        // then resolved PDF paths, rather than treating same-named links from
+        // different folders as one book.
         const scopeTransPaths = new Set<string>();
-        const uniqueLinktexts = new Map<string, string>();
+        const uniqueLinktexts = new Map<string, { pdfLinktext: string; outlinePath: string }>();
         const contentCache = new Map<string, string>();
         for (const outlinePath of allDomainChapters) {
             execution?.check();
@@ -254,19 +258,23 @@ export class LibraryExtendedPass {
                     if (execution?.needsYield()) await execution.yield();
 
                     const pdfLinktext = match[1].split('|')[0].split('#')[0].trim();
-                    if (pdfLinktext && !uniqueLinktexts.has(pdfLinktext)) {
-                        uniqueLinktexts.set(pdfLinktext, outlinePath);
+                    if (pdfLinktext) {
+                        const key = `${outlinePath}\u0000${pdfLinktext}`;
+                        if (!uniqueLinktexts.has(key)) uniqueLinktexts.set(key, { pdfLinktext, outlinePath });
                     }
                 }
             } catch { execution?.check(); /* skip */ }
         }
-        for (const [pdfLinktext, outlinePath] of uniqueLinktexts) {
+        const resolvedPdfs = new Set<string>();
+        for (const { pdfLinktext, outlinePath } of uniqueLinktexts.values()) {
             execution?.check();
             if (execution?.needsYield()) await execution.yield();
 
             try {
                 const pdfFile = this.host.resolvePdfFileCached(pdfLinktext, outlinePath);
                 if (pdfFile instanceof TFile) {
+                    if (resolvedPdfs.has(pdfFile.path)) continue;
+                    resolvedPdfs.add(pdfFile.path);
                     const transFile = await awaitSearch(execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, execution));
                     if (transFile) {
                         scopeTransPaths.add(transFile.path);
@@ -1820,19 +1828,37 @@ export class LibraryExtendedPass {
         // Анти-двойной-счёт (III.5.6): fast-path и буст НЕ суммируются — буст
         // применяется только при полном обходе.
         const domains = this.host.intake.queryDomains(qs, concepts); // [Ф4] S0-снапшот домена
+        const isDirect = (candidate: LibraryBundle | null): boolean => {
+            if (!candidate) return false;
+            const requirements = searchRequirements(concepts, qs);
+            const previous = new Set(bundle.hits);
+            const hits = candidate.hits.filter(hit => !previous.has(hit)).map(hit => ({ ...hit }));
+            if (!requirements.length) return hits.length > 0;
+            // Run precisely the final gate on isolated hit objects: this also
+            // applies its outline-only, verified Markdown and comparison rules.
+            // Never let the probe mutate the candidate or the caller's cursor.
+            const checked = validateSearchBundle({
+                ...candidate, hits, cursor: undefined,
+                comparisonParticipants: candidate.comparisonParticipants ?? candidate.cursor?.comparisonParticipants,
+            }, concepts, qs);
+            return (!checked.comparisonParticipants || !checked.additionalNotFound)
+                && checked.hits.some(hit => hit.retrievalQuality?.status === 'direct');
+        };
+        let partialDomain: LibraryBundle | null = null;
         if (qs.se.domainPriorityMode === true) {
             if (qs.se.domainFastPath === true && !opts.forceBodySearch
                 && domains.length > 0 && !opts.forceLibraryMode) {
                 debug?.info?.('[Ф4] tryDomainThenBodyFallback: domainFastPath — domain-scoped быстрый путь', { domains });
                 qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0]
-                const domainBundle = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
-                if (domainBundle) return domainBundle; // буст НЕ применяется (скоуп уже отобрал)
+                partialDomain = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
+                if (isDirect(partialDomain)) return partialDomain; // буст НЕ применяется (скоуп уже отобрал)
             }
             debug?.info?.('[Ф4] tryDomainThenBodyFallback: ПОЛНЫЙ обход с domain-бустом (без исключений)', {
                 domains, fastPath: qs.se.domainFastPath === true,
             });
             qs.trace?.pass('fullBodySearch'); // [PHASE 0 / G0] счётчик пассов
-            return await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, { domainBoost: true }));
+            const full = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, { domainBoost: true }));
+            return full?.hits?.length ? full : partialDomain;
         }
 
         // Domain-scoped body search FIRST (if concepts have domain) — базовая
@@ -1842,15 +1868,16 @@ export class LibraryExtendedPass {
         if (domains.length > 0 && !opts.forceLibraryMode) {
             debug?.info?.('tryDomainThenBodyFallback: trying domain-scoped body search', { domains });
             qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0] счётчик пассов (домен определён и запрошен скоуп — до Ф4 это hard-scope)
-            const domainBundle = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
-            if (domainBundle) return domainBundle;
+            partialDomain = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
+            if (isDirect(partialDomain)) return partialDomain;
         }
         // Full body search as last resort
         debug?.info?.('tryDomainThenBodyFallback: trying full body search', {
             domainsTried: domains.length,
         });
         qs.trace?.pass('fullBodySearch'); // [PHASE 0 / G0] счётчик пассов
-        return await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs));
+        const full = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs));
+        return full?.hits?.length ? full : partialDomain;
     }
 
 

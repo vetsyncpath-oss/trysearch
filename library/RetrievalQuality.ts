@@ -2,7 +2,7 @@ import { scoreProximity, normalizeProximityContext, type ProximityConcept, type 
 import { detectIntentConcepts } from '../concepts/IntentResolver';
 import { directionConflict } from './QueryConstraints';
 import { extractSpeciesMentioned } from './LibraryScoring';
-import { foldYo, searchAliasCount, stripPdfWikilinks } from '../TextUtils';
+import { foldYo, searchAliasCount, searchTermKey, stripPdfWikilinks } from '../TextUtils';
 import { buildSearchPlan } from './LibrarySearchPlanner';
 import type { Concept } from '../concepts/ConceptBuilder';
 import type { QueryState } from './LibraryQueryState';
@@ -19,6 +19,8 @@ export interface SearchRequirement {
     species: boolean;
     abbreviations: string[];
     provenance: 'concept' | 'uncovered-token';
+    /** A qualifier belonging to one composite concept, not a global condition. */
+    derivedFrom?: string;
 }
 
 export interface RetrievalQuality {
@@ -52,11 +54,42 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
     }
     for (const r of requirements) {
         // Query-local hypotheses never modify the dictionary or remove a requirement.
-        const qualifiers = /^(повышен|увеличен)/iu.test(r.source) ? ['повышение', 'увеличение', 'increased', 'elevated']
+        // These are alternatives for an independent modifier, never for the
+        // complete disease/procedure named by a multi-word requirement.
+        const standaloneModifier = !/\s/u.test(r.source.trim());
+        const qualifiers = !standaloneModifier ? [] : /^(повышен|увеличен)/iu.test(r.source) ? ['повышение', 'увеличение', 'increased', 'elevated']
             : /^(понижен|снижен|уменьшен)/iu.test(r.source) ? ['понижение', 'снижение', 'decreased', 'reduced']
             : /^(хроническ|chronic)/iu.test(r.source) ? ['хронический', 'chronic']
             : /^(остр|acute)/iu.test(r.source) ? ['острый', 'acute'] : [];
-        r.terms = [...new Set([...r.terms, ...qualifiers, ...(qs?.rescueAliases?.[r.source] ?? [])])];
+        // Dictionary entries may already contain the same overly broad modifier.
+        const broadModifiers = /^(?:остр(?:ый|ая|ое|ые|ой|ого|ому|ым|ом|ую|ых|ыми)?|acute|хроническ(?:ий|ая|ое|ие|ой|ого|ому|им|ом|ую|их|ими)?|chronic|повышени[ея]|увеличени[ея]|increased?|increase|elevation|rise|enhancement|increment|elevated|понижени[ея]|снижени[ея]|уменьшени[ея]|decreased?|decrease|reduction|lowering|decline|drop|reduced)$/iu;
+        r.terms = [...new Set([...r.terms, ...qualifiers, ...(qs?.rescueAliases?.[r.source] ?? [])])]
+            .filter(t => standaloneModifier || !broadModifiers.test(t.trim()));
+    }
+    // A generic synonym may identify the subject while silently dropping the
+    // user's explicit acute/chronic/direction qualifier. Keep that qualifier as
+    // an independent condition so the source remains a useful partial match,
+    // but cannot be reported as a full match without supporting the qualifier.
+    const modifierGroups: Array<{ key: string; matches: RegExp; terms: string[] }> = [
+        { key: 'острый', matches: /^(?:остр(?:ый|ая|ое|ые|ой|ого|ому|ым|ом|ую|ых|ыми)|acute)$/iu,
+            terms: ['острый', 'острая', 'острое', 'acute'] },
+        { key: 'хронический', matches: /^(?:хроническ(?:ий|ая|ое|ие|ой|ого|ому|им|ом|ую|их|ими)|chronic)$/iu,
+            terms: ['хронический', 'хроническая', 'хроническое', 'chronic'] },
+        { key: 'повышение', matches: /^(?:повышени[ея]|повышенн(?:ый|ая|ое|ые)|увеличени[ея]|увеличенн(?:ый|ая|ое|ые)|increased?|elevated)$/iu,
+            terms: ['повышение', 'повышенный', 'увеличение', 'увеличенный', 'increase', 'increased', 'elevation', 'elevated'] },
+        { key: 'снижение', matches: /^(?:понижени[ея]|пониженн(?:ый|ая|ое|ые)|снижени[ея]|сниженн(?:ый|ая|ое|ые)|уменьшени[ея]|decreased?|reduced)$/iu,
+            terms: ['понижение', 'снижение', 'сниженный', 'уменьшение', 'decrease', 'decreased', 'reduction', 'reduced'] },
+    ];
+    const baseRequirements = [...requirements];
+    for (const r of baseRequirements) {
+        const words = r.source.trim().split(/\s+/u);
+        if (words.length < 2) continue;
+        const group = modifierGroups.find(g => g.matches.test(words[0]));
+        if (!group) continue;
+        const explicit = baseRequirements.some(other => other !== r
+            && !/\s/u.test(other.source.trim()) && group.matches.test(other.source.trim()));
+        if (!explicit) requirements.push({ source: group.key, terms: group.terms, main: false,
+            species: false, abbreviations: [], provenance: 'concept', derivedFrom: r.source });
     }
     if (requirements.length) requirements[0].aspects = concepts.filter(c =>
         !requirements.some(r => r.source === c.source) && c.class !== 'species').map(c => ({
@@ -80,25 +113,61 @@ function matches(text: string, r: SearchRequirement): { strong: boolean; weak: b
     return { strong, weak };
 }
 
+/** Resolve single-token collisions without counting one occurrence twice. */
+function requireDistinctOccurrences(source: string, required: readonly SearchRequirement[], found: Array<{ strong: boolean; weak: boolean }>): void {
+    const groups = new Map<string, number[]>();
+    required.forEach((r, i) => {
+        if (!found[i].strong) return;
+        const matching = r.terms.filter(t => t.trim() && searchAliasCount(source, t, r.abbreviations, 1));
+        // Multiword or unrelated alternatives can independently prove coverage;
+        // leave them to the ordinary matcher rather than guessing their spans.
+        if (!matching.length || matching.some(t => !/^[\p{L}\p{N}]+$/u.test(t.trim()))) return;
+        const keys = new Set(matching.map(t => searchTermKey(t)));
+        if (keys.size !== 1) return;
+        const key = [...keys][0];
+        groups.set(key, [...(groups.get(key) ?? []), i]);
+    });
+    for (const indices of groups.values()) {
+        if (indices.length < 2) continue;
+        const count = Math.max(...indices.flatMap(i => required[i].terms.map(t =>
+            searchAliasCount(source, t, required[i].abbreviations, indices.length))));
+        for (const i of indices.slice(count)) found[i] = { strong: false, weak: false };
+    }
+}
+
+function speciesMentioned(text: string): Set<string> {
+    const normalized = text.replace(/[-/\u2013\u2014]/g, ' ');
+    const species = extractSpeciesMentioned(normalized);
+    if (/(?:^|[^\p{L}\p{N}])мышон(?:ок|ка|ку|ком|ке)(?=$|[^\p{L}\p{N}])/iu.test(normalized)) species.add('rodent');
+    return species;
+}
+
 /** Source-local coverage: paragraph, explicit page or verified chapter; never unrelated hits. */
 export function assessRetrieval(
     heading: string, text: string, requirements: readonly SearchRequirement[],
     query = '', context?: ProximityContext,
 ): RetrievalQuality {
-    context = normalizeProximityContext(context);
+    // Marked-up multi-page text must never be tested as a single paragraph.
+    // Do this even when the caller did not supply a page context.
+    const marked = normalizeProximityContext({ pages: [{ page: 1, text: text ?? '' }] });
+    const hasMultipleMarkedPages = (marked?.pages.length ?? 0) > 1;
+    context = normalizeProximityContext(context ?? (hasMultipleMarkedPages ? marked : undefined));
     const title = stripPdfWikilinks(heading ?? '');
     const body = stripPdfWikilinks(text ?? '');
     const contradiction = directionConflict(query, title);
-    const required = requirements.filter(r => !r.species);
+    const nonSpecies = requirements.filter(r => !r.species);
+    // A species by itself is still a valid searchable subject.
+    const required = nonSpecies.length ? nonSpecies : [...requirements];
     const topicTitle = title.replace(/^\d+(?:\.\d+)*[.\s-]+/, '').split(/\.\s+(?=[A-ZА-Я])/)[0];
     const topicAligned = required.length > 0 && required.every(r => matches(topicTitle, r).strong);
-    const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => [...extractSpeciesMentioned(r.terms.join(' '))]));
+    const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => [...speciesMentioned(r.terms.join(' '))]));
     // Distance is a rank, not a 1200-character exclusion threshold.
     const rankingConcepts = [...requirements.filter(r => !r.species), ...requirements.flatMap(r => r.aspects ?? [])];
     const proximity = scoreProximity(title, body, rankingConcepts, context);
     function* passages(): Generator<{ text: string; scope?: ProximityContext }> {
         if (!body.trim()) yield { text: '' };
-        for (const paragraph of body.split(/\n\s*\n/)) yield { text: paragraph };
+        if (!hasMultipleMarkedPages)
+            for (const paragraph of body.split(/\n\s*\n/)) yield { text: paragraph };
         for (const page of context?.pages ?? []) yield { text: page.text, scope: { pages: [page] } };
         const chapter = context?.chapter;
         if (chapter?.verified === true && context!.pages.every(p => p.page >= chapter.from && p.page <= chapter.to))
@@ -110,17 +179,18 @@ export function assessRetrieval(
         const passage = unit.text;
         const source = `${title}\n${passage}`;
         const found = required.map(r => matches(source, r));
+        requireDistinctOccurrences(source, required, found);
         const matched = required.filter((_, i) => found[i].strong).map(r => r.source);
         const missing = required.filter((_, i) => !found[i].strong).map(r => r.source);
         const weak = required.filter((_, i) => found[i].weak && !found[i].strong).map(r => r.source);
-        const actualSpecies = extractSpeciesMentioned(source);
+        const actualSpecies = speciesMentioned(source);
         const speciesConflict = wantedSpecies.size > 0 && actualSpecies.size > 0
             && ![...actualSpecies].some(s => wantedSpecies.has(s));
         const caution = !topicAligned && /contraindicat|use with caution|history of|противопоказ|с осторожност/iu.test(passage);
         const asksCaution = /побочн|противопоказ|adverse|contraindicat/iu.test(query);
         const status = contradiction || speciesConflict ? 'partial' : !required.length ? 'unverified'
-            : missing.length ? matched.length || weak.length ? 'partial' : 'unverified'
-            : caution && !asksCaution ? 'incidental' : 'direct';
+            : caution && !asksCaution ? 'incidental'
+            : missing.length ? matched.length || weak.length ? 'partial' : 'unverified' : 'direct';
         const aspects = requirements.flatMap(r => r.aspects ?? []);
         const aspectMatched = aspects.filter(a => matches(source, { ...a, abbreviations: a.abbreviations ?? [] } as SearchRequirement).strong).map(a => a.source);
         const q: RetrievalQuality = { status, matched, missing, weak, topicAligned,
@@ -193,7 +263,32 @@ export function freshSearchBundle(bundle: LibraryBundle): LibraryBundle {
 }
 
 export function resultKey(path: string, heading: string): string {
-    return `${path}\u0000${foldYo(stripPdfWikilinks(heading).toLowerCase()).replace(/\s+/g, ' ').trim()}`;
+    const text = foldYo(stripPdfWikilinks(heading).toLowerCase()).replace(/\s+/g, ' ').trim();
+    // Two identically named sections in one outline need distinct identities.
+    // Ignore aliases/viewport offsets, which do not change the PDF page.
+    const pdf = heading.match(/\[\[([^\]|#]+\.pdf)#page=(\d+)(?:[^\]]*)\]\]/i);
+    const anchor = pdf ? `${foldYo(pdf[1].trim().toLowerCase())}#page=${Number(pdf[2])}` : '';
+    return `${path}\u0000${text}\u0000${anchor}`;
+}
+
+/** A comparison source proves its own participant and all shared constraints. */
+function comparisonRequirements(requirements: readonly SearchRequirement[], pair?: readonly string[], participants?: readonly string[]): SearchRequirement[] {
+    if (!pair?.length || !participants?.length) return [...requirements];
+    const selected = requirements.filter(r => {
+        const scopedSource = r.derivedFrom ?? r.source;
+        return !pair.includes(scopedSource) || participants.includes(scopedSource);
+    });
+    const aspects = requirements.flatMap(r => r.aspects ?? []);
+    if (aspects.length && selected.length && !selected.some(r => r.aspects?.length))
+        return selected.map((r, i) => i === 0 ? { ...r, aspects } : r);
+    return selected;
+}
+
+function isOutlineOnly(text: string): boolean {
+    const lines = (text ?? '').split('\n').map(s => s.trim()).filter(Boolean);
+    if (!lines.length) return false;
+    const links = lines.filter(s => /\[\[[^\]]+\]\]/.test(s)).length;
+    return links >= 3 && links / lines.length >= 0.6;
 }
 
 /** Apply the same final gate to ordinary, body, deep and terminal output. */
@@ -202,14 +297,31 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
     if (!requirements.length) return bundle;
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
     const rejected = bundle.qualityDiagnostics?.rejected ?? [];
+    const pair = bundle.comparisonParticipants ?? bundle.cursor?.comparisonParticipants;
+    if (pair && !bundle.comparisonParticipants) bundle.comparisonParticipants = pair;
     bundle.hits = bundle.hits.filter(hit => {
-        hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+        const scoped = comparisonRequirements(requirements, pair, hit.comparisonParticipants);
+        // A broad ancestral heading (e.g. "Fundamentals of Feline") is not
+        // evidence that this paragraph discusses the requested principles.
+        // Only a structurally parsed Markdown section can establish that its
+        // ancestor chain actually encloses this text. Arbitrary PDF/outline
+        // ancestors are not evidence for each paragraph.
+        const localHeading = hit.source === 'section' && hit.markdownSectionVerified && hit.headingChain?.length
+            ? [...hit.headingChain, hit.heading].join('\n') : hit.heading;
+        hit.retrievalQuality = assessRetrieval(localHeading, hit.text, scoped, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+        if (hit.source === 'section' && isOutlineOnly(hit.text)) {
+            hit.retrievalQuality = { ...hit.retrievalQuality, status: 'unverified', reason: 'outline-only', evidence: '' };
+        }
         if (hit.retrievalQuality.status === 'direct') return true;
         if (opts.allowPartialHit && isShelfAlternative(hit.retrievalQuality, requirements)) return true;
         rejected.push({ key: resultKey(hit.filePath, hit.heading), heading: hit.heading, ...hit.retrievalQuality });
         return false;
     });
-    bundle.hits.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+    if (!pair?.length) bundle.hits.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+    if (pair?.length) {
+        const covered = new Set(bundle.hits.flatMap(h => h.comparisonParticipants ?? []));
+        bundle.additionalNotFound = pair.some(p => !covered.has(p));
+    }
     if (bundle.cursor?.shelf) {
         const current = bundle.cursor.shelf[bundle.cursor.currentIndex];
         for (const entry of bundle.cursor.shelf) {
@@ -217,7 +329,12 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n')
                 || (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
                 || entry.retrievalQuality?.evidence || entry.matchExcerpt || '';
-            entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval([...(entry.headingChain ?? []), entry.heading].join('\n'), support, requirements, query, shelfProximityContext(entry));
+            const participants = delivered?.comparisonParticipants ?? entry.comparisonParticipants ?? (pair?.length ? bundle.hits[0]?.comparisonParticipants : undefined);
+            if (participants) entry.comparisonParticipants = [...participants];
+            const scoped = comparisonRequirements(requirements, pair, participants);
+            const sectionHeading = entry.markdownSectionVerified && entry.headingChain?.length
+                ? [...entry.headingChain, entry.heading].join('\n') : entry.heading;
+            entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval(sectionHeading, support, scoped, query, shelfProximityContext(entry));
         }
         bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
         // Explicit navigation may target a partial source beyond the refill cap.
@@ -245,6 +362,8 @@ export function ensureHitShelf(bundle: LibraryBundle): void {
         outlinePath: h.filePath, bookName: h.noteName, heading: h.heading, headingChain: h.headingChain,
         pdfLinktext: h.pdfName, page: h.pdfPage, rawCite: h.rawCite,
         score: h.retrievalScore ?? 0, queryEvidence: 'topic' as const, retrievalQuality: h.retrievalQuality,
+        comparisonParticipants: h.comparisonParticipants,
+        markdownSectionVerified: h.markdownSectionVerified,
         matchExcerpt: h.retrievalQuality?.evidence.slice(0, 500),
         visited: h === first,
     }));
@@ -256,6 +375,7 @@ export function ensureHitShelf(bundle: LibraryBundle): void {
         rawCite: first.rawCite ?? '', heading: first.heading, bookName: first.noteName,
         shelf, currentIndex: 0, kind: 'book', hasMoreInBook: false,
         searchPath: 'library', resolvedHitShelf: true,
+        comparisonParticipants: bundle.comparisonParticipants,
     };
 }
 let resolvedSequence = 0;
@@ -281,7 +401,7 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
     // A source-backed partial result is preferable to a false empty result.
     // Preserve its explicit partial status and missing concepts; never fabricate text.
     if (!bundle.hits.length) {
-        const requirements = searchRequirements(concepts, qs);
+        const requirements = concepts.length ? searchRequirements(concepts, qs) : bundle.cursor?.searchRequirements ?? [];
         const partialHits = [...originalHits, ...extraOriginalHits].filter(h => h.text?.trim()
             && isShelfAlternative(h.retrievalQuality, requirements));
         partialHits.sort((a, b) => (b.retrievalQuality?.matched.length ?? 0) - (a.retrievalQuality?.matched.length ?? 0)
@@ -302,6 +422,8 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
             outlinePath: h.filePath, bookName: h.noteName, heading: h.heading, headingChain: h.headingChain,
             pdfLinktext: h.pdfName, page: h.pdfPage, rawCite: h.rawCite, score: h.retrievalScore ?? 0,
             retrievalQuality: h.retrievalQuality, queryEvidence: 'topic' as const,
+            comparisonParticipants: h.comparisonParticipants,
+            markdownSectionVerified: h.markdownSectionVerified,
             matchExcerpt: h.retrievalQuality?.evidence,
         })), ...(qs.shelfCandidates ?? []).filter(c => c.originalBodyEvidence?.current?.() !== false).map(c => ({
             outlinePath: c.filePath, bookName: c.noteName, heading: c.heading, headingRaw: c.headingRaw,
@@ -321,8 +443,9 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
         if (current) bundle.cursor.currentIndex = bundle.cursor.shelf.indexOf(current);
     }
     if (bundle.cursor) {
-        bundle.cursor.searchRequirements = searchRequirements(concepts, qs);
-        bundle.cursor.originalQuery = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+        if (concepts.length) bundle.cursor.searchRequirements = searchRequirements(concepts, qs);
+        if (qs.roleTelemetry?.tokens) bundle.cursor.originalQuery = qs.roleTelemetry.tokens.map(t => t.token).join(' ');
+        if (bundle.comparisonParticipants) bundle.cursor.comparisonParticipants = bundle.comparisonParticipants;
     }
     if (bundle.qualityDiagnostics) {
         bundle.qualityDiagnostics.distinctHits = new Set(bundle.hits.map(h => resultKey(h.filePath, h.heading))).size;

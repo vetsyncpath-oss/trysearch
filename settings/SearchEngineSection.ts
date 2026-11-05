@@ -382,10 +382,9 @@ export class SearchEngineSection {
                 // пометка, пока родитель OFF (settings-overlap §5.1/§6 F-5);
                 // родители с детьми — с ре-рендером вкладки (состояние
                 // подчинённых обновляется на месте, а не после переоткрытия).
-                const RE_RENDER_FLAGS = new Set<keyof SearchEngineSettings>([
-                    'unifiedExtendedPass', 'deferredExtendedPass',
-                    'parentsAsConcepts', 'domainPriorityMode', 'anchorSignals',
-                ]);
+                const RE_RENDER_FLAGS = new Set<keyof SearchEngineSettings>(
+                    ROLLOUT_FLAGS.flatMap(f => f.requires ? [f.requires] : []),
+                );
                 for (const f of ROLLOUT_FLAGS) {
                     const parentFlag = f.requires
                         ? ROLLOUT_FLAGS.find(p => p.flag === f.requires) : undefined;
@@ -728,13 +727,10 @@ export class SearchEngineSection {
             .setCta(on)
             .onClick(async () => {
                 const group = this.ensureGroup();
-                // [ВОЛНА 16 / R-2 / F-5] Переворачиваются только КОРНЕВЫЕ флаги
-                // кластеров; подчинённые (deferredDomainRound2 и др.) не трогаются:
-                // «все OFF» не должно создавать невалидных по смыслу комбинаций
-                // (subordinate=ON при родителе OFF). Гейты в коде и раньше были
-                // честные — меняется правдивость A/B-переключателя.
+                // Both parent and child settings must follow the button label:
+                // leaving old child values behind makes “all on” incomplete and
+                // “all off” retain enabled settings under disabled parents.
                 for (const f of ROLLOUT_FLAGS) {
-                    if (f.requires) continue;
                     (group[f.flag] as boolean) = on;
                 }
                 await this.plugin.saveSettings();

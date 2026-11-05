@@ -1,4 +1,4 @@
-import { awaitSearch } from './SearchExecution';
+import { awaitSearch, awaitSearchWithTimeout, SearchProviderTimeoutError } from './SearchExecution';
 import { buildSearchPlanFromProvider, planMatchesConcepts } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryCascadeSearch.ts — каскадный поиск по Library Search API
@@ -55,7 +55,7 @@ export class LibraryCascadeSearch {
         concepts: Concept[],
         plan?: import('./LibrarySearchPlanner').SearchPlan | null,
         retrievalMode: 'driver' | 'parent-union' = 'driver',
-    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean; searchTimedOut?: boolean }> {
         opts.execution?.check();
         // Every caller (including parent and localisation rounds) owns a concept scope.
         if (!plan || !planMatchesConcepts(plan, concepts)) {
@@ -88,6 +88,8 @@ export class LibraryCascadeSearch {
         // forceSearchTerms добавляются к поисковым термам напрямую, минуя
         // классификацию (режим «тема: X»: полный текст темы + отдельные токены).
         const forceTerms = opts.forceSearchTerms ?? [];
+        const timeoutMs = Number.isFinite(opts.providerTimeoutMs) && (opts.providerTimeoutMs ?? 0) > 0
+            ? opts.providerTimeoutMs! : 30_000;
 
         try {
             DebugLogger.lib?.debug?.('[V6] executeLibrarySearch STARTING', {
@@ -131,13 +133,13 @@ export class LibraryCascadeSearch {
                 if (note && noteSearchTerms.length > 0 && concepts.length === 0) {
                     const phase1Terms = [...new Set([...noteSearchTerms, ...phase1SearchTerms])];
                     searchPath = `Phase1 searchLibrary(note, [${phase1Terms.join(', ')}])`;
-                    results = await awaitSearch(opts.execution, () => api.searchLibrary(note, phase1Terms));
+                    results = await awaitSearchWithTimeout(opts.execution, () => api.searchLibrary(note, phase1Terms), timeoutMs);
                 } else if (typeof api.searchByTerms === 'function') {
                     searchPath = `Phase1 searchByTerms([${phase1SearchTerms.join(', ')}])`;
-                    results = await awaitSearch(opts.execution, () => api.searchByTerms(phase1SearchTerms));
+                    results = await awaitSearchWithTimeout(opts.execution, () => api.searchByTerms(phase1SearchTerms), timeoutMs);
                 } else {
                     searchPath = `Phase1 searchLibrary(null, [], [${phase1SearchTerms.join(', ')}])`;
-                    results = await awaitSearch(opts.execution, () => api.searchLibrary(null, [], phase1SearchTerms));
+                    results = await awaitSearchWithTimeout(opts.execution, () => api.searchLibrary(null, [], phase1SearchTerms), timeoutMs);
                 }
             DebugLogger.lib?.debug?.('[V6] Phase 1 search complete', {
                 searchPath,
@@ -186,7 +188,8 @@ export class LibraryCascadeSearch {
             // концепты уже построены и кеш тела доступен. Потребитель
             // searchFailed — единственный: gatherInner (Retriever).
             DebugLogger.lib.warn('search failed (фолбэк-цепочка продолжается — KM-10)', { searchPath, error: e });
-            return { results: [], searchPath, shouldReturn: false, searchFailed: true };
+            return { results: [], searchPath, shouldReturn: false, searchFailed: true,
+                searchTimedOut: e instanceof SearchProviderTimeoutError };
         }
 
         const finalHeadings = Array.isArray(results)
@@ -238,7 +241,7 @@ export class LibraryCascadeSearch {
         input: TFile | string,
         qs: QueryState, // состояние запроса
         trace?: TraceCollector | null, // трейс параметром (раунд родителей)
-    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean; searchTimedOut?: boolean }> {
         qs.execution?.check();
         // Трейс: переданный параметром (раунд родителей: null в фоне,
         // qs.trace в синхронном пути) либо qs.trace основного конвейера.
@@ -255,7 +258,8 @@ export class LibraryCascadeSearch {
         // searchFailed — потребитель (gatherInner) уводит запрос в
         // фолбэк-цепочку (инвариант 6: ошибка плагина → body-фолбэк).
         if (pass1.searchFailed === true) {
-            return { results: pass1.results || [], searchPath: pass1.searchPath, shouldReturn: false, searchFailed: true };
+            return { results: pass1.results || [], searchPath: pass1.searchPath, shouldReturn: false,
+                searchFailed: true, searchTimedOut: pass1.searchTimedOut };
         }
 
         const pass1Results = pass1.results || [];
@@ -300,6 +304,11 @@ export class LibraryCascadeSearch {
             const pass2Results = pass2.results || [];
             merged = this.deduplicateResults([...merged, ...pass2Results]);
             searchPathExtra = ' + PASS2';
+
+            // Preserve the first pass if only expansion timed out, but make
+            // the incomplete provider coverage visible to the caller.
+            if (pass2.searchTimedOut) return { results: merged, searchPath: `${pass1.searchPath}${searchPathExtra}`,
+                shouldReturn: false, searchTimedOut: true };
 
             if (merged.length >= MIN_RESULTS_FOR_BROADENING) {
                 return { results: merged, searchPath: `${pass1.searchPath}${searchPathExtra}`, shouldReturn: false };

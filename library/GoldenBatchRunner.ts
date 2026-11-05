@@ -174,8 +174,10 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mo
                 if (bundle?.trace?.error) warnings.push('trace-error');
                 if (droppedEvents) warnings.push('log-truncated');
                 if (JSON.stringify(settingsBefore) !== JSON.stringify(settingsAfter)) warnings.push('settings-changed');
+                if (bundle?.searchIncomplete) warnings.push('search-incomplete');
                 const quality = goldenQualityChecks(bundle);
                 if (quality.belowTarget) warnings.push('fewer-than-five-shelf-candidates');
+                if (quality.verifiedBelowTarget) warnings.push('fewer-than-five-verified-shelf-candidates');
                 if (quality.deliveredMissingFromShelf.length) warnings.push('delivered-results-missing-from-shelf');
                 const status = error ? 'error' : !bundle?.hits?.length && !bundle?.cursor?.shelf?.length ? 'empty' : 'ok';
                 await write(file, {
@@ -222,6 +224,9 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mo
                 quality.openedCandidates = navigation.filter((n: any) => n.status === 'ok').length;
                 quality.openedVerified = navigation.filter((n: any) => n.status === 'ok' && n.retrievalStatus === 'direct').length;
                 quality.navigationLimit = 5;
+                if (navigation.some((n: any) => n.status !== 'ok')) warnings.push('navigation-not-confirmed');
+                if (navigation.some((n: any) => n.status === 'error')) warnings.push('navigation-error');
+                if (navigation.length && quality.openedVerified === 0) warnings.push('no-verified-opened-candidates');
                 await write(file, {
                     schemaVersion: 2, run, id, query, options, startedAt,
                     finishedAt: new Date().toISOString(), durationMs, status, error, warnings,
