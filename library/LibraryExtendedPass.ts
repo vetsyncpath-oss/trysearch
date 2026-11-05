@@ -1861,11 +1861,8 @@ export class LibraryExtendedPass {
             return full?.hits?.length ? full : partialDomain;
         }
 
-        // Domain-scoped body search FIRST (if concepts have domain) — базовая
-        // семантика (флаг OFF): домен = жёсткий скоуп.
-        // [DS-1 FIX] Removed !opts.forceBodySearch — domain exploding now works
-        // for Force Deep Search too.
-        if (domains.length > 0 && !opts.forceLibraryMode) {
+        // A forced full search must not stop at a domain-scoped success.
+        if (domains.length > 0 && !opts.forceLibraryMode && !opts.forceBodySearch) {
             debug?.info?.('tryDomainThenBodyFallback: trying domain-scoped body search', { domains });
             qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0] счётчик пассов (домен определён и запрошен скоуп — до Ф4 это hard-scope)
             partialDomain = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));

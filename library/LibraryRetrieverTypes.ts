@@ -38,6 +38,10 @@ export interface ConceptLike {
 }
 
 export interface LibraryHit {
+    /** The text is the outline note itself, not a PDF translation. */
+    outlineNoteFallback?: boolean;
+    /** Real note section that supported this hit during validation. */
+    outlineEvidenceHeading?: string;
     /** Heading ancestry was derived from this exact local Markdown section. */
     markdownSectionVerified?: boolean;
     /** Participants independently supported by this source in a comparison. */

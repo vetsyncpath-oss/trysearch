@@ -1657,6 +1657,45 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     // раунда 2 не участвовали в терминальном miss-анализе;
                     // miss-запись описывала не тот запрос).
                     if (rescueQs.resolvedConcepts) qs.resolvedConcepts = rescueQs.resolvedConcepts;
+                    if (rescueQs.scoreTokens) qs.scoreTokens = rescueQs.scoreTokens;
+                }
+            }
+            // If no switchable chapter survived the quality gate, run the
+            // same full-body path as Force Deep before delivering the answer.
+            // Use an isolated bundle/state so a failed retry cannot erase a
+            // useful original hit. Continuations and explicit library-only
+            // searches keep their existing semantics; force-body is already full.
+            let autoDeepAttempted = false;
+            let autoDeepFailed = false;
+            if (!bundle.cursor?.shelf?.length && opts.forceBodySearch !== true
+                && opts.forceLibraryMode !== true && qs.resolvedConcepts?.length) {
+                autoDeepAttempted = true;
+                const deepQs: QueryState = { ...qs, searchIncomplete: undefined,
+                    extendedPassTried: false, deferredCtx: null, deferredPassScheduled: false,
+                    parentBodyContinuation: undefined, supplementalBundle: undefined, shelfCandidates: undefined };
+                const deepOpts: LibraryGatherOptions = { ...opts, forceBodySearch: true, forceLibraryMode: false };
+                try {
+                    qs.trace?.pass('automaticFullBodySearch');
+                    const retry = await awaitSearch(execution, () => this.extendedPass.runBodyFallback(
+                        qs.resolvedConcepts!, deepOpts, freshSearchBundle(bundle), qs.scoreTokens ?? [],
+                        'automatic-empty-shelf', deepQs,
+                    ));
+                    if (retry?.hits?.length) {
+                        const checked = await this.finalizeQueryQuality(retry, deepQs);
+                        if (checked.hits.length && (checked.cursor?.shelf?.length || !bundle.hits.length)) {
+                            bundle = checked;
+                            qs.supplementalBundle = undefined;
+                            qs.shelfCandidates = deepQs.shelfCandidates;
+                            qs.deferredCtx = null;
+                            if (qs.searchIncomplete?.reason !== 'provider-timeout')
+                                qs.searchIncomplete = deepQs.searchIncomplete;
+                        }
+                    }
+                    if (!qs.searchIncomplete && deepQs.searchIncomplete) qs.searchIncomplete = deepQs.searchIncomplete;
+                } catch (error) {
+                    execution.check();
+                    autoDeepFailed = true;
+                    DebugLogger.lib?.warn?.('automatic full-body search failed', { error: String(error) });
                 }
             }
             // [ВОЛНА 20 / ZERO-HIT CASCADE — Layer 1→2 ТЕРМИНАЛ] Конвейер
@@ -1703,7 +1742,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 // а автоприём синонимов не пополнял статистику именно там, где
                 // покрытие хуже всего.
                 const anchorLow = isLowConfidenceMainAnchor(qs.resolvedConcepts);
-                const scanConcepts = (anchorLow && opts.forceBodySearch !== true)
+                const scanConcepts = (anchorLow && opts.forceBodySearch !== true && !autoDeepAttempted)
                     ? [] : qs.resolvedConcepts;
                 const tTerminal = Date.now();
                 if (scanConcepts.length > 0) {
@@ -1739,7 +1778,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (Array.isArray(bundle.hits) && bundle.hits.length === 0) {
                     const diag = qs.bodyCacheAliasDiag ?? null;
                     const reason: MissZeroHitRecord['reason'] =
-                        qs.searchIncomplete ? 'unmeasured'
+                        qs.searchIncomplete || autoDeepFailed ? 'unmeasured'
                         : (diag && diag.total > 0 && diag.indexed === 0)
                             ? 'layer0-blindzone'
                             : (diag && diag.total > 0 ? 'not-in-corpus' : 'unmeasured');
@@ -1843,6 +1882,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             const tStResolveInput = qs.trace?.mark(); // [PHASE 0 / G0] тайминг стадии
             const { note, tokens, concepts, scoreTokens, noteTags, noteAliases, noteSearchTerms, wBook, maxHits, resolvePdf } =
                 await awaitSearch(qs.execution, () => this.intake.resolveGatherInput(input, opts, qs));
+            qs.scoreTokens = scoreTokens;
             bundle.note = note;
             qs.trace?.measure('resolveInput', tStResolveInput); // [PHASE 0 / G0]
             // [Ф4 / III.5.1 — S0] Домен запроса на разборе (QueryPlan-домен):
@@ -2318,7 +2358,10 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             result.cursor.searchRequirements = cursor.searchRequirements;
             result.cursor.originalQuery = cursor.originalQuery;
         }
-        return validateSearchBundle(result, [], {}, { allowPartialHit: target?.retrievalQuality?.status === 'partial' });
+        // A user-selected outline note can contain useful but incomplete
+        // evidence even when the earlier shelf entry was rated direct.
+        return validateSearchBundle(result, [], {}, { allowPartialHit:
+            target?.retrievalQuality?.status === 'partial' || result.hits.some(h => h.outlineNoteFallback === true) });
     }
 
     /**
@@ -2349,7 +2392,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             result.cursor.searchRequirements = cursor.searchRequirements;
             result.cursor.originalQuery = cursor.originalQuery;
         }
-        return validateSearchBundle(result, [], {}, { allowPartialHit: cursor.shelf[targetIndex]?.retrievalQuality?.status === 'partial' });
+        return validateSearchBundle(result, [], {}, { allowPartialHit:
+            cursor.shelf[targetIndex]?.retrievalQuality?.status === 'partial' || result.hits.some(h => h.outlineNoteFallback === true) });
     }
 
     /** [Э3.3] Делегат → LibraryChapterSummary.gatherMultipleShelfChapters (перенос, карта §5.1); тип возврата выводится. */

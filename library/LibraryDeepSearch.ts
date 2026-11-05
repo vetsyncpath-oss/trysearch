@@ -380,9 +380,25 @@ export class LibraryDeepSearch {
                         const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepFindPdfLink-no-pdf-link', qs));
                         if (bodyBundle) return bodyBundle;
                     }
+                    const maxChars = opts.deep?.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+                    // sectionText may contain only the matching outline heading.
+                    // Read each candidate note itself when no translation exists;
+                    // final validation checks its real Markdown sections.
+                    const maxNotes = Math.max(1, Math.min(opts.maxHits ?? this.host.DEFAULT_MAX_HITS ?? 5, 5));
+                    const seenNotes = new Set<string>();
+                    const initialHitCount = bundle.hits.length;
+                    for (const { c } of scored.slice(0, maxNotes + 12)) {
+                        qs.execution?.check();
+                        if (bundle.hits.length - initialHitCount >= maxNotes) break;
+                        if (seenNotes.has(c.filePath)) continue;
+                        seenNotes.add(c.filePath);
+                        await awaitSearch(qs.execution, () => this.host.bodyContour.appendOutlineNoteFallback(bundle, {
+                            outlinePath: c.filePath, bookName: c.noteName, heading: c.heading,
+                            headingRaw: c.headingRaw, score: c.score,
+                        }, null, maxChars));
+                    }
                     const topCandidate = scored[0]?.c;
-                    if (topCandidate?.sectionText) {
-                        const maxChars = opts.deep?.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+                    if (!bundle.hits.length && topCandidate?.sectionText) {
                         bundle.hits.push({
                             noteName: topCandidate.noteName, filePath: topCandidate.filePath,
                             heading: topCandidate.heading, text: this.host.clip(topCandidate.sectionText, maxChars),

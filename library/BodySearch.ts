@@ -168,6 +168,8 @@ export interface SearchOptions extends ChapterSearchOptions {
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
+    /** Build and search the linear vocabulary for all scoped translation files. */
+    fullScan?: boolean;
     /** Optional telemetry: an unindexed portion was left unchecked or unreadable. */
     onIncomplete?: (detail: { reason: 'unindexed-files' | 'linear-files'; total: number; remaining: number }) => void;
     /** Если передан — body search только в этих файлах (domain-скоуп). */
@@ -1008,7 +1010,7 @@ export class TranslationIndex {
         // конечным числом, применяется ПОСЛЕ coverage-сортировки Фазы 1
         // (slice ниже — уже по отсортированному списку): отсекаются худшие
         // по coverage файлы, а не случайные.
-        const maxFilesToScan = opts.maxFilesToScan ?? Infinity;
+        const maxFilesToScan = opts.fullScan ? Infinity : opts.maxFilesToScan ?? Infinity;
 
         // [KS-3 / §5.3] L2-warm-up прерывается первым пользовательским
         // запросом («отмена при первом пользовательском запросе»). До фикта
@@ -1029,7 +1031,10 @@ export class TranslationIndex {
             filesCount: bodySearchCache ? (bodySearchCache as any).getStats?.()?.filesCount
                 ?? (bodySearchCache as any).filesCount ?? 0 : 0,
         };
-        const linearSource = pickLinearSource(concepts, cacheState);
+        // A forced full pass cannot use partial exact-term postings as a
+        // complete file filter: an inflected match in another file may be
+        // absent even when the same concept has a posting elsewhere.
+        const linearSource = opts.fullScan ? 'L1' : pickLinearSource(concepts, cacheState);
 
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: starting', {
             conceptsCount: concepts.length,
@@ -1130,7 +1135,9 @@ export class TranslationIndex {
             // по именам — outline-хот-лист недоступен внутри движка, §5.3-п.2).
             // Прежнее поведение (eager-обход ВСЕГО корпуса первым вызовом)
             // — только L2-warm-up (scheduleLinearWarmup, ниже).
-            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT, opts.scopeFiles, opts.execution));
+            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts,
+                opts.fullScan ? Number.MAX_SAFE_INTEGER : opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT,
+                opts.scopeFiles, opts.execution));
             this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles);
             reportIncomplete('linear-files', allScopedPaths);
         }
@@ -1172,15 +1179,16 @@ export class TranslationIndex {
         const matches: BodyMatch[] = [];
         let totalPagesScanned = 0;
         let totalPagesMatched = 0;
+        let unreadableFiles = 0;
         for (const path of scopedCandidateFiles) {
             opts.execution?.check();
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
-            if (!chapterMode && matches.length >= maxResults * 5) break;
+            if (!opts.fullScan && !chapterMode && matches.length >= maxResults * 5) break;
             const fileStart = matches.length;
 
             const parsed = await awaitSearch(opts.execution, () => this.parseFile(path));
-            if (!parsed) continue;
+            if (!parsed) { unreadableFiles++; continue; }
 
             DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: scanning file', {
                 file: path.split('/').pop(),
@@ -1300,7 +1308,18 @@ export class TranslationIndex {
             if (chapterMode) {
                 const fileMatches = matches.splice(fileStart);
                 matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution)));
+            } else if (opts.fullScan && matches.length > maxResults * 5) {
+                // Scan the full corpus while keeping only the best bounded
+                // set; sorting is stable for equally scored matches.
+                matches.sort((a, b) => b.score - a.score);
+                matches.length = maxResults * 5;
             }
+        }
+
+        if (unreadableFiles) {
+            incomplete = true;
+            try { opts.onIncomplete?.({ reason: 'linear-files', total: scopedCandidateFiles.length, remaining: unreadableFiles }); }
+            catch { /* telemetry cannot break search */ }
         }
 
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: phase 2 done', {
@@ -1383,7 +1402,7 @@ export class TranslationIndex {
             // per request and mutable; resolveChapter bypasses this cache.
             options: {
                 maxResults: opts.maxResults, minConcepts: opts.minConcepts,
-                maxFilesToScan: opts.maxFilesToScan, scopeFiles: opts.scopeFiles?.slice().sort(),
+                maxFilesToScan: opts.maxFilesToScan, fullScan: opts.fullScan, scopeFiles: opts.scopeFiles?.slice().sort(),
                 concentrationMode: opts.concentrationMode, verifyMinConcepts: opts.verifyMinConcepts,
                 verifyConcepts: describe(opts.verifyConcepts ?? []), hardConceptIdx: opts.hardConceptIdx,
                 driverConceptIdx: opts.driverConceptIdx, referencesPolicy: opts.referencesPolicy,

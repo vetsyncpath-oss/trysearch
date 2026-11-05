@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, resultKey, isShelfAlternative } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -89,6 +89,7 @@ export class LibraryShelfAssembly {
 
         const targetHits = selected.length;
         const deliveredBooks = new Set<string>();
+        const deliveredNotes = new Set<string>();
         const requirements = qs ? searchRequirements(concepts, qs) : [];
         const rejected = new Set<Candidate>();
         const partialHits: LibraryHit[] = [];
@@ -122,6 +123,17 @@ export class LibraryShelfAssembly {
                         }
                     }
                 }
+            }
+
+            if (!hit && this.host.bodyContour?.appendOutlineNoteFallback) {
+                if (deliveredNotes.has(c.filePath)) continue;
+                const noteBundle: LibraryBundle = { note: null, source: 'none', hits: [] };
+                const limit = this.host.plugin?.settings?.libraryPageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS ?? 50000;
+                await this.host.bodyContour.appendOutlineNoteFallback(noteBundle, {
+                    outlinePath: c.filePath, bookName: c.noteName, heading: c.heading,
+                    headingRaw: c.headingRaw, score: c.score,
+                }, null, limit);
+                hit = noteBundle.hits[0] ?? null;
             }
 
             if (!hit && c.sectionText) {
@@ -166,20 +178,30 @@ export class LibraryShelfAssembly {
                 };
             }
             if (hit && requirements.length) {
-                hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements,
-                    qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
-                    hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                if (hit.outlineNoteFallback) {
+                    // Use the same per-section note validation as the final
+                    // gate; unrelated headings must not establish relevance.
+                    validateSearchBundle({ note: null, source: 'library', hits: [hit] }, concepts, qs ?? {}, { allowPartialHit: true });
+                } else {
+                    hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements,
+                        qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+                        hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                }
                 if (isShelfAlternative(hit.retrievalQuality, requirements)) {
                     partialHits.push(hit);
                     continue; // keep searching for a full match before using partial text
                 }
-                if (hit.retrievalQuality.status !== 'direct') {
+                if (!hit.retrievalQuality || hit.retrievalQuality.status !== 'direct') {
                     DebugLogger.lib.info('resolved hit rejected', { heading: c.heading, filePath: c.filePath,
-                        reason: hit.retrievalQuality.reason, retrievalQuality: hit.retrievalQuality });
+                        reason: hit.retrievalQuality?.reason, retrievalQuality: hit.retrievalQuality });
                     rejected.add(c); continue;
                 }
             }
-            if (hit) { bundle.hits.push(hit); deliveredBooks.add(resultKey(c.filePath, c.heading)); }
+            if (hit) {
+                bundle.hits.push(hit);
+                deliveredBooks.add(resultKey(c.filePath, c.heading));
+                if (hit.outlineNoteFallback) deliveredNotes.add(c.filePath);
+            }
             else DebugLogger.lib.info('resolved hit unavailable', { heading: c.heading, filePath: c.filePath, reason: 'empty-extraction' });
         }
 

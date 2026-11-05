@@ -83,6 +83,8 @@ export interface QueryState {
      * БЕЗ повторного резолва; null/undefined — resolveGatherInput не
      * дошёл до концептов (терминал корректно молчит). */
     resolvedConcepts?: Concept[] | null;
+    /** The resolved original query terms, reused by the automatic full-body pass. */
+    scoreTokens?: string[];
     /** [ВОЛНА 20 / ZERO-HIT CASCADE — F5-диагностика] Снимок последнего
      * кеш-поиска: сколько алиасов запроса присутствуют в словарном
      * termPages-индексе (k/N). Переносится BodyContour-ом при 0 hits кеша

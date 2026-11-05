@@ -135,7 +135,8 @@ export class LibraryBodyContour {
     ): Promise<LibraryBundle> {
         opts.execution?.check();
         const debug = DebugLogger.lib;
-        const pageMaxChars = (opts as LibraryDeepOptions).pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+        const pageMaxChars = (opts as LibraryGatherOptions).deep?.pageMaxChars
+            ?? (opts as LibraryDeepOptions).pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
 
         let noteText: string | null = null;
         let notePath = target.outlinePath;
@@ -144,8 +145,10 @@ export class LibraryBodyContour {
             const file = this.host.app.vault.getAbstractFileByPath(target.outlinePath);
             if (file instanceof TFile) {
                 const content = await awaitSearch(opts.execution, () => this.host.app.vault.cachedRead(file));
-                // Извлекаем секцию под target.heading
-                noteText = this.host.chapterMap.extractSectionFromOutline(content, target.heading, target.headingRaw || '');
+                // This fallback promises the note itself. A selected outline
+                // heading often contains only a PDF link, while the useful
+                // summary is elsewhere in the same Markdown file.
+                noteText = content;
             }
         } catch (e) {
             opts.execution?.check();
@@ -163,16 +166,15 @@ export class LibraryBodyContour {
         }
 
         const clippedText = this.host.clip(noteText, pageMaxChars);
-        const rawCite = link?.raw ?? `[[${notePath}]]`;
+        const rawCite = `[[${notePath}]]`;
 
         bundle.hits.push({
             noteName: target.bookName,
             filePath: notePath,
             heading: target.heading,
-            text: `[Заметка без перевода PDF — используется содержимое outline-заметки]\n\n${clippedText}`,
+            text: clippedText,
             source: 'section',
-            pdfName: link?.linktext,
-            pdfPage: link?.page,
+            outlineNoteFallback: true,
             rawCite,
         });
         bundle.source = 'library';
@@ -250,19 +252,18 @@ export class LibraryBodyContour {
                 return;
             }
             const content = await this.host.app.vault.cachedRead(file);
-            const noteText = this.host.chapterMap.extractSectionFromOutline(content, entry.heading, entry.headingRaw || '');
+            const noteText = content;
             if (!noteText || !noteText.trim()) return;
 
             const clippedText = this.host.clip(noteText, maxChars);
-            const rawCite = link?.raw ?? `[[${entry.outlinePath}]]`;
+            const rawCite = `[[${entry.outlinePath}]]`;
             bundle.hits.push({
                 noteName: entry.bookName,
                 filePath: entry.outlinePath,
                 heading: entry.heading,
-                text: `[Заметка без перевода PDF — используется содержимое outline-заметки]\n\n${clippedText}`,
+                text: clippedText,
                 source: 'section',
-                pdfName: link?.linktext,
-                pdfPage: link?.page,
+                outlineNoteFallback: true,
                 rawCite,
             });
             bundle.source = 'library';
@@ -388,6 +389,12 @@ export class LibraryBodyContour {
             // поле из этих opts.
             referencesPolicy: qs.se.bodyReferencesPolicy === 'badge' ? 'badge' : 'exclude',
         };
+        if (opts.forceBodySearch === true) {
+            // The explicit/automatic full pass must not stop at the ordinary
+            // 48-file cold-cache budget or at exact-index candidate postings.
+            bodySearchOpts.fullScan = true;
+            bodySearchOpts.maxFilesToScan = Number.MAX_SAFE_INTEGER;
+        }
         if (planHardIdx && planHardIdx.length > 1) {
             const ranges = new Map<string, ChapterRange[]>();
             bodySearchOpts.matchScope = 'chapter';
@@ -425,7 +432,7 @@ export class LibraryBodyContour {
         // Теперь: если bodySearchCacheEnabled=true и plugin.bodySearchCache существует —
         // используем searchInFiles (ускорение 5-10с → 0.1-0.3с).
         // Fallback на findRareTerms при: cache disabled, cache miss, error.
-        const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false; // [Ф1] типизировано
+        const useCache = opts.forceBodySearch !== true && this.host.plugin.settings?.bodySearchCacheEnabled !== false;
         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
         let bodyMatches: BodyMatch[] = [];
         if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {

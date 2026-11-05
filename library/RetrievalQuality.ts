@@ -36,6 +36,44 @@ export interface RetrievalQuality {
     evidence: string;
 }
 
+/** Keep each Markdown passage with only its real parent headings. */
+export function splitMarkdownSections(content: string): Array<{ headings: string[]; text: string }> {
+    const sections: Array<{ headings: string[]; text: string }> = [];
+    const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
+    let start = 0;
+    if (lines[0]?.trim() === '---') {
+        const end = lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
+        if (end > 0) start = end + 1;
+    }
+    const headings: Array<{ level: number; text: string }> = [];
+    let body: string[] = [];
+    let fence: { marker: string; length: number } | null = null;
+    const flush = () => {
+        const text = body.join('\n').trim();
+        if (text) sections.push({ headings: headings.map(h => h.text), text });
+        body = [];
+    };
+    for (let i = start; i < lines.length; i++) {
+        const line = lines[i];
+        const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (fenceMatch) {
+            const marker = fenceMatch[1][0];
+            if (!fence) fence = { marker, length: fenceMatch[1].length };
+            else if (marker === fence.marker && fenceMatch[1].length >= fence.length && !fenceMatch[2].trim()) fence = null;
+            continue;
+        }
+        if (fence) continue;
+        const heading = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
+        if (!heading) { body.push(line); continue; }
+        flush();
+        const level = heading[1].length;
+        while (headings.length && headings[headings.length - 1].level >= level) headings.pop();
+        headings.push({ level, text: heading[2].replace(/[ \t]+#+[ \t]*$/, '').trim() });
+    }
+    flush();
+    return sections;
+}
+
 /** A requirement survives parsing even if it has no dictionary entry. */
 export function searchRequirements(concepts: readonly Concept[], qs?: Partial<QueryState>): SearchRequirement[] {
     const plan = qs?.plan;
@@ -291,6 +329,29 @@ function isOutlineOnly(text: string): boolean {
     return links >= 3 && links / lines.length >= 0.6;
 }
 
+/** A whole note can be supplied as context without joining unrelated sections as proof. */
+function assessOutlineNote(path: string, text: string, requirements: readonly SearchRequirement[], query: string):
+    { quality: RetrievalQuality; heading?: string } {
+    let best: { quality: RetrievalQuality; heading?: string } | undefined;
+    for (const section of splitMarkdownSections(text)) {
+        // Ignore link-only outline rows, but keep explanatory paragraphs in
+        // the same section even if most of its lines are PDF links.
+        const content = section.text.split('\n').filter(line => {
+            if (!line.trim()) return true;
+            const prose = line.replace(/^\s*>\s*\[![^\]]+\][+-]?\s*/i, '')
+                .replace(/\[\[[^\]]+\]\]/g, ' ').replace(/https?:\/\/\S+/g, ' ')
+                .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+            return prose.length >= 3;
+        }).join('\n').trim();
+        if (!content) continue;
+        const heading = section.headings.length ? section.headings.join(' > ') : path.split('/').pop()?.replace(/\.md$/i, '') ?? '';
+        const quality = assessRetrieval(heading, content, requirements, query);
+        if (!best || qualityRank(quality) > qualityRank(best.quality)) best = { quality, heading };
+    }
+    return best ?? { quality: { ...assessRetrieval('', '', requirements, query),
+        status: 'unverified', reason: 'outline-only', evidence: '' } };
+}
+
 /** Apply the same final gate to ordinary, body, deep and terminal output. */
 export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>, opts: { allowPartialHit?: boolean } = {}): LibraryBundle {
     const requirements = concepts.length ? searchRequirements(concepts, qs) : bundle.cursor?.searchRequirements ?? [];
@@ -308,8 +369,14 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
         // ancestors are not evidence for each paragraph.
         const localHeading = hit.source === 'section' && hit.markdownSectionVerified && hit.headingChain?.length
             ? [...hit.headingChain, hit.heading].join('\n') : hit.heading;
-        hit.retrievalQuality = assessRetrieval(localHeading, hit.text, scoped, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
-        if (hit.source === 'section' && isOutlineOnly(hit.text)) {
+        if (hit.outlineNoteFallback) {
+            const checked = assessOutlineNote(hit.filePath, hit.text, scoped, query);
+            hit.retrievalQuality = checked.quality;
+            hit.outlineEvidenceHeading = checked.heading;
+        } else {
+            hit.retrievalQuality = assessRetrieval(localHeading, hit.text, scoped, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+        }
+        if (!hit.outlineNoteFallback && hit.source === 'section' && isOutlineOnly(hit.text)) {
             hit.retrievalQuality = { ...hit.retrievalQuality, status: 'unverified', reason: 'outline-only', evidence: '' };
         }
         if (hit.retrievalQuality.status === 'direct') return true;

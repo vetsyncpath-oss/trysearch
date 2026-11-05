@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, type RetrievalQuality } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, splitMarkdownSections, type RetrievalQuality } from './RetrievalQuality';
 import { librarySourceFiles } from './LibrarySearchScope';
 // ============================================================================
 //  LibraryObsidianFallback.ts — [Э3.3 / модуль 14 карты §5.1] Аварийный
@@ -287,40 +287,7 @@ export class LibraryObsidianFallback {
                 // an unrelated sibling heading. Keep only the actual ancestors
                 // of each section; do not treat headings inside fenced code or
                 // YAML frontmatter as document structure.
-                const sections: Array<{ headings: string[]; text: string }> = [];
-                const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
-                let start = 0;
-                if (lines[0]?.trim() === '---') {
-                    const end = lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
-                    if (end > 0) start = end + 1;
-                }
-                const headingStack: Array<{ level: number; text: string }> = [];
-                let body: string[] = [];
-                let fence: { marker: string; length: number } | null = null;
-                const flush = () => {
-                    const text = body.join('\n').trim();
-                    if (text) sections.push({ headings: headingStack.map(h => h.text), text });
-                    body = [];
-                };
-                for (let i = start; i < lines.length; i++) {
-                    const line = lines[i];
-                    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-                    if (fenceMatch) {
-                        const marker = fenceMatch[1][0];
-                        if (!fence) fence = { marker, length: fenceMatch[1].length };
-                        else if (marker === fence.marker && fenceMatch[1].length >= fence.length
-                            && !fenceMatch[2].trim()) fence = null;
-                        continue;
-                    }
-                    if (fence) continue;
-                    const heading = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
-                    if (!heading) { body.push(line); continue; }
-                    flush();
-                    const level = heading[1].length;
-                    while (headingStack.length && headingStack[headingStack.length - 1].level >= level) headingStack.pop();
-                    headingStack.push({ level, text: heading[2].replace(/[ \t]+#+[ \t]*$/, '').trim() });
-                }
-                flush();
+                const sections = splitMarkdownSections(content);
 
                 for (const section of sections) {
                     qs?.execution?.check();
