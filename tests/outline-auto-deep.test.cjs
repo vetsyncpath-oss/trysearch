@@ -63,31 +63,19 @@ function gatherFixture(result){
  return p;
 }
 const chapter=(path)=>({note:null,source:'library',hits:[{filePath:path,heading:'Уремия',text:'Уремия',retrievalQuality:{status:'direct'}}],cursor:{shelf:[{heading:'Уремия'}],currentIndex:0}});
-test('no shelf launches one full body pass for the original query and returns its chapter shelf',async()=>{
- const original=empty(),p=gatherFixture(original);let calls=0;
- p.extendedPass.runBodyFallback=async(cs,opts,b,tokens,reason,qs)=>{
-  calls++;assert.equal(opts.forceBodySearch,true);assert.equal(opts.forceLibraryMode,false);
-  assert.deepEqual(cs.map(x=>x.source),['уремия']);assert.deepEqual(tokens,['уремия']);
-  assert.equal(reason,'automatic-empty-shelf');assert.equal(b.hits.length,0);assert.ok(qs.execution);
-  return chapter('complete');
- };
- const result=await p.gather('уремия');assert.equal(calls,1);assert.equal(result.hits[0].filePath,'complete');
+test('an empty chapter search does not start a second forced full-body pass',async()=>{
+ const p=gatherFixture(empty());let forced=0;
+ p.extendedPass.runBodyFallback=async()=>{forced++;return chapter('unexpected');};
+ const result=await p.gather('уремия');assert.equal(forced,0);assert.equal(result.hits.length,0);
 });
 
-test('existing chapter shelf, continuation, explicit force and library-only mode do not repeat full search',async()=>{
- for(const [result,opts] of [[chapter('existing'),{}],[empty(),{cursor:{}}],[empty(),{forceBodySearch:true}],[empty(),{forceLibraryMode:true}]]){
-  const p=gatherFixture(result);p.extendedPass.runBodyFallback=()=>assert.fail('unexpected retry');
-  await p.gather('уремия',opts);
- }
-});
-
-test('a failed automatic pass preserves the original direct note answer',async()=>{
+test('an existing answer is preserved without an automatic full-body retry',async()=>{
  const original={note:null,source:'library',hits:[{filePath:'note.md',heading:'Уремия',text:'Уремия',retrievalQuality:{status:'direct'}}]};
- const p=gatherFixture(original);p.extendedPass.runBodyFallback=async()=>{throw Error('unavailable')};
+ const p=gatherFixture(original);p.extendedPass.runBodyFallback=()=>assert.fail('unexpected full-body retry');
  const result=await p.gather('уремия');assert.equal(result.hits[0].filePath,'note.md');
 });
 
-test('full linear search ignores indexed shortcuts and examines matches after the normal 48-file budget',async()=>{
+test('explicit full linear search ignores indexed shortcuts and examines matches beyond a bounded budget',async()=>{
  const chapterFns=load('library/ChapterSearch');let scanned=0,cap;
  const C=methodClass('library/BodySearch.ts','TranslationIndex',['findRareTerms','scoreMatch','scoreFilesFromTermsCache','hashConcepts'],
   {...u,...score,...chapterFns,DebugLogger,pickLinearSource:()=> 'L0',LINEAR_L1_MAX_FILES_DEFAULT:48});
@@ -159,14 +147,6 @@ test('whole-chapter summary falls back to the selected note when PDF resources a
  p.host={bodyContour:body,chapterCacheGeneration:0};p.recomputeChapterRange=async()=>null;p.summaryResolveResources=async()=>null;
  const cursor={shelf:[entry],currentIndex:0,outlinePath:entry.outlinePath,heading:entry.heading,bookName:entry.bookName,rawCite:'[[Book.pdf#page=12]]'};
  const result=await p.gatherChapterSummary(cursor);assert.equal(result.hits[0].text,text);assert.equal(result.cursor.rawCite,'[[Library/outline.md]]');
-});
-
-test('cancelling the automatic pass cancels the request instead of returning an empty answer',async()=>{
- const p=gatherFixture(empty()),controller=new AbortController();let started;
- const entered=new Promise(resolve=>{started=resolve;});
- p.extendedPass.runBodyFallback=async()=>{started();return new Promise(()=>{});};
- const pending=p.gather('уремия',{signal:controller.signal});await entered;controller.abort();
- await assert.rejects(pending,error=>error?.code==='SEARCH_CANCELLED');
 });
 
 test('link-heavy outline retains a real explanatory paragraph without accepting link-only notes',async()=>{

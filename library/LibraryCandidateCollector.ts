@@ -423,6 +423,16 @@ export class LibraryCandidateCollector {
 
         // Sub-step 2: coverage-фильтр.
         const filtered = this.collectCoverageFilter(candidates, concepts, forceLibraryMode, qs, tr);
+        // Keep real, lower-scored sources as shelf-only alternatives even if
+        // the answer-quality filter rejects them. They are never primary hits.
+        const vault = this.host.app?.vault;
+        const reserve = candidates.filter(c => {
+            if (!Number.isFinite(c.score) || c.score <= 0 || !c.filePath || !c.heading) return false;
+            if (typeof vault?.getAbstractFileByPath !== 'function') return true;
+            try { return vault.getAbstractFileByPath(c.filePath) instanceof TFile; } catch { return false; }
+        })
+            .slice().sort((a, b) => b.score - a.score);
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...(qs.shelfCandidates ?? []), ...filtered, ...reserve]).slice(0, 96);
         // Отбраковки S2: coverage-фильтр (посылки/kept/dropped).
         tr?.funnel({ coverageKept: filtered.length, coverageDropped: candidates.length - filtered.length });
 
@@ -2551,6 +2561,12 @@ export class LibraryCandidateCollector {
         qs: QueryState, // состояние запроса (настройки, трейс)
     ): Promise<{ candidates: Candidate[]; fallbackBundle: LibraryBundle | null }> {
         qs.execution?.check();
+        const sourceExists = (c: Candidate): boolean => {
+            if (!c.filePath || !c.heading) return false;
+            const vault = this.host.app?.vault;
+            if (typeof vault?.getAbstractFileByPath !== 'function') return true;
+            try { return vault.getAbstractFileByPath(c.filePath) instanceof TFile; } catch { return false; }
+        };
         // В force library mode НЕ уходим в body fallback: пользователь явно
         // запросил режим библиотеки — используем существующих кандидатов, даже
         // если это только body-мэтчи или 0 heading-мэтчей. Body fallback
@@ -2632,7 +2648,7 @@ export class LibraryCandidateCollector {
         }
         if (!supportedResultCount(candidates)) await verifyCandidatePages(this.host, candidates, concepts, qs);
         // Capture alternatives before fallback can replace or return the primary pool.
-        qs.shelfCandidates = candidates.slice(0, 48);
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...candidates, ...(qs.shelfCandidates ?? [])].filter(sourceExists)).slice(0, 96);
         const supportedCount = supportedResultCount(candidates);
         DebugLogger.lib?.info?.('query requirement gate', {
             candidates: candidates.length, supported: supportedCount,
@@ -2748,7 +2764,7 @@ export class LibraryCandidateCollector {
                 reason: 'unverified-source',
             });
         }
-        qs.shelfCandidates = dedupCandidatesByShelfKey([...(qs.shelfCandidates ?? []), ...candidates]).slice(0, 48);
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...(qs.shelfCandidates ?? []), ...candidates].filter(sourceExists)).slice(0, 96);
         return { candidates, fallbackBundle: null };
     }
 

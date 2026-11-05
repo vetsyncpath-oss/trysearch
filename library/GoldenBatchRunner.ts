@@ -77,15 +77,18 @@ export function goldenQualityChecks(bundle: any): any {
     const hits = bundle?.hits ?? [], shelf = bundle?.cursor?.shelf ?? [];
     const key = (path: string, heading: string) => `${path}::${heading}`;
     const shelfKeys = new Set(shelf.map((e: any) => key(e.outlinePath, e.heading)));
-    const verified = new Set(shelf.filter((e: any) => e.retrievalQuality?.status === 'direct')
+    const verified = new Set(shelf.filter((e: any) => !e.isWeakAlternative && !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
         .map((e: any) => key(e.outlinePath, e.heading)));
-    const partial = new Set(shelf.filter((e: any) => e.retrievalQuality?.status === 'partial')
+    const partial = new Set(shelf.filter((e: any) => !e.isWeakAlternative && !e.needsSourceCheck && e.retrievalQuality?.status === 'partial')
+        .map((e: any) => key(e.outlinePath, e.heading)));
+    const weak = new Set(shelf.filter((e: any) => e.isWeakAlternative || e.needsSourceCheck
+        || !['direct', 'partial'].includes(e.retrievalQuality?.status))
         .map((e: any) => key(e.outlinePath, e.heading)));
     return {
         relevance: 'unjudged', targetAlternatives: 5, hits: hits.length, shelf: shelf.length,
         verifiedSwitchable: verified.size, verifiedBelowTarget: verified.size < 5,
-        belowTarget: verified.size + partial.size < 5,
-        partialSwitchable: partial.size, candidateShortfall: Math.max(0, 5 - verified.size - partial.size),
+        belowTarget: shelfKeys.size < 5,
+        partialSwitchable: partial.size, weakSwitchable: weak.size, candidateShortfall: Math.max(0, 5 - shelfKeys.size),
         firstHeading: hits[0]?.heading ?? null,
         deliveredMissingFromShelf: hits.filter((h: any) => !shelfKeys.has(key(h.filePath, h.heading)))
             .map((h: any) => ({ filePath: h.filePath, heading: h.heading })),
@@ -178,6 +181,7 @@ export async function runGoldenBatch(plugin: NoteAIAssistantPlugin, runs = 1, mo
                 const quality = goldenQualityChecks(bundle);
                 if (quality.belowTarget) warnings.push('fewer-than-five-shelf-candidates');
                 if (quality.verifiedBelowTarget) warnings.push('fewer-than-five-verified-shelf-candidates');
+                if (!bundle?.hits?.length && bundle?.cursor?.shelfOnly) warnings.push('no-verified-answer');
                 if (quality.deliveredMissingFromShelf.length) warnings.push('delivered-results-missing-from-shelf');
                 const status = error ? 'error' : !bundle?.hits?.length && !bundle?.cursor?.shelf?.length ? 'empty' : 'ok';
                 await write(file, {

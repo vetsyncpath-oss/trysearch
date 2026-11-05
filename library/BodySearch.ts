@@ -249,7 +249,7 @@ interface ParsedFile {
 
 /** [KS-3 / §5.3] Дефолтный кап L1 (ленивая доборка словаря по кандидатным
  *  книгам: «точечно, ≤ maxFilesToScan книг»; до фикса — весь корпус). */
-export const LINEAR_L1_MAX_FILES_DEFAULT = 48;
+export const LINEAR_L1_MAX_FILES_DEFAULT = 96;
 
 /**
  * [KS-3 / Спринт 1 §5.3] Чистая функция выбора источника Фазы 1 линейного
@@ -859,9 +859,9 @@ export class TranslationIndex {
                 return { p, s };
             })
             .sort((a, b) => b.s - a.s)
-            // [KS-3] кап = maxFiles вызывателя (default 48, §5.3; явный
+            // [KS-3] кап = maxFiles вызывателя (default 96; явный
             // больший safety-valve вызывателя уважается; Infinity —
-            // нормализуем к 48: «точечно» — суть L1).
+            // нормализуем к стандартному лимиту L1).
             .slice(0, Math.max(1, Number.isFinite(maxFiles) ? maxFiles : LINEAR_L1_MAX_FILES_DEFAULT));
 
         if (scored.length === 0) return;
@@ -1021,7 +1021,7 @@ export class TranslationIndex {
         // ── [KS-3 / §5.3] Диспетчеризация Фазы 1: L0 / L1 ───────────────
         // L0: postings-листы termPages кеша v6 (без чтения файлов, без
         // ensureFileTermsBuilt). L1: ленивая доборка fileTerms по
-        // кандидатным книгам (ранжирование по именам, кап 48).
+        // кандидатным книгам (ранжирование по именам, стандартный кап 96).
         // Комбинированный кандидат-набор (риск §5.3-а): концепты, не
         // найденные в L0 (не-словарные/редкие формы), добираются через L1.
         const bodySearchCache = this.getBodySearchCache();

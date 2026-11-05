@@ -32,9 +32,10 @@ export function inspectSearchEvidence(
 }
 
 /** Count independently supported topics, not normalized scores or incidental mentions. */
-export function supportedResultCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string; current?: () => boolean }; retrievalQuality?: import('./RetrievalQuality').RetrievalQuality; filePath?: string; outlinePath?: string; heading?: string }[]): number {
+export function supportedResultCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string; current?: () => boolean }; retrievalQuality?: import('./RetrievalQuality').RetrievalQuality; isWeakAlternative?: boolean; needsSourceCheck?: boolean; filePath?: string; outlinePath?: string; heading?: string }[]): number {
     const seen = new Set<string>();
     return entries.filter(e => {
+        if (e.isWeakAlternative || e.needsSourceCheck) return false;
         if (e.retrievalQuality && e.retrievalQuality.status !== 'direct') return false;
         const supported = e.retrievalQuality?.status === 'direct' || (e.parentCandidate === true
             ? e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() !== false

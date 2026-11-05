@@ -139,6 +139,8 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    /** Candidate shelf is available but no source has been opened yet. */
+    shelfOnly?: boolean;
     comparisonParticipants?: [string, string];
     searchRequirements?: import('./RetrievalQuality').SearchRequirement[];
     originalQuery?: string;
@@ -332,6 +334,10 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    /** A fallback candidate shown only to fill a small shelf. */
+    isWeakAlternative?: boolean;
+    /** Candidate was not yet checked against the actual source. */
+    needsSourceCheck?: boolean;
     markdownSectionVerified?: boolean;
     /** Participants that this particular comparison source must support. */
     comparisonParticipants?: string[];

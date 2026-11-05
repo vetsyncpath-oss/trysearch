@@ -276,8 +276,7 @@ export function isShelfAlternative(q: RetrievalQuality | undefined, requirements
         : q.matched.length >= Math.ceil(required.length / 2);
 }
 
-/** Keep direct sources first, then bounded subject-backed alternatives.
- * Five is a minimum goal, not a cap on useful partial chapters. No I/O. */
+/** Keep supported sources first; use real weaker candidates to fill up to five. */
 export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], capacity = 24): ShelfEntry[] {
     const seen = new Set<string>();
     const distinct = entries.filter(e => {
@@ -285,14 +284,31 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         if (seen.has(key)) return false;
         seen.add(key); return true;
     });
-    const direct = distinct.filter(e => e.retrievalQuality?.status === 'direct')
+    const direct = distinct.filter(e => !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
         .sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
-    const partial = distinct.filter(e => isShelfAlternative(e.retrievalQuality, requirements))
+    const partial = distinct.filter(e => !e.needsSourceCheck && isShelfAlternative(e.retrievalQuality, requirements))
         .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
             || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0) || b.score - a.score)
         .slice(0, Math.max(0, capacity - direct.length));
-    for (const e of partial) e.isTopMatch = false;
-    return [...direct, ...partial];
+    // A subject-backed title remains useful beyond five even when its source
+    // text has not been checked yet; display that uncertainty explicitly.
+    const uncheckedTopic = distinct.filter(e => e.needsSourceCheck
+        && (e.retrievalQuality?.status === 'direct' || isShelfAlternative(e.retrievalQuality, requirements)))
+        .sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality)
+            || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+    const accepted = new Set([...direct, ...partial, ...uncheckedTopic]);
+    const conflict = (e: ShelfEntry) => e.retrievalQuality?.reason === 'species-conflict'
+        || e.retrievalQuality?.reason === 'opposite-direction' || e.retrievalQuality?.status === 'incidental';
+    const weak = distinct.filter(e => !accepted.has(e) && !!e.outlinePath?.trim() && !!e.heading?.trim())
+        .sort((a, b) => Number(conflict(a)) - Number(conflict(b))
+            || (b.retrievalQuality?.matched?.length ?? 0) - (a.retrievalQuality?.matched?.length ?? 0)
+            || (b.retrievalQuality?.weak?.length ?? 0) - (a.retrievalQuality?.weak?.length ?? 0)
+            || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0))
+        .slice(0, Math.max(0, Math.min(5, capacity) - direct.length - partial.length - uncheckedTopic.length));
+    for (const e of direct) e.isWeakAlternative = false;
+    for (const e of partial) { e.isWeakAlternative = false; e.isTopMatch = false; }
+    for (const e of [...uncheckedTopic, ...weak]) { e.isWeakAlternative = true; e.isTopMatch = false; }
+    return [...direct, ...partial, ...uncheckedTopic, ...weak].slice(0, capacity);
 }
 
 export function freshSearchBundle(bundle: LibraryBundle): LibraryBundle {
@@ -353,7 +369,11 @@ function assessOutlineNote(path: string, text: string, requirements: readonly Se
 }
 
 /** Apply the same final gate to ordinary, body, deep and terminal output. */
-export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>, opts: { allowPartialHit?: boolean } = {}): LibraryBundle {
+export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>, opts: {
+    allowPartialHit?: boolean;
+    /** Only a manually selected weak source may be opened without a full match. */
+    allowWeakHitFor?: { path: string; heading: string };
+} = {}): LibraryBundle {
     const requirements = concepts.length ? searchRequirements(concepts, qs) : bundle.cursor?.searchRequirements ?? [];
     if (!requirements.length) return bundle;
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
@@ -381,6 +401,8 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
         }
         if (hit.retrievalQuality.status === 'direct') return true;
         if (opts.allowPartialHit && isShelfAlternative(hit.retrievalQuality, requirements)) return true;
+        if (opts.allowWeakHitFor && hit.text?.trim()
+            && resultKey(hit.filePath, hit.heading) === resultKey(opts.allowWeakHitFor.path, opts.allowWeakHitFor.heading)) return true;
         rejected.push({ key: resultKey(hit.filePath, hit.heading), heading: hit.heading, ...hit.retrievalQuality });
         return false;
     });
@@ -393,9 +415,11 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
         const current = bundle.cursor.shelf[bundle.cursor.currentIndex];
         for (const entry of bundle.cursor.shelf) {
             const delivered = bundle.hits.find(h => resultKey(h.filePath, h.heading) === resultKey(entry.outlinePath, entry.heading));
+            if (delivered) entry.needsSourceCheck = false;
             const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n')
                 || (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
                 || entry.retrievalQuality?.evidence || entry.matchExcerpt || '';
+            if (!delivered && !support.trim()) entry.needsSourceCheck = true;
             const participants = delivered?.comparisonParticipants ?? entry.comparisonParticipants ?? (pair?.length ? bundle.hits[0]?.comparisonParticipants : undefined);
             if (participants) entry.comparisonParticipants = [...participants];
             const scoped = comparisonRequirements(requirements, pair, participants);
@@ -407,10 +431,20 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
         // Explicit navigation may target a partial source beyond the refill cap.
         if (opts.allowPartialHit && current && isShelfAlternative(current.retrievalQuality, requirements)
             && !bundle.cursor.shelf.includes(current)) bundle.cursor.shelf.push(current);
+        if (opts.allowWeakHitFor && current && !bundle.cursor.shelf.includes(current)
+            && resultKey(current.outlinePath, current.heading) === resultKey(opts.allowWeakHitFor.path, opts.allowWeakHitFor.heading))
+            bundle.cursor.shelf.push(current);
         const index = current ? bundle.cursor.shelf.indexOf(current) : -1;
         // Never silently point a cursor at a different chapter's text.
         if (index >= 0 && (current?.retrievalQuality?.status === 'direct' || opts.allowPartialHit
-            || (!bundle.hits.length && isShelfAlternative(current?.retrievalQuality, requirements)))) bundle.cursor.currentIndex = index;
+            || !!opts.allowWeakHitFor || (!bundle.hits.length && isShelfAlternative(current?.retrievalQuality, requirements)))) {
+            bundle.cursor.currentIndex = index;
+            if (bundle.hits.length) bundle.cursor.shelfOnly = false;
+        }
+        else if (!bundle.hits.length && bundle.cursor.shelf.length) {
+            bundle.cursor.currentIndex = -1;
+            bundle.cursor.shelfOnly = true;
+        }
         else delete bundle.cursor;
     }
     bundle.source = bundle.hits.length ? 'library' : 'none';
@@ -420,11 +454,12 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
     return bundle;
 }
 
-/** Ordinary results use the same outline-switch route as deep results. Only
- * resolved fragments enter this shelf; unknown PDF ranges are not invented. */
+/** Build a switchable shelf for resolved PDF or Markdown hits. */
 export function ensureHitShelf(bundle: LibraryBundle): void {
-    if (!bundle.hits.length || bundle.cursor || !bundle.hits[0].pdfPage) return;
+    if (!bundle.hits.length || bundle.cursor) return;
     const first = bundle.hits[0];
+    const isNote = !first.pdfPage && first.source === 'section' && !!first.filePath;
+    if (!first.pdfPage && !isNote) return;
     const shelf = bundle.hits.map(h => ({
         outlinePath: h.filePath, bookName: h.noteName, heading: h.heading, headingChain: h.headingChain,
         pdfLinktext: h.pdfName, page: h.pdfPage, rawCite: h.rawCite,
@@ -437,11 +472,11 @@ export function ensureHitShelf(bundle: LibraryBundle): void {
     bundle.cursor = {
         cursorId: `resolved-${Date.now()}-${++resolvedSequence}`, cursorVersion: LIBRARY_CURSOR_VERSION,
         outlinePath: first.filePath, pdfLinktext: first.pdfName ?? '', pdfPath: first.pdfName ?? '',
-        chapterFrom: first.pdfPage!, chapterTo: first.pdfPage!,
-        availablePages: [first.pdfPage!], currentPage: first.pdfPage!,
-        rawCite: first.rawCite ?? '', heading: first.heading, bookName: first.noteName,
-        shelf, currentIndex: 0, kind: 'book', hasMoreInBook: false,
-        searchPath: 'library', resolvedHitShelf: true,
+        chapterFrom: first.pdfPage ?? 0, chapterTo: first.pdfPage ?? 0,
+        availablePages: [first.pdfPage ?? 0], currentPage: first.pdfPage ?? 0,
+        rawCite: first.rawCite ?? (isNote ? `[[${first.filePath}]]` : ''), heading: first.heading, bookName: first.noteName,
+        shelf, currentIndex: 0, kind: isNote ? 'article' : 'book', hasMoreInBook: false,
+        isObsidianSearch: isNote, searchPath: isNote ? 'obsidian' : 'library', resolvedHitShelf: !isNote,
         comparisonParticipants: bundle.comparisonParticipants,
     };
 }
@@ -482,27 +517,53 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
         }
     }
     ensureHitShelf(bundle);
+    const requirements = concepts.length ? searchRequirements(concepts, qs) : bundle.cursor?.searchRequirements ?? [];
+    const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
+    const candidateEntries: ShelfEntry[] = (qs.shelfCandidates ?? [])
+        .filter(c => !!c.filePath?.trim() && !!c.heading?.trim())
+        .map(c => {
+            const bodyProof = c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false
+                ? c.originalBodyEvidence : undefined;
+            const pageProof = c.resolvedPageProof?.current?.() === true ? c.resolvedPageProof : undefined;
+            const support = bodyProof?.pages.map(p => p.snippet).join('\n\n') || pageProof?.text || c.sectionText || '';
+            return {
+                outlinePath: c.filePath, bookName: c.noteName || c.filePath, heading: c.heading, headingRaw: c.headingRaw,
+                headingChain: c.headingChain, score: Number.isFinite(c.score) ? c.score : 0, kind: c.kind,
+                retrievalQuality: c.retrievalQuality ?? assessRetrieval(c.heading, support, requirements, query),
+                originalBodyEvidence: bodyProof, queryEvidence: c.queryEvidence,
+                pdfLinktext: pageProof?.pdfPath, page: pageProof?.page,
+                rawCite: pageProof ? `[[${pageProof.pdfPath}#page=${pageProof.page}]]` : undefined,
+                needsSourceCheck: !bodyProof && !pageProof,
+                matchExcerpt: support || undefined,
+            };
+        });
+    // An unverified candidate list can still be useful when there is no answer.
+    // It carries no source text and has no current chapter until the user opens one.
+    if (!bundle.cursor && !bundle.hits.length && candidateEntries.length) {
+        const shelf = selectShelfEntries(candidateEntries, requirements);
+        if (shelf.length) bundle.cursor = {
+            cursorId: `candidates-${Date.now()}-${++resolvedSequence}`, cursorVersion: LIBRARY_CURSOR_VERSION,
+            outlinePath: '', pdfLinktext: '', pdfPath: '', chapterFrom: 0, chapterTo: 0,
+            availablePages: [], currentPage: 0, rawCite: '', heading: '', bookName: '',
+            shelf, currentIndex: -1, kind: 'book', shelfOnly: true, hasMoreInBook: false,
+            searchPath: 'library', searchRequirements: requirements, originalQuery: query,
+        };
+    }
     if (bundle.cursor) {
         const keys = new Set(bundle.cursor.shelf.map(e => resultKey(e.outlinePath, e.heading)));
-        const requirements = searchRequirements(concepts, qs);
-        const additions = [...(extra?.cursor?.shelf ?? []), ...bundle.hits.map(h => ({
+        const additions: ShelfEntry[] = [...(extra?.cursor?.shelf ?? []), ...bundle.hits.map(h => ({
             outlinePath: h.filePath, bookName: h.noteName, heading: h.heading, headingChain: h.headingChain,
             pdfLinktext: h.pdfName, page: h.pdfPage, rawCite: h.rawCite, score: h.retrievalScore ?? 0,
             retrievalQuality: h.retrievalQuality, queryEvidence: 'topic' as const,
             comparisonParticipants: h.comparisonParticipants,
             markdownSectionVerified: h.markdownSectionVerified,
             matchExcerpt: h.retrievalQuality?.evidence,
-        })), ...(qs.shelfCandidates ?? []).filter(c => c.originalBodyEvidence?.current?.() !== false).map(c => ({
-            outlinePath: c.filePath, bookName: c.noteName, heading: c.heading, headingRaw: c.headingRaw,
-            headingChain: c.headingChain, score: c.score, kind: c.kind,
-            retrievalQuality: c.retrievalQuality, originalBodyEvidence: c.originalBodyEvidence,
-            queryEvidence: c.queryEvidence, matchExcerpt: c.retrievalQuality?.evidence,
-        }))];
-        additions.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+        })), ...candidateEntries];
+        additions.sort((a, b) => Number(!!a.needsSourceCheck) - Number(!!b.needsSourceCheck)
+            || qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
         for (const entry of additions) {
             const key = resultKey(entry.outlinePath, entry.heading);
-            if ((entry.retrievalQuality?.status !== 'direct' && !isShelfAlternative(entry.retrievalQuality, requirements))
-                || keys.has(key) || bundle.cursor.shelf.length >= 24) continue;
+            if (!entry.outlinePath?.trim() || !entry.heading?.trim() || keys.has(key)) continue;
             keys.add(key); bundle.cursor.shelf.push(entry);
         }
         const current = bundle.cursor.shelf[bundle.cursor.currentIndex];

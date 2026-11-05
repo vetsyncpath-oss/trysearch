@@ -32,10 +32,10 @@ test('explicit shelf navigation can open a partial source; automatic answer vali
  const opened=q.validateSearchBundle(make(),[],{},{allowPartialHit:true});
  assert.equal(opened.hits.length,1);assert.equal(opened.hits[0].retrievalQuality.status,'partial');
 });
-test('shelf does not invent alternatives from noise, conflicts, or duplicate sources',()=>{
+test('weak alternatives fill a short shelf without duplicating sources or being labelled as verified',()=>{
  const conflict={...entry('Vomiting'),retrievalQuality:{...entry('Vomiting').retrievalQuality,reason:'species-conflict'}};
  const result=q.selectShelfEntries([entry('Chronic vomiting'),entry('Vomiting'),entry('Vomiting'),entry('Surgery'),conflict],req);
- assert.equal(result.length,2);
+ assert.equal(result.length,3);assert.equal(result[2].heading,'Surgery');assert.equal(result[2].isWeakAlternative,true);
 });
 test('partial current cursor cannot remain attached to a different direct answer',()=>{
  const b={note:null,hits:[{...hit}],source:'library',cursor:{searchRequirements:req,shelf:[entry('Vomiting','other'),entry(hit.heading,'primary')],currentIndex:0}};

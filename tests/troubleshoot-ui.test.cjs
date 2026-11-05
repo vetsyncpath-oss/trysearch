@@ -9,6 +9,7 @@ class Element {
   createSpan(opts = {}) { return this.createDiv(opts); }
   createEl(_tag, opts = {}) { return this.createDiv(opts); }
   addEventListener(name, cb) { this.listeners[name] = cb; }
+  setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
   querySelector(selector) {
     const cls = selector.startsWith('.') ? selector.slice(1) : '';
     for (const child of this.children) {
@@ -96,4 +97,29 @@ test('direct open uses the outline as source and observes async rejection', asyn
   try { await ui.openShelfEntryDirect({ heading: 'Chapter', pdfLinktext: 'Book.pdf', outlinePath: 'folder/outline.md' }); }
   finally { console.warn = oldWarn; }
   assert.match(notices.at(-1), /Не удалось открыть книгу/);
+});
+
+test('candidate-only shelf shows an honest source label and opens the shelf', () => {
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderLibraryFooter']);
+  const ui = new C(), root = new Element(), footer = { cursor: { shelfOnly: true }, shelfSize: 5 };
+  let opened = false; ui.toggleBooksDropdown = () => { opened = true; };
+  ui.makeLabeledButton = () => new Element(); ui.view = {};
+  ui.renderLibraryFooter(root, footer, 'msg');
+  assert.equal(root.querySelector('.ai-lib-source-label').text, 'Нет проверенного ответа');
+  assert.equal(root.querySelector('.ai-lib-source-link'), null);
+  root.querySelector('.ai-lib-pill-btn').onclick({ stopPropagation() {} });
+  assert.equal(opened, true);
+});
+
+test('weak shelf entries visibly identify conflicts and remain manually openable', () => {
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null });
+  const ui = new C(), root = new Element(), dropdown = new Element(), entry = {
+    heading: 'Другая глава', outlinePath: 'book.md', score: 1,
+    isWeakAlternative: true, retrievalQuality: { status: 'partial', reason: 'species-conflict', missing: [] },
+  };
+  let opened = false; ui.switchShelfEntry = () => { opened = true; }; ui.view = {};
+  ui.renderShelfEntry(root, entry, 0, { shelfCurrentIndex: -1, cursor: {} }, 'msg', dropdown, new Element());
+  assert.match(root.querySelector('.ai-lib-shelf-entry-partial').text, /Слабый кандидат/);
+  const item = root.querySelector('.ai-lib-shelf-entry'); assert.match(item.attributes.title, /другой вид/);
+  item.onclick({ preventDefault() {}, stopImmediatePropagation() {} }); assert.equal(opened, true);
 });

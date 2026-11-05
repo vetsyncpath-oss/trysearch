@@ -391,7 +391,7 @@ export class LibraryBodyContour {
         };
         if (opts.forceBodySearch === true) {
             // The explicit/automatic full pass must not stop at the ordinary
-            // 48-file cold-cache budget or at exact-index candidate postings.
+            // default cold-cache budget or at exact-index candidate postings.
             bodySearchOpts.fullScan = true;
             bodySearchOpts.maxFilesToScan = Number.MAX_SAFE_INTEGER;
         }

@@ -140,6 +140,20 @@ export class LibraryUIController {
         const sourceLine = footerEl.createDiv({ cls: 'ai-lib-source' });
         sourceLine.createSpan({ cls: 'ai-lib-source-icon', text: '📖' });
 
+        if (footer.cursor?.shelfOnly) {
+            sourceLine.createSpan({ cls: 'ai-lib-source-label', text: 'Нет проверенного ответа' });
+            const actionbar = footerEl.createDiv({ cls: 'ai-lib-actionbar' });
+            const group = actionbar.createDiv({ cls: 'ai-lib-group cat-source' });
+            const button = group.createEl('button', { cls: 'ai-lib-pill-btn is-standalone',
+                attr: { title: `Кандидаты для проверки: ${footer.shelfSize}. Соответствие запросу может быть неполным.` } });
+            button.createSpan({ cls: 'pill-emoji', text: '📚' });
+            button.createSpan({ cls: 'pill-label', text: 'Полка' });
+            button.onclick = (e: MouseEvent) => { e.stopPropagation(); this.toggleBooksDropdown(footerEl, footer, msgId); };
+            this.makeLabeledButton(group, 'search', '', 'Полный глубокий поиск по переводам PDF; может занять продолжительное время.',
+                () => this.view.handleForceDeepSearch(msgId));
+            return;
+        }
+
         // [Q1 FIX] Source link tooltip with chapter range.
         const chapterRangeText = (footer.chapterFrom && footer.chapterTo && footer.chapterFrom !== footer.chapterTo)
             ? ` (глава ${footer.chapterFrom}-${footer.chapterTo})`
@@ -1728,7 +1742,12 @@ export class LibraryUIController {
         // какой секции находится глава, не раздувая tooltip.
         const preview = shelfPreview(entry, footer.cursor?.searchRequirements ?? []);
         const tooltipParts: string[] = [];
-        if (entry.retrievalQuality?.status === 'partial') {
+        if (entry.isWeakAlternative) {
+            const reason = entry.retrievalQuality?.reason;
+            tooltipParts.push(reason === 'species-conflict' ? 'Слабый кандидат: указан другой вид.'
+                : reason === 'opposite-direction' ? 'Слабый кандидат: направление показателя противоположно запросу.'
+                : 'Слабый кандидат: соответствие запросу не подтверждено.');
+        } else if (entry.retrievalQuality?.status === 'partial') {
             tooltipParts.push(`Частичное совпадение. Не подтверждены: ${entry.retrievalQuality.missing.join(', ')}`);
         }
 
@@ -1813,7 +1832,9 @@ export class LibraryUIController {
 
         // Heading с подсветкой matchedTerms (если есть) или searchQuery.
         const headingEl = item.createSpan({ cls: 'ai-lib-shelf-entry-heading' });
-        if (entry.retrievalQuality?.status === 'partial') {
+        if (entry.isWeakAlternative) {
+            item.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: ' · Слабый кандидат' });
+        } else if (entry.retrievalQuality?.status === 'partial') {
             item.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: ' · Частичное совпадение' });
         }
         if (entry.matchedTerms && Array.isArray(entry.matchedTerms) && entry.matchedTerms.length > 0) {

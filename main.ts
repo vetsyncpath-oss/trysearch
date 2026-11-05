@@ -321,7 +321,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                     ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
                     : 'Поиск по переводам охватил не все доступные файлы. Повторите поиск после завершения индексации.', 6000);
             }
-            if (bundle && bundle.source !== 'none') {
+            if (bundle && (bundle.source !== 'none' || (bundle.cursor?.shelfOnly && bundle.cursor.shelf.length > 0))) {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.
                 // [v8/FIX-B] User setting ВСЕГДА приоритетнее provider-эвристики.

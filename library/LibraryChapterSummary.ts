@@ -237,6 +237,16 @@ export class LibraryChapterSummary {
             totalChars += chapterText.length;
         }
 
+        // A manually selected weak candidate may be read for comparison,
+        // but its mere presence on the shelf does not verify its relevance.
+        for (const hit of bundle.hits) {
+            const entry = shelf.find(e => e.outlinePath === hit.filePath && e.heading === hit.heading);
+            if (entry?.isWeakAlternative) hit.retrievalQuality = {
+                status: 'unverified', matched: [], weak: [],
+                missing: cursor.searchRequirements?.map(r => r.source) ?? [],
+                topicAligned: false, reason: 'candidate-not-verified', evidence: '',
+            };
+        }
         if (bundle.hits.length > 0) bundle.source = 'library';
         bundle.cursor = { ...cursor, shelf };
         return bundle;
@@ -714,6 +724,12 @@ export class LibraryChapterSummary {
 
 
     asGroundingText(bundle: LibraryBundle, maxChars = this.host.DEFAULT_MAX_CHARS): string {
+        if (bundle?.cursor?.shelfOnly && !bundle.hits.length && bundle.cursor.shelf.length) {
+            const message = '[Подтверждённый фрагмент для ответа не загружен. На полке доступны кандидаты для ручной проверки.]';
+            const limit = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : message.length;
+            (bundle as any).__groundingTruncated = message.length > limit;
+            return message.slice(0, limit);
+        }
         if (!bundle || bundle.source === 'none' || bundle.hits.length === 0) return '';
 
         // [FIX P1-4 / OVERHAUL] Лимит — ДЕЙСТВИТЕЛЬНО жёсткий, для ВСЕХ бандлов.
@@ -761,8 +777,12 @@ export class LibraryChapterSummary {
             // Формат строки: «▸ Heading — [[cite]]:» — cite уже содержит
             // «стр. N», номер страницы не дублируется; tableTag — суффикс
             // heading'а.
-            const partial = h.retrievalQuality?.status === 'partial'
-                ? `Частично соответствующий источник. Не подтверждены условия: ${h.retrievalQuality.missing.join(', ')}.\n` : '';
+            const q = h.retrievalQuality;
+            const partial = q?.reason === 'species-conflict' ? 'Слабый источник: указан другой вид; не используйте его как подтверждение запроса.\n'
+                : q?.reason === 'opposite-direction' ? 'Слабый источник: направление показателя противоречит запросу.\n'
+                : q?.status === 'partial' ? `Частично соответствующий источник. Не подтверждены условия: ${q.missing.join(', ')}.\n`
+                : q?.status === 'incidental' ? 'Слабый источник: тема упомянута косвенно, её соответствие не подтверждено.\n'
+                : q?.status === 'unverified' ? 'Слабый источник: соответствие запросу не подтверждено; проверьте содержание самостоятельно.\n' : '';
             const missingAspects = h.retrievalQuality?.aspectMissing ?? [];
             const aspects = missingAspects.length
                 ? `Запрошенные аспекты не подтверждены в проверенном фрагменте: ${missingAspects.join(', ')}.\n` : '';
