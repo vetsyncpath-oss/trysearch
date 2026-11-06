@@ -944,7 +944,8 @@ export class TranslationIndex {
      */
     scheduleLinearWarmup(): void {
         if (this.warmupScheduled) return;
-        const mode = (this.plugin as any)?.settings?.bodyLinearWarmup;
+        const settings = (this.plugin as any)?.settings;
+        const mode = settings?.searchEngine?.bodyLinearWarmup ?? settings?.bodyLinearWarmup;
         if (mode !== 'idle') return;
         this.warmupScheduled = true;
         DebugLogger.lib?.info?.('[KS-3/L2] linear warm-up scheduled (idle)', {});

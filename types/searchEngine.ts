@@ -640,7 +640,7 @@ export function normalizeSearchEngineSettings(raw: unknown): SearchEngineSetting
     // оригинальным концептам) — владельцу не нужно переключать тумблер заново.
     // Не-boolean и false — alias не срабатывает (дефолт OFF); unknown-ключ
     // по-прежнему не копируется в результат (контракт normalize).
-    if (input.deferredExplosionRound2 === true) {
+    if (typeof input.deferredDomainRound2 !== 'boolean' && input.deferredExplosionRound2 === true) {
         result.deferredDomainRound2 = true;
     }
 
@@ -672,6 +672,16 @@ export function normalizeSearchEngineSettings(raw: unknown): SearchEngineSetting
     // сохранён — не-строка/иная строка не копируется).
     if (input.bodyReferencesPolicy === 'exclude' || input.bodyReferencesPolicy === 'badge') {
         result.bodyReferencesPolicy = input.bodyReferencesPolicy;
+    }
+    if (input.bodyLinearWarmup === 'off' || input.bodyLinearWarmup === 'idle') {
+        result.bodyLinearWarmup = input.bodyLinearWarmup;
+    }
+    if (input.inChapterClassWeights && typeof input.inChapterClassWeights === 'object'
+        && !Array.isArray(input.inChapterClassWeights)) {
+        const entries = Object.entries(input.inChapterClassWeights as Record<string, unknown>)
+            .filter(([key, value]) => /^[a-z][a-z0-9_]*$/i.test(key)
+                && typeof value === 'number' && Number.isFinite(value) && value >= 0);
+        if (entries.length) result.inChapterClassWeights = Object.fromEntries(entries) as Record<string, number>;
     }
 
     return result;

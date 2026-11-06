@@ -412,6 +412,7 @@ export function computeThematicBoostByKind(
     cfg: ThematicBoostConfig,
     matchKind: 'class' | 'domain' | 'both' | 'none',
 ): number {
+    if (!cfg.enabled) return 1.0;
     let boost =
         matchKind === 'both' ? (cfg.domainEnabled ? cfg.bothBoost : cfg.classBoost)
         : matchKind === 'domain' && cfg.domainEnabled ? cfg.domainBoost
