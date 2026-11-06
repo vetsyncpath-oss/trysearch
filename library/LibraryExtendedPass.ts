@@ -1876,6 +1876,74 @@ export class LibraryExtendedPass {
      * Запуск БЕЗ await: мутация полки происходит после возврата gather,
      * подписчики (ChatView) получают expansionReady по cursorId.
      */
+    /** Continue a verified body result without changing the delivered answer. */
+    public maybeLaunchDeferredBodySearch(qs: QueryState, bundle: LibraryBundle | null): void {
+        const task = qs.deferredBodySearch;
+        const cursor = bundle?.cursor;
+        if (!task || !bundle || !cursor || !Array.isArray(cursor.shelf) || qs.execution?.signal.aborted) return;
+        qs.deferredBodySearch = undefined;
+        const schedule = (attempt: number): void => {
+            scheduleSearchTask(qs.execution, () => {
+                if (bundle.cursor !== cursor) return;
+                if (this.llmBusy() && attempt < DEFERRED_PASS_IDLE_RETRY_CAP) {
+                    schedule(attempt + 1);
+                    return;
+                }
+                void this.runDeferredBodySearch(qs, bundle, cursor, task).catch(error => {
+                    if (!isSearchCancelled(error)) {
+                        bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                        DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
+                    }
+                });
+            }, attempt ? DEFERRED_PASS_IDLE_RETRY_MS : DEFERRED_PASS_START_DELAY_MS);
+        };
+        schedule(0);
+    }
+
+    private async runDeferredBodySearch(qs: QueryState, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
+        task: () => AsyncIterable<ShelfEntry[]>): Promise<void> {
+        for await (const entries of task()) {
+            qs.execution?.check();
+            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return;
+            // A later page can provide stronger evidence for a chapter already
+            // on the shelf. Update that row in place, preserving navigation.
+            const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            const improvements = entries.flatMap(entry => {
+                const old = existing.get(shelfEntryKey(entry));
+                return old && compareEvidencePriority(old, entry) > 0 ? [{ old, entry }] : [];
+            });
+            const updated = improvements.length;
+            const pending = this.mergeDomainShelfEntries(entries, cursor.shelf);
+            if (!pending.length && !updated) continue;
+            try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(pending)); }
+            catch { qs.execution?.check(); }
+            qs.execution?.check();
+            if (bundle.cursor !== cursor) return;
+            for (const { old, entry } of improvements) {
+                if (!cursor.shelf.includes(old) || compareEvidencePriority(old, entry) <= 0) continue;
+                const navigation = { visited: old.visited, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
+                Object.assign(old, entry, navigation);
+            }
+            const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
+            const selected = cursor.shelf[cursor.currentIndex];
+            cursor.shelf.push(...added);
+            // Each wave has its own normalized maximum. Re-normalize body
+            // rows together using their retained raw scores before sorting.
+            finalizeShelfScores(cursor.shelf.filter(entry => entry.scoreOrigin === 'body' && Number.isFinite(entry.rawScore)), 'body');
+            // Preserve the selected entry and the already delivered hit.
+            cursor.shelf.sort((a, b) => compareEvidencePriority(a, b)
+                || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+            if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
+            this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
+            DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
+            for (const cb of this.host.expansionReadyCallbacks) {
+                qs.execution?.check();
+                if (bundle.cursor !== cursor) return;
+                try { cb(cursor, added.length); } catch { qs.execution?.check(); }
+            }
+        }
+    }
+
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
         if (qs.execution?.signal.aborted || qs.deferredPassScheduled) return;
         const continuation = qs.parentBodyContinuation;

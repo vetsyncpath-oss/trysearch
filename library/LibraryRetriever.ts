@@ -1780,6 +1780,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // (deep и не-deep пути оба возвращают бандл через gatherInner).
             // [Э3.1 / R-5] qs передаётся ссылкой: фоновая цепочка продолжает
             // работать с снапшотом/контекстом ИСХОДНОГО запроса.
+            if (qs.deferredBodySearch) this.extendedPass.maybeLaunchDeferredBodySearch(qs, bundle);
             this.extendedPass.maybeLaunchDeferredExtendedPass(qs, bundle);
             return bundle;
         } catch (e) {

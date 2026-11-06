@@ -165,6 +165,8 @@ export interface ConfirmedHit extends LibraryHit {
 // ============================================================================
 export interface SearchOptions extends ChapterSearchOptions {
     execution?: import('./SearchExecution').SearchExecution;
+    /** Request-local, per-file memo; incomplete corpus passes can still reuse finished files. */
+    linearScanMemo?: Map<string, Map<string, BodyMatch[]>>;
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -1193,7 +1195,23 @@ export class TranslationIndex {
         const matches: BodyMatch[] = [];
         let totalPagesScanned = 0;
         let totalPagesMatched = 0;
+        let filesReused = 0;
         let unreadableFiles = 0;
+        // The global query cache deliberately excludes incomplete searches. Keep
+        // completed *individual files* within this request instead, so rescue
+        // can scan new files without rereading the previous wave. Chapter mode
+        // depends on live outline boundaries, and fullScan has different pruning.
+        const memoGeneration = this.fileTermsGen;
+        const memoKey = !chapterMode && !opts.fullScan && opts.linearScanMemo
+            ? this.hashConcepts(concepts, { ...opts, scopeFiles: undefined, maxFilesToScan: undefined,
+                maxResults: undefined, forceLinear: undefined }) : undefined;
+        let fileMemo = memoKey ? opts.linearScanMemo!.get(memoKey) : undefined;
+        if (memoKey && !fileMemo) {
+            fileMemo = new Map();
+            opts.linearScanMemo!.set(memoKey, fileMemo);
+            // Keep request memory bounded even if multiple rescue variants run.
+            while (opts.linearScanMemo!.size > 8) opts.linearScanMemo!.delete(opts.linearScanMemo!.keys().next().value!);
+        }
         for (const [fileIndex, path] of scopedCandidateFiles.entries()) {
             opts.execution?.check();
             if (opts.execution?.needsYield()) await opts.execution.yield();
@@ -1205,6 +1223,13 @@ export class TranslationIndex {
                 break;
             }
             const fileStart = matches.length;
+
+            const remembered = this.fileTermsGen === memoGeneration ? fileMemo?.get(path) : undefined;
+            if (remembered) {
+                matches.push(...remembered.map(m => ({ ...m, perConcept: m.perConcept?.slice() })));
+                filesReused++;
+                continue;
+            }
 
             const parsed = await awaitSearch(opts.execution, () => this.parseFile(path));
             if (!parsed) { unreadableFiles++; continue; }
@@ -1324,6 +1349,14 @@ export class TranslationIndex {
                     isLinear: true,
                 });
             }
+            // Cache only completed, reasonably sized file scans and only while
+            // the source generation is unchanged; unreadable/stale files never
+            // become negative evidence. Keep independent copies from consumers.
+            if (fileMemo && this.fileTermsGen === memoGeneration && matches.length - fileStart <= 256) {
+                fileMemo.delete(path);
+                fileMemo.set(path, matches.slice(fileStart).map(m => ({ ...m, perConcept: m.perConcept?.slice() })));
+                while (fileMemo.size > 160) fileMemo.delete(fileMemo.keys().next().value!);
+            }
             if (chapterMode) {
                 const fileMatches = matches.splice(fileStart);
                 matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution)));
@@ -1344,6 +1377,7 @@ export class TranslationIndex {
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: phase 2 done', {
             totalPagesScanned,
             totalPagesMatched,
+            filesReused,
             matchesCount: matches.length,
         });
 
