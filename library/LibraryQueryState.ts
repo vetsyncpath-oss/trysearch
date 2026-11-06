@@ -36,6 +36,14 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import type { SearchExecution } from './SearchExecution';
 
 export interface QueryState {
+    /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
+    forceBook?: string;
+    searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
+    maxDeliveredHits?: number;
+    rescueAliases?: Record<string, string[]>;
+    supplementalBundle?: import('./LibraryRetrieverTypes').LibraryBundle;
+    /** Already ranked sources for cheap shelf refill; never added to answer text. */
+    shelfCandidates?: import('./LibraryRetrieverTypes').Candidate[];
     /** Shared original/parent/deferred lifecycle; omitted by legacy direct callers. */
     execution?: SearchExecution;
     /** [Ф1 / V.6] Снапшот searchEngine на старте запроса. */
@@ -131,5 +139,7 @@ export interface DeferredPassCtx {
     opts: LibraryGatherOptions;
     scoreTokens: string[];
     minHits: number;
+    /** Optional diversity target for background expansion, independent of shelf size. */
+    minSources?: number;
     qs: QueryState;
 }

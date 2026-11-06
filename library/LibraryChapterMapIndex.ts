@@ -352,7 +352,7 @@ export class LibraryChapterMapIndex {
         headings: Array<{ level: number; heading: string; position: { start: { offset: number }; end: { offset: number } } }>,
         content: string,
         filePath: string,
-    ): Promise<Array<{ level: number; heading: string; page: number | null }>> {
+    ): Promise<Array<{ level: number; heading: string; page: number | null; linktext: string | null }>> {
         return extractHeadingsWithPages(headings, content, filePath);
     }
 

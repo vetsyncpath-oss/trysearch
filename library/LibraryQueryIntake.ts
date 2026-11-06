@@ -504,6 +504,8 @@ export class LibraryQueryIntake {
         // матчиться в заметках). Чистая запись: никто в конвейере до
         // терминала это поле не читает — поведение v1.9.8 не меняется.
         qs.resolvedConcepts = concepts;
+        qs.rescueAliases = opts.rescueAliases;
+        qs.maxDeliveredHits = maxHits;
 
         return { note, tokens, concepts, scoreTokens, noteTags, noteAliases, noteSearchTerms, wBook, maxHits, resolvePdf };
     }

@@ -282,7 +282,9 @@ export default class NoteAIAssistantPlugin extends Plugin {
         opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor } = {},
     ): Promise<{ text: string; cursor?: LibraryCursor; searchPath?: LibrarySearchPath; navStatus?: string }> {
         const lr = this.libraryRetriever;
-        if (!lr?.available?.()) return { text: '' };
+        // A missing outline provider does not imply that local body and note
+        // searches are unavailable. Let gather choose the usable fallback.
+        if (!lr?.gather) return { text: '' };
 
         const q = (rawQuestion || '').trim();
         // [C-2 FIX] Используем rawQuestion, НЕ finalUserText (без template).
@@ -314,7 +316,16 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 // с начала, cursor return value был dead data).
                 cursor: opts.cursor,
             });
-            if (bundle && bundle.source !== 'none') {
+            if (bundle?.searchIncomplete) {
+                new Notice(bundle.searchIncomplete.reason === 'provider-timeout'
+                    ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
+                    : bundle.searchIncomplete.reason === 'provider-error'
+                    ? 'Поиск по оглавлениям завершился с ошибкой; найденные источники могут быть неполными.'
+                    : bundle.searchIncomplete.reason === 'parent-incomplete'
+                    ? 'Часть глав, найденных через родительские понятия, не удалось полностью проверить; результаты могут быть неполными.'
+                    : 'Поиск по переводам охватил не все доступные файлы. Повторите поиск после завершения индексации.', 6000);
+            }
+            if (bundle && (bundle.source !== 'none' || (bundle.cursor?.shelfOnly && bundle.cursor.shelf.length > 0))) {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.
                 // [v8/FIX-B] User setting ВСЕГДА приоритетнее provider-эвристики.
@@ -880,29 +891,49 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 },
             });
 
-            // [PHASE 0 / G0 — Док. 5, III.1] Верификационный каркас: golden- baseline.
-            // DEV-команда: прогоняет golden-набор (~27 запросов, 8 категорий —
-            // Документ 5, III.11) через gather() с трейсом, пишет снапшоты и
-            // отчёт в `.library-golden/` (vault root). Не меняет поведение
-            // поиска; трейс-инвариант (снапшоты с трейсом/без идентичны)
-            // проверяется самим прогоном. Ворота G0 закрываются разбором отчёта.
-            this.addCommand({
+            // Diagnostic queries use sequential public gather calls.
+            // Results and DebugLogger events: library/golden/run-<timestamp>/.
+            // Stable command ID preserves existing hotkeys.
+            const addGoldenCommand = this.addCommand.bind(this);
+            addGoldenCommand({
                 id: 'run-golden-baseline',
-                name: 'Librarian: Golden baseline run (dev)',
+                name: 'Librarian: Golden — standard search',
                 callback: async () => {
                     if (!this.libraryRetriever) {
                         new Notice('Library retriever не инициализирован');
                         return;
                     }
-                    new Notice('⏳ Golden baseline: прогоняю набор (3 прогона + трейс-чек)…', 15000);
+                    new Notice('⏳ Golden: обычный поиск, подробные логи в library/golden…', 15000);
                     try {
                         const runner = new GoldenRunner(this);
-                        const reportPath = await runner.runBaseline(3);
+                        const reportPath = await runner.runBaseline(1);
                         console.log('[GoldenRunner] report:', reportPath);
                     } catch (e) {
                         const msg = e instanceof Error ? e.message : String(e);
                         new Notice(`❌ Golden baseline failed: ${msg}`, 10000);
                         console.error('[GoldenRunner] failed:', e);
+                    }
+                },
+            });
+
+            // Match the deep-mode entry used by the library variable without
+            // doubling every standard batch. Both modes remain independently runnable.
+            addGoldenCommand({
+                id: 'run-golden-batch-deep',
+                name: 'Librarian: Golden — deep search',
+                callback: async () => {
+                    if (!this.libraryRetriever) {
+                        new Notice('Library retriever не инициализирован');
+                        return;
+                    }
+                    new Notice('⏳ Golden: глубокий поиск, подробные логи в library/golden…', 15000);
+                    try {
+                        const reportPath = await new GoldenRunner(this).runBaseline(1, 'deep');
+                        console.log('[GoldenRunner] deep report:', reportPath);
+                    } catch (e) {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        new Notice(`❌ Golden deep failed: ${msg}`, 10000);
+                        console.error('[GoldenRunner] deep failed:', e);
                     }
                 },
             });
@@ -1551,7 +1582,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 this.libraryRetriever?.invalidateClassifierCache();
             }, 3000);
         };
-        const invalidateLibCaches = (file: TFile) => {
+        const invalidateLibCaches = (file: TFile, event: 'create' | 'delete' | 'rename' | 'modify', oldPath?: string) => {
             if (!(file instanceof TFile) || file.extension !== 'md') return;
             // [N12 FIX / ВОЛНА 6] ГЕЙТ домен-кеша по релевантности: правка
             // посторонней заметки больше не валит domainChaptersCache.
@@ -1561,7 +1592,9 @@ export default class NoteAIAssistantPlugin extends Plugin {
             // последней сборки правкой (не create/rename — те безусловны),
             // подхватится при следующей легитимной пересборке.
             const isTranslations = file.path.endsWith('.translations.md');
-            if (isTranslations || this.libraryRetriever?.isDomainCacheRelevant(file.path) === true) {
+            if (isTranslations || event !== 'modify'
+                || this.libraryRetriever?.isDomainCacheRelevant(file.path) === true
+                || (!!oldPath && this.libraryRetriever?.isDomainCacheRelevant(oldPath) === true)) {
                 this.libraryRetriever?.invalidateDomainChaptersCache();
             }
             // Chapter text cache: only for .translations.md files
@@ -1571,7 +1604,14 @@ export default class NoteAIAssistantPlugin extends Plugin {
             // classifierCache — для любого .md, но дебаунсом (см. выше).
             scheduleClassifierInvalidation();
         };
-        this.registerEvent(this.app.vault.on('create', invalidateLibCaches));
+        this.registerEvent(this.app.vault.on('create', (file: TFile) => invalidateLibCaches(file, 'create')));
+        // Vault modify fires before metadata is guaranteed to be refreshed.
+        // Recheck newly added domain tags and headings after the cache update.
+        (this as any).registerEvent((this as any).app.metadataCache.on('changed', (file: TFile) => {
+            if (file instanceof TFile && file.extension === 'md'
+                && this.libraryRetriever?.isDomainCacheRelevant(file.path) === true)
+                this.libraryRetriever.invalidateDomainChaptersCache();
+        }));
         // ── MEDICAL-TRANSLATIONS.JSON WATCHER ────────────────────────────────
         // [PHASE 1-Б / В4] medical-translations.json is user-editable, but
         // LibraryRetriever.invalidateAliasCache() had ZERO callers — alias /
@@ -1603,21 +1643,21 @@ export default class NoteAIAssistantPlugin extends Plugin {
             }
         };
         this.registerEvent(this.app.vault.on('delete', (file: TFile) => {
-            invalidateLibCaches(file);
+            invalidateLibCaches(file, 'delete');
             invalidateMedicalTranslations(file);
             // [R-1 / Э1.4] kindContentCache — срезы удалённых заметок;
             // mtime-самозаживление не покрывает исчезнувшие ключи.
             this.libraryRetriever?.invalidateKindContentCache(file);
         }));
-        this.registerEvent(this.app.vault.on('rename', (file: TFile) => {
-            invalidateLibCaches(file);
+        this.registerEvent(this.app.vault.on('rename', (file: TFile, oldPath: string) => {
+            invalidateLibCaches(file, 'rename', oldPath);
             invalidateMedicalTranslations(file);
             // [R-1 / Э1.4] Старый путь остаётся в kindContentCache навсегда —
             // выкидываем (новый путь перезаймётся лениво с актуальным mtime).
             this.libraryRetriever?.invalidateKindContentCache(file);
         }));
         this.registerEvent(this.app.vault.on('modify', (file: TFile) => {
-            invalidateLibCaches(file);
+            invalidateLibCaches(file, 'modify');
             invalidateMedicalTranslations(file);
         }));
     }

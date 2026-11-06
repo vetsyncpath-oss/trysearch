@@ -59,8 +59,8 @@ test('empty postings trigger bounded backfill and partial coverage is not negati
  assert.deepEqual(f.reads.map(r=>r.pages),[pages(8),pages(8).map(p=>p+8)]);
 });
 test('an indexed main cannot bypass an unindexed additional body requirement',async()=>{
- const morphology=concept('морфология','subsubject');
- const f=fixture({book:{length:300,postings:retentionPostings(250),texts:{250:'urinary retention',12:'Морфология поражения'}}});
+ const morphology=concept('уретра','anatomy');
+ const f=fixture({book:{length:300,postings:retentionPostings(250),texts:{250:'urinary retention',12:'Уретра поражена'}}});
  const c=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([c],[main,morphology],f.qs),[c]);
  assert.deepEqual(f.reads[0].pages,[250]);assert.deepEqual(c.originalBodyEvidence.perConcept,[true,true]);
 });
@@ -68,6 +68,7 @@ test('page budget exhaustion is partial; only a fully checked translated chapter
  const f=fixture({long:{length:250},short:{length:10}}),a=candidate('long'),b=candidate('short');
  assert.equal(await f.ext.verifyParentBodies([a,b],[main],f.qs),null);
  assert.equal(a.originalBodyEvidence.status,'partial');assert.equal(b.originalBodyEvidence.status,'not-found');
+ assert.deepEqual(f.qs.searchIncomplete,{reason:'parent-incomplete',total:2,remaining:1});
  assert.equal(f.reads.filter(r=>r.path==='long.pdf.md').flatMap(r=>r.pages).length,PARENT_BODY_LIMITS.pages);
  assert.ok(f.reads.every(r=>r.pages.length<=PARENT_BODY_LIMITS.batch));
 });
@@ -91,6 +92,12 @@ test('candidate budget preserves later books and de-duplicates the same route',(
  const sameBook=Array.from({length:80},(_,i)=>candidate('anatomy',200-i,'Anatomy '+i)),clinical=candidate('clinical',1);
  const result=parentBodyCandidates([...sameBook,sameBook[0],clinical]);
  assert.equal(result.length,48);assert.equal(result[1],clinical);assert.equal(new Set(result).size,48);
+});
+test('a route beyond the parent candidate budget marks the search as incomplete',async()=>{
+ const books={};for(let i=0;i<49;i++)books['book'+i]={length:1};
+ const f=fixture(books),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs),null);
+ assert.deepEqual(f.qs.searchIncomplete,{reason:'parent-incomplete',total:49,remaining:1});
 });
 test('foreground continuation resumes remaining routes without repeating confirmed page loads',async()=>{
  const books={};for(let i=0;i<6;i++)books['book'+i]={length:300,postings:retentionPostings(250),texts:{250:'urinary retention'}};

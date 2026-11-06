@@ -645,13 +645,14 @@ export function updateSessionFromAssembled(
         };
     },
 ): LibrarySessionState {
-    if (assembled.coverage === 'empty') return createEmptySession();
+    if (assembled.coverage === 'empty'
+        && !(assembled.libraryCursor?.shelfOnly && assembled.libraryCursor.shelf?.length)) return createEmptySession();
 
     if (assembled.libraryCursor) {
         return {
             cursor: assembled.libraryCursor,
             footer: buildFooterFromCursor(assembled.libraryCursor),
-            sources: assembled.sources,
+            sources: assembled.libraryCursor.shelfOnly ? [] : assembled.sources,
         };
     }
 
@@ -703,7 +704,7 @@ export function updateSessionFromBundle(
         return {
             cursor,
             footer: annotateFooter(cursor ? buildFooterFromCursor(cursor) : null),
-            sources: prev.sources,
+            sources: cursor?.shelfOnly ? [] : prev.sources,
         };
     }
 

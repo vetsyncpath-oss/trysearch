@@ -109,6 +109,36 @@ export function awaitSearch<T>(execution: SearchExecution | undefined, work: () 
     return execution ? execution.run(work) : Promise.resolve().then(work);
 }
 
+/** A provider may be unavailable without ever settling its Promise. */
+export class SearchProviderTimeoutError extends Error {
+    constructor(readonly timeoutMs: number) {
+        super(`Search provider did not respond within ${timeoutMs} ms`);
+        this.name = 'SearchProviderTimeoutError';
+    }
+}
+
+/** Bound a provider wait without cancelling a shared query or treating timeout as a miss. */
+export async function awaitSearchWithTimeout<T>(
+    execution: SearchExecution | undefined,
+    work: () => T | PromiseLike<T>,
+    timeoutMs: number,
+): Promise<T> {
+    execution?.check();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await awaitSearch(execution, () => {
+            const pending = Promise.resolve().then(() => { execution?.check(); return work(); });
+            const timeout = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new SearchProviderTimeoutError(timeoutMs)), timeoutMs);
+            });
+            // Promise.race observes a late provider rejection even after timeout.
+            return Promise.race([pending, timeout]);
+        });
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+}
+
 /** A cancelled query releases deferred launch timers and their captured bundles. */
 export function scheduleSearchTask(execution: SearchExecution | undefined, work: () => void,
     delay: number): ReturnType<typeof setTimeout> | undefined {

@@ -64,7 +64,8 @@ import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions
 // ============================================================================
 
 import { App, TFile, TAbstractFile } from 'obsidian';
-import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, extractBestSnippet, passesBodyConceptFilter, passesBodyConceptFilterV2, yieldToEventLoop,} from '../TextUtils';
+import { translationScopePredicate } from './LibrarySearchScope';
+import { conceptPages, searchTermKey, foldYo, cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, extractBestSnippet, passesBodyConceptFilter, passesBodyConceptFilterV2, yieldToEventLoop,} from '../TextUtils';
 import { resolvePdfFile as resolvePdfFileHelper } from './LibraryPdfResolution';
 import { DebugLogger } from '../DebugLogger';
 import { isMainConcept } from '../concepts/ConceptBuilder';
@@ -167,6 +168,12 @@ export interface SearchOptions extends ChapterSearchOptions {
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
+    /** Build and search the linear vocabulary for all scoped translation files. */
+    fullScan?: boolean;
+    /** Use vocabulary scanning rather than L0 postings while retaining the normal work budget. */
+    forceLinear?: boolean;
+    /** Optional telemetry: an unindexed portion was left unchecked or unreadable. */
+    onIncomplete?: (detail: { reason: 'unindexed-files' | 'linear-files'; total: number; remaining: number }) => void;
     /** Если передан — body search только в этих файлах (domain-скоуп). */
     scopeFiles?: string[];
     /** [Ф2b] Концентрационный режим (deepSearchConcentrationMode): считать
@@ -244,7 +251,7 @@ interface ParsedFile {
 
 /** [KS-3 / §5.3] Дефолтный кап L1 (ленивая доборка словаря по кандидатным
  *  книгам: «точечно, ≤ maxFilesToScan книг»; до фикса — весь корпус). */
-export const LINEAR_L1_MAX_FILES_DEFAULT = 48;
+export const LINEAR_L1_MAX_FILES_DEFAULT = 60;
 
 /**
  * [KS-3 / Спринт 1 §5.3] Чистая функция выбора источника Фазы 1 линейного
@@ -390,8 +397,7 @@ export class TranslationIndex {
      * Инвалидация файлового терменого кеша (при создании нового
      * .translations.md). Следующий findRareTerms дозаберёт файлы
      * инкрементально (ensureFileTermsBuilt — только новые пути).
-     * queryCache НЕ чистим: старые результаты валидны (они не ссылаются
-     * на новый файл); при modify/delete/rename чистит invalidateFile.
+     * queryCache очищается: новый файл может содержать ранее не найденные результаты.
      * fileTermsBuilt тоже НЕ сбрасываем — иначе каждый следующий поиск
      * делал бы полный обход вместо инкрементального.
      */
@@ -399,7 +405,9 @@ export class TranslationIndex {
         this.fileTermsGen++;
         // fileTermsBuilt не сбрасываем: ensureFileTermsBuilt инкрементален
         // (пропускает файлы, уже лежащие в fileTermsCache).
-        // queryCache не чистим (create — старые результаты валидны).
+        // A newly created document can change prior query results, even if those
+        // results themselves did not reference it.
+        this.queryCache.clear();
         // Уведомление подписчикам инвалидации — по каждому новому файлу
         // (конкретный path, НЕ wildcard '*').
     }
@@ -487,7 +495,8 @@ export class TranslationIndex {
      * резолва снова смотрят в LRU и парсят только если файла всё ещё нет
      * (например, прошлая попытка вернула null из-за I/O-ошибки).
      */
-    private async parseFile(path: string): Promise<ParsedFile | null> {
+    private async parseFile(path: string, staleRetries = 0): Promise<ParsedFile | null> {
+        const startGeneration = this.fileTermsGen;
         const cached = this.parsedPagesCache.get(path);
         if (cached) {
             this.cacheOrder = this.cacheOrder.filter(p => p !== path);
@@ -497,14 +506,27 @@ export class TranslationIndex {
 
         // Дедуп: если другой вызыватель уже парсит этот же путь — отдаём его Promise.
         const inflight = this.inflightParses.get(path);
-        if (inflight) return inflight;
+        if (inflight) {
+            const result = await inflight;
+            // The shared read can be invalidated while this caller awaits it.
+            if (!result && this.fileTermsGen !== startGeneration && staleRetries < 1)
+                return this.parseFile(path, staleRetries + 1);
+            return result;
+        }
 
-        const promise = this.parseFileInner(path);
+        // Install the slot before starting I/O; an invalidated task must neither
+        // commit nor remove a newer task for the same path.
+        const promise = Promise.resolve().then(() =>
+            this.parseFileInner(path, () => this.inflightParses.get(path) === promise));
         this.inflightParses.set(path, promise);
         try {
-            return await promise;
+            const result = await promise;
+            // Retry at most once on an actual invalidation, not on I/O failure.
+            if (!result && this.fileTermsGen !== startGeneration && staleRetries < 1)
+                return this.parseFile(path, staleRetries + 1);
+            return result;
         } finally {
-            this.inflightParses.delete(path);
+            if (this.inflightParses.get(path) === promise) this.inflightParses.delete(path);
         }
     }
 
@@ -513,7 +535,7 @@ export class TranslationIndex {
      * кеша. Вызывается один раз на in-flight путь; результат разделяется
      * через дедуп parseFile.
      */
-    private async parseFileInner(path: string): Promise<ParsedFile | null> {
+    private async parseFileInner(path: string, isCurrent: () => boolean): Promise<ParsedFile | null> {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) return null;
 
@@ -539,14 +561,9 @@ export class TranslationIndex {
 
         const parsed: ParsedFile = { path, pdfPath, contentHash, pages, allTerms };
 
-        // Не пишем в кеш, если файл инвалидирован в середине парсинга:
-        // invalidateFile удаляет нашу запись из inflightParses — если её нет,
-        // файл изменился/удалился, и запись воскресила бы устаревшие данные.
-        // Текущему вызывателю результат всё равно отдаём (одноразовый);
-        // последующие вызыватели перепарсят заново.
-        if (!this.inflightParses.has(path)) {
-            return parsed;
-        }
+        // An invalidated read is not evidence about the current version. In
+        // particular another in-flight read for the same path is not our slot.
+        if (!isCurrent()) return null;
 
         this.parsedPagesCache.set(path, parsed);
         this.cacheOrder.push(path);
@@ -817,10 +834,12 @@ export class TranslationIndex {
      * Каждый файл: read + parsePages + tokenize с интернингом + yield.
      */
     private async buildFileTermsForCandidates(
-        concepts: ReadonlyArray<{ terms: string[] }>,
+        concepts: ReadonlyArray<{ terms: string[]; abbreviations?: string[] }>,
         maxFiles: number,
+        scopeFiles?: readonly string[],
+        execution?: SearchOptions['execution'],
     ): Promise<void> {
-        const allPaths = this.getAllTransPaths();
+        const allPaths = this.getAllTransPaths().filter(translationScopePredicate(scopeFiles));
         if (allPaths.length === 0) return;
         const myGen = this.fileTermsGen;
 
@@ -842,9 +861,9 @@ export class TranslationIndex {
                 return { p, s };
             })
             .sort((a, b) => b.s - a.s)
-            // [KS-3] кап = maxFiles вызывателя (default 48, §5.3; явный
+            // [KS-3] кап = maxFiles вызывателя (default 60; явный
             // больший safety-valve вызывателя уважается; Infinity —
-            // нормализуем к 48: «точечно» — суть L1).
+            // нормализуем к стандартному лимиту L1).
             .slice(0, Math.max(1, Number.isFinite(maxFiles) ? maxFiles : LINEAR_L1_MAX_FILES_DEFAULT));
 
         if (scored.length === 0) return;
@@ -855,11 +874,15 @@ export class TranslationIndex {
         });
 
         for (const { p } of scored) {
+            execution?.check();
             if (myGen !== this.fileTermsGen) return; // инвалидировано в процессе
             const file = this.app.vault.getAbstractFileByPath(p);
             if (!(file instanceof TFile)) continue;
             try {
                 const content = await this.app.vault.cachedRead(file);
+                // A modify/create/delete while awaiting I/O invalidates this
+                // worker's whole snapshot. Never repopulate stale vocabulary.
+                if (myGen !== this.fileTermsGen) return;
                 const hash = cyrb53(content);
                 if (this.fileHashes.get(p) !== hash) {
                     const pages = this.parsePages(content);
@@ -874,7 +897,7 @@ export class TranslationIndex {
                     this.fileTermsCache.set(p, allTerms);
                     this.fileHashes.set(p, hash);
                 }
-            } catch { /* skip */ }
+            } catch { execution?.check(); /* skip unreadable source */ }
             await yieldToEventLoop();
         }
     }
@@ -885,41 +908,30 @@ export class TranslationIndex {
      * для переиспользования L0-доборкой).
      */
     private scoreFilesFromTermsCache(
-        concepts: ReadonlyArray<{ terms: string[] }>,
+        concepts: ReadonlyArray<{ terms: string[]; abbreviations?: string[] }>,
         fileScores: Map<string, number>,
+        scopeFiles?: readonly string[],
     ): void {
-        for (const concept of concepts) {
-            const matchingFiles = new Set<string>();
-            for (const term of concept.terms) {
-                const tl = term.toLowerCase();
-                if (tl.length < 3) continue;
-                // 1. Точное совпадение в fileTerms
-                for (const [filePath, fileTerms] of this.fileTermsCache) {
-                    if (fileTerms.has(tl)) {
-                        matchingFiles.add(filePath);
-                        continue;
-                    }
-                }
-                // 2. Стем-префикс для русских слов ≥6 символов
-                if (tl.length >= 6 && /[а-яё]/i.test(tl)) {
-                    const stem = tl.slice(0, -2);
-                    if (stem.length >= 4) {
-                        for (const [filePath, fileTerms] of this.fileTermsCache) {
-                            if (matchingFiles.has(filePath)) continue;
-                            for (const fileTerm of fileTerms) {
-                                // wbContainsStem вместо startsWith(stem) — без
-                                // ложных срабатываний вида «запрос»≈«запрет».
-                                if (wbContainsStem(fileTerm, tl)) {
-                                    matchingFiles.add(filePath);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+        // This cache knows file-level vocabulary, not positions. A synthetic
+        // posting page is only a recall-preserving candidate filter; phase 2
+        // still verifies phrase adjacency and all required concepts on real text.
+        const candidatePage = [1];
+        const inScope = translationScopePredicate(scopeFiles);
+        for (const [path, tokens] of this.fileTermsCache) {
+            if (!inScope(path)) continue;
+            const postings = new Map<string, number[]>();
+            for (const token of tokens) {
+                const word = foldYo(token.toLowerCase());
+                postings.set(word, candidatePage);
+                postings.set(searchTermKey(word), candidatePage);
             }
-            for (const f of matchingFiles) {
-                fileScores.set(f, (fileScores.get(f) || 0) + 1);
+            for (const concept of concepts) {
+                const hasShortAcronym = concept.terms.some(term => term.trim().length === 2
+                    && (concept.abbreviations ?? []).some(a => foldYo(a.trim().toLowerCase()) === foldYo(term.trim().toLowerCase())));
+                // Vocabulary excludes two-character tokens. Such a term is an
+                // unknown, not a negative file match; verify it on real pages.
+                if (hasShortAcronym || conceptPages(postings, concept.terms).length > 0)
+                    fileScores.set(path, (fileScores.get(path) ?? 0) + 1);
             }
         }
     }
@@ -1004,7 +1016,7 @@ export class TranslationIndex {
         // конечным числом, применяется ПОСЛЕ coverage-сортировки Фазы 1
         // (slice ниже — уже по отсортированному списку): отсекаются худшие
         // по coverage файлы, а не случайные.
-        const maxFilesToScan = opts.maxFilesToScan ?? Infinity;
+        const maxFilesToScan = opts.fullScan ? Infinity : opts.maxFilesToScan ?? Infinity;
 
         // [KS-3 / §5.3] L2-warm-up прерывается первым пользовательским
         // запросом («отмена при первом пользовательском запросе»). До фикта
@@ -1015,7 +1027,7 @@ export class TranslationIndex {
         // ── [KS-3 / §5.3] Диспетчеризация Фазы 1: L0 / L1 ───────────────
         // L0: postings-листы termPages кеша v6 (без чтения файлов, без
         // ensureFileTermsBuilt). L1: ленивая доборка fileTerms по
-        // кандидатным книгам (ранжирование по именам, кап 48).
+        // кандидатным книгам (ранжирование по именам, стандартный кап 60).
         // Комбинированный кандидат-набор (риск §5.3-а): концепты, не
         // найденные в L0 (не-словарные/редкие формы), добираются через L1.
         const bodySearchCache = this.getBodySearchCache();
@@ -1025,7 +1037,12 @@ export class TranslationIndex {
             filesCount: bodySearchCache ? (bodySearchCache as any).getStats?.()?.filesCount
                 ?? (bodySearchCache as any).filesCount ?? 0 : 0,
         };
-        const linearSource = pickLinearSource(concepts, cacheState);
+        // A forced full pass cannot use partial exact-term postings as a
+        // complete file filter: an inflected match in another file may be
+        // absent even when the same concept has a posting elsewhere.
+        const hasShortAcronym = concepts.some(c => c.terms.some(term => term.trim().length === 2
+            && (c.abbreviations ?? []).some(a => foldYo(a.trim().toLowerCase()) === foldYo(term.trim().toLowerCase()))));
+        const linearSource = opts.fullScan || opts.forceLinear || hasShortAcronym ? 'L1' : pickLinearSource(concepts, cacheState);
 
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: starting', {
             conceptsCount: concepts.length,
@@ -1041,6 +1058,17 @@ export class TranslationIndex {
         // Стем для русских слов: «желчная» в запросе может лежать в файле
         // как «желчной», «желчным» и т.д.
         const fileScores = new Map<string, number>();
+        let incomplete = false;
+        const reportIncomplete = (reason: 'unindexed-files' | 'linear-files', paths: string[]) => {
+            const remaining = paths.filter(path => !this.fileTermsCache.has(path)).length;
+            if (!remaining) return;
+            incomplete = true;
+            const detail = { reason, total: paths.length, remaining };
+            DebugLogger.lib?.warn?.('findRareTerms: files remain unchecked or unreadable', detail);
+            try { opts.onIncomplete?.(detail); } catch { /* telemetry cannot break search */ }
+        };
+        const allScopedPaths = typeof this.getAllTransPaths === 'function'
+            ? this.getAllTransPaths().filter(translationScopePredicate(opts.scopeFiles)) : [];
         const l0MissingConcepts: Array<{ terms: string[] }> = [];
         if (linearSource === 'L0' && bodySearchCache
             && typeof (bodySearchCache as any).filesWithTerm === 'function') {
@@ -1078,47 +1106,59 @@ export class TranslationIndex {
                     fileScores.set(f, (fileScores.get(f) || 0) + 1);
                 }
             }
-            // [KS-3 / риск §5.3-а] Комбинированный кандидат-набор: концепты,
-            // невидимые termPages-индексу (не-словарный терм/редкая
-            // не-стемная форма), добираются ленивой L1-доборкой по именам.
+            // A posting is evidence only about files actually present in the
+            // persistent index. Recently invalidated or not-yet-indexed files
+            // need their own bounded linear lookup even if the term occurs in
+            // some other indexed file.
+            const unknown = typeof (bodySearchCache as any).hasIndexedFile === 'function'
+                ? allScopedPaths.filter(path => !(bodySearchCache as any).hasIndexedFile(path)) : allScopedPaths;
+            const l1Budget = Math.max(1, Number.isFinite(opts.maxFilesToScan)
+                ? opts.maxFilesToScan! : LINEAR_L1_MAX_FILES_DEFAULT);
+            const beforeL1 = this.fileTermsCache.size;
+            if (unknown.length) {
+                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, l1Budget, unknown, opts.execution));
+            }
+            const usedL1 = Math.max(0, this.fileTermsCache.size - beforeL1);
+            const remainingBudget = Math.max(0, l1Budget - usedL1);
             if (l0MissingConcepts.length > 0) {
                 DebugLogger.lib?.info?.('[KS-3/L0] концепты вне termPages-индекса — L1-доборка по именам', {
                     missing: l0MissingConcepts.map(c => c.terms[0]?.slice(0, 30)),
                 });
-                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, LINEAR_L1_MAX_FILES_DEFAULT));
-                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores);
+                if (remainingBudget > 0) {
+                    await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, remainingBudget, opts.scopeFiles, opts.execution));
+                }
+                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores, opts.scopeFiles);
             }
+            if (unknown.length) {
+                // L0 missed these paths entirely. Recompute their score from
+                // all concepts, without double-counting l0MissingConcepts.
+                for (const path of unknown) fileScores.delete(path);
+                this.scoreFilesFromTermsCache(concepts, fileScores, unknown);
+                reportIncomplete('unindexed-files', unknown);
+            }
+            if (l0MissingConcepts.length) reportIncomplete('linear-files', allScopedPaths);
         } else {
             // [KS-3 / L1] Кеш выключен/пуст: ленивая доборка словаря ТОЛЬКО по
             // кандидатным книгам (≤ LINEAR_L1_MAX_FILES_DEFAULT; ранжирование
             // по именам — outline-хот-лист недоступен внутри движка, §5.3-п.2).
             // Прежнее поведение (eager-обход ВСЕГО корпуса первым вызовом)
             // — только L2-warm-up (scheduleLinearWarmup, ниже).
-            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT));
-            this.scoreFilesFromTermsCache(concepts, fileScores);
+            await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts,
+                opts.fullScan ? Number.MAX_SAFE_INTEGER : opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT,
+                opts.scopeFiles, opts.execution));
+            this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles);
+            reportIncomplete('linear-files', allScopedPaths);
         }
 
         const candidateFiles = [...fileScores.entries()]
             .filter(([_, c]) => c >= minConcepts)
             .sort((a, b) => b[1] - a[1])
-            .slice(0, maxFilesToScan)
             .map(([f]) => f);
 
         // [DOMAIN] Если передан scopeFiles — фильтруем candidateFiles.
         let scopedCandidateFiles = candidateFiles;
         if (opts.scopeFiles && opts.scopeFiles.length > 0) {
-            const scopeBasenames = opts.scopeFiles.map(p => {
-                const base = p.split('/').pop() ?? p;
-                return base.replace(/\.md$/i, '').toLowerCase();
-            });
-            scopedCandidateFiles = candidateFiles.filter(filePath => {
-                const fileBase = (filePath.split('/').pop() ?? filePath).toLowerCase();
-                const cleaned = fileBase
-                    .replace(/^pdf-/i, '')
-                    .replace(/\.translations\.md$/i, '')
-                    .replace(/\.pdf$/i, '');
-                return scopeBasenames.some(sb => cleaned.includes(sb) || sb.includes(cleaned));
-            });
+            scopedCandidateFiles = candidateFiles.filter(translationScopePredicate(opts.scopeFiles));
             // Фолбэка к НЕскоупным кандидатам НЕТ: если домен-скоуп нашёл
             // translation-файлы, но ни в одном нет терминов — возвращаем пусто
             // (не полный поиск по vault). Вызыватель (tryDomainThenBody-
@@ -1131,6 +1171,14 @@ export class TranslationIndex {
             });
         }
 
+        // Restrict to the requested domain before applying the work budget;
+        // otherwise unrelated files can occupy every slot without being read.
+        if (Number.isFinite(maxFilesToScan) && scopedCandidateFiles.length > maxFilesToScan) {
+            incomplete = true;
+            try { opts.onIncomplete?.({ reason: 'linear-files', total: scopedCandidateFiles.length,
+                remaining: scopedCandidateFiles.length - maxFilesToScan }); } catch { /* telemetry is best effort */ }
+        }
+        scopedCandidateFiles = scopedCandidateFiles.slice(0, maxFilesToScan);
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: phase 1 done', {
             conceptsCount: concepts.length,
             fileScoresSize: fileScores.size,
@@ -1144,15 +1192,21 @@ export class TranslationIndex {
         const matches: BodyMatch[] = [];
         let totalPagesScanned = 0;
         let totalPagesMatched = 0;
-        for (const path of scopedCandidateFiles) {
+        let unreadableFiles = 0;
+        for (const [fileIndex, path] of scopedCandidateFiles.entries()) {
             opts.execution?.check();
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
-            if (!chapterMode && matches.length >= maxResults * 5) break;
+            if (!opts.fullScan && !chapterMode && matches.length >= maxResults * 5) {
+                incomplete = true;
+                try { opts.onIncomplete?.({ reason: 'linear-files', total: scopedCandidateFiles.length,
+                    remaining: scopedCandidateFiles.length - fileIndex }); } catch { /* telemetry is best effort */ }
+                break;
+            }
             const fileStart = matches.length;
 
             const parsed = await awaitSearch(opts.execution, () => this.parseFile(path));
-            if (!parsed) continue;
+            if (!parsed) { unreadableFiles++; continue; }
 
             DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: scanning file', {
                 file: path.split('/').pop(),
@@ -1227,11 +1281,30 @@ export class TranslationIndex {
                 totalPagesMatched++;
                 // [KH-7] сниппет — по концептам ГЕЙТА (полный набор при
                 // verify): окно лучшего кластера ищется по всем словам запроса.
-                const snippet = extractBestSnippet(
-                    chapterMode ? combined : (ru.length > 50 ? ru : en),
-                    gateConcepts as Concept[],
-                    800,
-                );
+                // Prefer the language which actually covers more of this query;
+                // short translated text can be the only meaningful match.
+                const snippetSource = chapterMode ? combined
+                    : (checkConceptsCoverage(ru, gateConcepts).matchedConcepts >= checkConceptsCoverage(en, gateConcepts).matchedConcepts && ru.trim()
+                        ? ru : (en || ru));
+                let snippet = extractBestSnippet(snippetSource, gateConcepts as Concept[], 800);
+                if (chapterMode) {
+                    // Preserve page-local evidence for every covered hard term;
+                    // a single 800-character window can omit distant matches.
+                    for (const i of opts.hardConceptIdx ?? []) {
+                        if (!coverage.perConcept[i] || !gateConcepts[i]
+                            || checkConceptsCoverage(snippet, [gateConcepts[i]]).perConcept[0]) continue;
+                        let extra = extractBestSnippet(combined, [gateConcepts[i]], 800);
+                        // extractBestSnippet uses literal positions; recover
+                        // inflected aliases with overlapping verified windows.
+                        if (!checkConceptsCoverage(extra, [gateConcepts[i]]).perConcept[0]) {
+                            for (let start = 0; start < combined.length; start += 400) {
+                                const window = combined.slice(start, start + 1200);
+                                if (checkConceptsCoverage(window, [gateConcepts[i]]).perConcept[0]) { extra = window; break; }
+                            }
+                        }
+                        if (extra && !snippet.includes(extra)) snippet += `\n\n${extra}`;
+                    }
+                }
                 // [KH-7] скор — по полному набору (честная полнота страницы).
                 const score = this.scoreMatch(coverage, gateConcepts.length);
 
@@ -1253,7 +1326,18 @@ export class TranslationIndex {
             if (chapterMode) {
                 const fileMatches = matches.splice(fileStart);
                 matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution)));
+            } else if (opts.fullScan && matches.length > maxResults * 5) {
+                // Scan the full corpus while keeping only the best bounded
+                // set; sorting is stable for equally scored matches.
+                matches.sort((a, b) => b.score - a.score);
+                matches.length = maxResults * 5;
             }
+        }
+
+        if (unreadableFiles) {
+            incomplete = true;
+            try { opts.onIncomplete?.({ reason: 'linear-files', total: scopedCandidateFiles.length, remaining: unreadableFiles }); }
+            catch { /* telemetry cannot break search */ }
         }
 
         DebugLogger.lib?.info?.('TranslationIndex.findRareTerms: phase 2 done', {
@@ -1269,7 +1353,7 @@ export class TranslationIndex {
         // вызывателя (бусты/сортировка/теги) не касаются записи кеша.
         const snapshot = top.map(m => ({ ...m }));
         opts.execution?.check();
-        if (!chapterMode) this.queryCache.set(cacheKey, snapshot);
+        if (!chapterMode && !incomplete) this.queryCache.set(cacheKey, snapshot);
         if (this.queryCache.size > this.MAX_QUERY_CACHE) {
             const firstKey = this.queryCache.keys().next().value;
             if (firstKey !== undefined) {
@@ -1332,8 +1416,16 @@ export class TranslationIndex {
         }));
         return cyrb53(JSON.stringify({
             concepts: describe(concepts),
-            options: { ...opts, scopeFiles: opts.scopeFiles?.slice().sort(),
-                verifyConcepts: describe(opts.verifyConcepts ?? []) },
+            // Only result-affecting options belong in this key. Execution is
+            // per request and mutable; resolveChapter bypasses this cache.
+            options: {
+                maxResults: opts.maxResults, minConcepts: opts.minConcepts,
+                maxFilesToScan: opts.maxFilesToScan, fullScan: opts.fullScan, forceLinear: opts.forceLinear, scopeFiles: opts.scopeFiles?.slice().sort(),
+                concentrationMode: opts.concentrationMode, verifyMinConcepts: opts.verifyMinConcepts,
+                verifyConcepts: describe(opts.verifyConcepts ?? []), hardConceptIdx: opts.hardConceptIdx,
+                driverConceptIdx: opts.driverConceptIdx, referencesPolicy: opts.referencesPolicy,
+                matchScope: opts.matchScope,
+            },
             generation: this.fileTermsGen,
         })).toString(36);
     }

@@ -1,3 +1,4 @@
+import { qualityRank, assessRetrieval, searchRequirements, compareEvidencePriority } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
@@ -95,6 +96,7 @@ export class LibraryDeepSearch {
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<LibraryBundle> {
         qs.execution?.check();
+        if (opts.forceBook) candidates = candidates.filter(c => c.filePath === opts.forceBook);
         // [REFACTOR LR-1] gatherDeep broken into 5 sub-methods.
         // Each step mutates the shared DeepSearchState object.
         const debug = DebugLogger.lib;
@@ -162,7 +164,13 @@ export class LibraryDeepSearch {
         // Step 5: Extract page content + build cursor.
         const result = await awaitSearch(qs.execution, () => this.deepExtractPage(state, qs));
         const proof = state.best?.originalBodyEvidence;
-        if (proof?.status === 'confirmed' && proof.current?.() !== false && state.best && state.link) {
+        if (proof?.status === 'confirmed' && (state.best?.parentCandidate ? proof.current?.() === true : proof.current?.() !== false) && state.best && state.link) {
+            const proximityContext = { pages: proof.pages.map(p => ({page: p.page, text: p.snippet})),
+                chapter: {from: proof.from, to: proof.to, verified: true} };
+            for (const hit of result.hits) if (hit.filePath === state.best.filePath && hit.heading === state.best.heading) {
+                hit.proximityContext = proximityContext;
+                hit.headingRaw = state.best.headingRaw;
+            }
             for (const page of proof.pages) {
                 qs.execution?.check();
                 if (qs.execution?.needsYield()) await qs.execution.yield();
@@ -171,7 +179,7 @@ export class LibraryDeepSearch {
                 if (result.hits.some(h => h.pdfName === state.link!.linktext && h.pdfPage === page.page
                     && h.text?.includes(page.snippet))) continue;
                 result.hits.push({ noteName: state.best.noteName, filePath: state.best.filePath,
-                    heading: state.best.heading, source: 'section', text: page.snippet,
+                    heading: state.best.heading, headingRaw: state.best.headingRaw, source: 'section', text: page.snippet, proximityContext,
                     pdfName: state.link.linktext, pdfPage: page.page,
                     rawCite: this.host.makeCiteWithAlias(state.link.linktext, page.page) });
             }
@@ -235,7 +243,7 @@ export class LibraryDeepSearch {
             }
             return { c, s };
         });
-        state.scored.sort((a, b) => b.s - a.s);
+        state.scored.sort((a, b) => compareEvidencePriority(a.c, b.c) || b.s - a.s);
 
         // [FIX-2.3] Debug log for concept-level alias boost.
         if (concepts && concepts.length > 0 && state.scored[0]) {
@@ -328,10 +336,22 @@ export class LibraryDeepSearch {
                         // Previously: candidate accepted with incomplete translation →
                         // deepExtractPage "pageText empty" → body search fallback.
                         // Now: skip candidate, try next one.
-                        const testPageText = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
-                            transFileCheck, candidateLink.page, pdfFileCheck,
-                            c.heading?.slice(0, 100),
-                         undefined, qs.execution));
+                        const proof = c.originalBodyEvidence;
+                        const provenPages = proof?.status === 'confirmed' && proof.current?.() === true
+                            ? proof.pages.map(p => p.page).filter(p => Number.isInteger(p) && p >= proof.from && p <= proof.to)
+                            : [];
+                        const pagesToTry = [...new Set([candidateLink.page, ...provenPages])];
+                        let testPageText: string | null = null;
+                        let selectedPage = candidateLink.page;
+                        for (const page of pagesToTry) {
+                            if (page !== candidateLink.page && proof?.current?.() !== true) break;
+                            const text = await awaitSearch(qs.execution, () => this.host.pdfHelper.getTranslationForPage(
+                                transFileCheck, page, pdfFileCheck,
+                                page === candidateLink.page ? c.heading?.slice(0, 100) : undefined,
+                             undefined, qs.execution));
+                            if (page !== candidateLink.page && proof?.current?.() !== true) break;
+                            if (text?.trim()) { testPageText = text; selectedPage = page; break; }
+                        }
                         if (!testPageText || !testPageText.trim()) {
                             skipLog.push({ heading: c.heading.slice(0, 50), reason: 'page-text-empty', page: candidateLink.page });
                             debug.warn('deepFindPdfLink: candidate skipped — page text empty (incomplete translation)', {
@@ -350,8 +370,12 @@ export class LibraryDeepSearch {
                         state.transFile = transFileCheck;
                         // [Phase 2 / v24] Cache pageText for deepExtractPage to avoid redundant load.
                         state.pageText = testPageText;
-                        state.pageToReturn = candidateLink.page;
-                        state.actualPagesReturned = [candidateLink.page];
+                        state.pageToReturn = selectedPage;
+                        state.actualPagesReturned = [selectedPage];
+                        if (selectedPage !== candidateLink.page) {
+                            const current = (c as Candidate & { mapRescuePages?: number[] }).mapRescuePages ?? [];
+                            (c as Candidate & { mapRescuePages?: number[] }).mapRescuePages = [...new Set([selectedPage, ...current])];
+                        }
                         triedCandidates.add(c);
                         break;
                     }
@@ -375,9 +399,25 @@ export class LibraryDeepSearch {
                         const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepFindPdfLink-no-pdf-link', qs));
                         if (bodyBundle) return bodyBundle;
                     }
+                    const maxChars = opts.deep?.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+                    // sectionText may contain only the matching outline heading.
+                    // Read each candidate note itself when no translation exists;
+                    // final validation checks its real Markdown sections.
+                    const maxNotes = Math.max(1, Math.min(opts.maxHits ?? this.host.DEFAULT_MAX_HITS ?? 5, 5));
+                    const seenNotes = new Set<string>();
+                    const initialHitCount = bundle.hits.length;
+                    for (const { c } of scored.slice(0, maxNotes + 12)) {
+                        qs.execution?.check();
+                        if (bundle.hits.length - initialHitCount >= maxNotes) break;
+                        if (seenNotes.has(c.filePath)) continue;
+                        seenNotes.add(c.filePath);
+                        await awaitSearch(qs.execution, () => this.host.bodyContour.appendOutlineNoteFallback(bundle, {
+                            outlinePath: c.filePath, bookName: c.noteName, heading: c.heading,
+                            headingRaw: c.headingRaw, score: c.score,
+                        }, null, maxChars));
+                    }
                     const topCandidate = scored[0]?.c;
-                    if (topCandidate?.sectionText) {
-                        const maxChars = opts.deep?.pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+                    if (!bundle.hits.length && topCandidate?.sectionText) {
                         bundle.hits.push({
                             noteName: topCandidate.noteName, filePath: topCandidate.filePath,
                             heading: topCandidate.heading, text: this.host.clip(topCandidate.sectionText, maxChars),
@@ -456,8 +496,9 @@ export class LibraryDeepSearch {
             const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
             const proof = candidate?.originalBodyEvidence;
             if (proof?.status !== 'confirmed' || proof.current?.() === false || !proof.pages.length) return hit;
+            const bestPage = proof.pages.find(p => proof.proximity?.pages.includes(p.page)) ?? proof.pages[0];
             return { ...hit, bodyBoost: Math.max(2, hit.bodyBoost),
-                bodyPage: proof.pages[0].page, bodySnippet: proof.pages[0].snippet };
+                bodyPage: bestPage.page, bodySnippet: bestPage.snippet };
         });
 
         // [Волна 8 / SHELF-CONTEXT] Сниппеты ВСЕХ подтверждённых кандидатов —
@@ -477,11 +518,27 @@ export class LibraryDeepSearch {
             }
         }
 
-        const reranked = confirmed.map((hit, i) => ({
-            hit, originalScore: resolvedWithScore[i].originalScore,
-            finalScore: resolvedWithScore[i].originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost),
-        }));
-        reranked.sort((a, b) => Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
+        // Confirmation may reorder hits. Keep scores/evidence attached to source identity.
+        const requirements = searchRequirements(concepts, qs);
+        for (const hit of confirmed) {
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            if (!candidate || !hit.bodySnippet || !hit.bodyPage) continue;
+            const quality = assessRetrieval(candidate.heading, hit.bodySnippet, requirements,
+                qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+                { pages: [{page: hit.bodyPage, text: hit.bodySnippet}] });
+            if (quality.status === 'direct' && qualityRank(quality) > qualityRank(candidate.retrievalQuality))
+                candidate.retrievalQuality = quality;
+        }
+        const reranked = confirmed.flatMap(hit => {
+            const original = resolvedWithScore.find(r => r.hit.filePath === hit.filePath && r.hit.heading === hit.heading);
+            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
+            if (!original || !candidate) return [];
+            return [{ hit, candidate, originalScore: original.originalScore,
+                quality: qualityRank(candidate.retrievalQuality),
+                finalScore: original.originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost) }];
+        });
+        reranked.sort((a, b) => compareEvidencePriority(a.candidate, b.candidate)
+            || Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
             topBefore: topN[0]?.c.heading.slice(0, 50),
@@ -504,7 +561,8 @@ export class LibraryDeepSearch {
         let actualWinner = winner;
         if (currentBestBoost <= 1.0) {
             // Top-1 has no body match — find first candidate with bodyBoost > 1.0
-            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0);
+            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0 && winner
+                && compareEvidencePriority(r.candidate, winner.candidate) <= 0);
             // [H-19 FIX] Allow same-file different-heading swap.
             // Раньше: filePath !== state.best.filePath — блокировал swap если
             // alternative в том же PDF но другая heading.
@@ -914,7 +972,7 @@ export class LibraryDeepSearch {
                 // без строки контекста — базовое поведение).
                 matchExcerpt: confirmedSnippet
                     ? buildMatchContextExcerpt(confirmedSnippet, state.scoreTokens) || undefined
-                    : undefined,
+                    : (c.retrievalQuality?.evidence || c.sectionText || undefined),
                 // [Ф2 / III.3.3] Kind записи полки — из Candidate.kind (заполняется
                 // в collectCandidates при kindAwareCollection=ON). undefined при
                 // флаге OFF → UI без секций (базовое поведение).
@@ -923,6 +981,7 @@ export class LibraryDeepSearch {
                 // расширенный пасс ставит его; Ф5 — bypass L0-очереди).
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
+                retrievalQuality: c.retrievalQuality,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 // [Ф7 / III.8.5] Теги priority (H1/H2) и anchorNote — рядом с
                 // domainPriority/noTranslation.
@@ -1410,7 +1469,7 @@ export class LibraryDeepSearch {
         }
 
         bundle.hits.push({
-            noteName: best!.noteName, filePath: best!.filePath, heading: best!.heading,
+            noteName: best!.noteName, filePath: best!.filePath, heading: best!.heading, headingRaw: best!.headingRaw,
             text: finalText, source: 'pdf',
             pdfName: link!.linktext, pdfPage: state.pageToReturn, rawCite: link!.raw,
             tags: this.host.readTagsByPath(best!.filePath),
@@ -1562,6 +1621,15 @@ export class LibraryDeepSearch {
             const aInWinner = headingHasConcept(best, aConcept);
             const bInWinner = headingHasConcept(best, bConcept);
 
+            // Metadata describes the comparison without adding synthetic text
+            // to a source that will later be used as retrieval evidence.
+            (bundle as any).comparisonParticipants = [aConcept.source, bConcept.source];
+            const winnerParticipants = [aInWinner ? aConcept.source : null, bInWinner ? bConcept.source : null]
+                .filter((source): source is string => source !== null);
+            if (winnerParticipants.length) for (const hit of bundle.hits) {
+                (hit as any).comparisonParticipants = winnerParticipants;
+            }
+
             if (aInWinner && bInWinner) {
                 // AB-глава: победитель покрывает ОБА main — второй хит был бы
                 // дублем содержания (AB-дедуп).
@@ -1584,6 +1652,7 @@ export class LibraryDeepSearch {
 
             if (!runnerUp || winnerScore <= 0
                 || runnerUp.s / winnerScore < 0.3) {
+                bundle.additionalNotFound = true;
                 DebugLogger.lib?.info?.('[Relation] cmp: second chapter too weak or missing (single-source answer)', {
                     winnerHeading: best.heading.slice(0, 60),
                     winnerScore,
@@ -1598,16 +1667,16 @@ export class LibraryDeepSearch {
 
             const secondMaxChars = Math.max(2000, Math.floor(maxChars * 0.45));
             const clipped = clip(String(runnerUp.c.sectionText ?? ''), secondMaxChars);
-            const instruction = `[Запрос сравнивает «${rel.aSource}» и «${rel.bSource}» — `
-                + 'используйте ОБА приведённых раздела и постройте сравнение по существу.]';
 
             bundle.hits.push({
                 noteName: runnerUp.c.noteName,
                 filePath: runnerUp.c.filePath,
                 heading: runnerUp.c.heading,
-                text: `${instruction}\n${clipped}`,
+                headingRaw: runnerUp.c.headingRaw,
+                text: clipped,
                 source: 'section',
-            });
+                comparisonParticipants: [other.source],
+            } as import('./LibraryRetrieverTypes').LibraryHit);
 
             DebugLogger.lib?.info?.('[Relation] cmp: consolidate (both chapters in context)', {
                 winnerHeading: best.heading.slice(0, 50),

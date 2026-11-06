@@ -1,5 +1,5 @@
-import { awaitSearch } from './SearchExecution';
-import { buildSearchPlanFromProvider, planMatchesConcepts } from './LibrarySearchPlanner';
+import { awaitSearch, awaitSearchWithTimeout, SearchProviderTimeoutError } from './SearchExecution';
+import { buildSearchPlanFromProvider, planMatchesConcepts, isSearchableConceptTerm } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryCascadeSearch.ts — каскадный поиск по Library Search API
 //  (searchLibrary / searchByTerms) — стадия S1 конвейера gather.
@@ -55,7 +55,7 @@ export class LibraryCascadeSearch {
         concepts: Concept[],
         plan?: import('./LibrarySearchPlanner').SearchPlan | null,
         retrievalMode: 'driver' | 'parent-union' = 'driver',
-    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean; searchTimedOut?: boolean }> {
         opts.execution?.check();
         // Every caller (including parent and localisation rounds) owns a concept scope.
         if (!plan || !planMatchesConcepts(plan, concepts)) {
@@ -88,6 +88,8 @@ export class LibraryCascadeSearch {
         // forceSearchTerms добавляются к поисковым термам напрямую, минуя
         // классификацию (режим «тема: X»: полный текст темы + отдельные токены).
         const forceTerms = opts.forceSearchTerms ?? [];
+        const timeoutMs = Number.isFinite(opts.providerTimeoutMs) && (opts.providerTimeoutMs ?? 0) > 0
+            ? opts.providerTimeoutMs! : 30_000;
 
         try {
             DebugLogger.lib?.debug?.('[V6] executeLibrarySearch STARTING', {
@@ -113,7 +115,7 @@ export class LibraryCascadeSearch {
             // Parent alternatives are routes to original-body verification. Normal
             // retrieval uses one seed regardless of species/anatomy/subsubject class.
             const retrievalTerms = retrievalMode === 'parent-union'
-                ? concepts.flatMap(c => c.terms).filter(t => t.length >= 3)
+                ? concepts.flatMap(c => c.terms.filter(t => isSearchableConceptTerm(c, t)))
                 : plan?.phase1SearchTerms ?? [];
             const phase1SearchTerms = [...new Set([...retrievalTerms, ...forceTerms]
                 .map(t => t.trim().toLowerCase()).filter(Boolean))];
@@ -131,14 +133,18 @@ export class LibraryCascadeSearch {
                 if (note && noteSearchTerms.length > 0 && concepts.length === 0) {
                     const phase1Terms = [...new Set([...noteSearchTerms, ...phase1SearchTerms])];
                     searchPath = `Phase1 searchLibrary(note, [${phase1Terms.join(', ')}])`;
-                    results = await awaitSearch(opts.execution, () => api.searchLibrary(note, phase1Terms));
+                    results = await awaitSearchWithTimeout(opts.execution, () => api.searchLibrary(note, phase1Terms), timeoutMs);
                 } else if (typeof api.searchByTerms === 'function') {
                     searchPath = `Phase1 searchByTerms([${phase1SearchTerms.join(', ')}])`;
-                    results = await awaitSearch(opts.execution, () => api.searchByTerms(phase1SearchTerms));
+                    results = await awaitSearchWithTimeout(opts.execution, () => api.searchByTerms(phase1SearchTerms), timeoutMs);
                 } else {
                     searchPath = `Phase1 searchLibrary(null, [], [${phase1SearchTerms.join(', ')}])`;
-                    results = await awaitSearch(opts.execution, () => api.searchLibrary(null, [], phase1SearchTerms));
+                    results = await awaitSearchWithTimeout(opts.execution, () => api.searchLibrary(null, [], phase1SearchTerms), timeoutMs);
                 }
+            if (!Array.isArray(results) || results.some(r => !r || typeof r !== 'object'
+                || (r.matches != null && !Array.isArray(r.matches)))) {
+                throw new TypeError('Library search provider returned an invalid result');
+            }
             DebugLogger.lib?.debug?.('[V6] Phase 1 search complete', {
                 searchPath,
                 class1Terms: class1Terms.slice(0, 10),
@@ -186,7 +192,8 @@ export class LibraryCascadeSearch {
             // концепты уже построены и кеш тела доступен. Потребитель
             // searchFailed — единственный: gatherInner (Retriever).
             DebugLogger.lib.warn('search failed (фолбэк-цепочка продолжается — KM-10)', { searchPath, error: e });
-            return { results: [], searchPath, shouldReturn: false, searchFailed: true };
+            return { results: [], searchPath, shouldReturn: false, searchFailed: true,
+                searchTimedOut: e instanceof SearchProviderTimeoutError };
         }
 
         const finalHeadings = Array.isArray(results)
@@ -238,14 +245,11 @@ export class LibraryCascadeSearch {
         input: TFile | string,
         qs: QueryState, // состояние запроса
         trace?: TraceCollector | null, // трейс параметром (раунд родителей)
-    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean }> {
+    ): Promise<{ results: any[]; searchPath: string; shouldReturn: boolean; searchFailed?: boolean; searchTimedOut?: boolean; searchPartialFailure?: boolean }> {
         qs.execution?.check();
         // Трейс: переданный параметром (раунд родителей: null в фоне,
         // qs.trace в синхронном пути) либо qs.trace основного конвейера.
         const tr = trace !== undefined ? trace : qs.trace;
-        const MIN_RESULTS_FOR_FALLBACK = 10;
-        const MIN_RESULTS_FOR_BROADENING = 5;
-
         // PASS 1: точный поиск
         const pass1 = await awaitSearch(qs.execution, () => this.executeLibrarySearch(api, note, tokens, noteAliases, noteSearchTerms, opts, concepts, qs?.plan ?? null, qs?.parentRoundConcepts?.length ? 'parent-union' : 'driver'));
         tr?.pass('pass1'); // счётчик срабатываний пассов
@@ -255,7 +259,8 @@ export class LibraryCascadeSearch {
         // searchFailed — потребитель (gatherInner) уводит запрос в
         // фолбэк-цепочку (инвариант 6: ошибка плагина → body-фолбэк).
         if (pass1.searchFailed === true) {
-            return { results: pass1.results || [], searchPath: pass1.searchPath, shouldReturn: false, searchFailed: true };
+            return { results: pass1.results || [], searchPath: pass1.searchPath, shouldReturn: false,
+                searchFailed: true, searchTimedOut: pass1.searchTimedOut };
         }
 
         const pass1Results = pass1.results || [];
@@ -270,18 +275,9 @@ export class LibraryCascadeSearch {
             || forceTerms.some(t => ANATOMY_INDICATORS.has(t.toLowerCase()))
             || queryTokens.some(t => ANATOMY_INDICATORS.has(t.toLowerCase()));
 
-        // Пороговая логика каскада (переходы — по числу результатов):
-        //   - ≥10 результатов после PASS 1 → вернуть их как есть;
-        //   - меньше и есть anatomy-сигнал → PASS 2 (anatomy-буст), мердж
-        //     с дедупом; ≥5 после мерджа → стоп;
-        //   - расширение по parents (nosology без anatomy, напр. «мастоцитома»
-        //     с parents ['неоплазия','опухоль']) каскад НЕ делает — им
-        //     занимается расширенный пасс (LibraryExtendedPass).
-        if (pass1Results.length >= MIN_RESULTS_FOR_FALLBACK) {
-            return pass1;
-        }
-
-        // PASS 2: localisation boost (anatomy) — только при hasAnatomy.
+        // Provider rows have not yet passed evidence or source validation;
+        // their count cannot establish that anatomical broadening is redundant.
+        // Avoid a second call only when it would send exactly the same terms.
         let merged = pass1Results;
         let searchPathExtra = '';
         let anatomyTerms: string[] = [];
@@ -291,6 +287,13 @@ export class LibraryCascadeSearch {
                 ...forceTerms.filter(t => ANATOMY_INDICATORS.has(t.toLowerCase())),
                 ...queryTokens.filter(t => ANATOMY_INDICATORS.has(t.toLowerCase())),
             ];
+            const plan = qs.plan && planMatchesConcepts(qs.plan, concepts) ? qs.plan
+                : buildSearchPlanFromProvider(concepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.());
+            const initialTerms = qs.parentRoundConcepts?.length
+                ? concepts.flatMap(c => c.terms.filter(t => isSearchableConceptTerm(c, t)))
+                : plan.phase1SearchTerms;
+            const alreadySent = new Set([...initialTerms, ...forceTerms].map(t => t.trim().toLowerCase()).filter(Boolean));
+            if (!anatomyTerms.some(t => t.trim() && !alreadySent.has(t.trim().toLowerCase()))) return pass1;
             const pass2Opts: LibraryGatherOptions = {
                 ...opts,
                 forceSearchTerms: [...new Set([...forceTerms, ...anatomyTerms])],
@@ -301,9 +304,12 @@ export class LibraryCascadeSearch {
             merged = this.deduplicateResults([...merged, ...pass2Results]);
             searchPathExtra = ' + PASS2';
 
-            if (merged.length >= MIN_RESULTS_FOR_BROADENING) {
-                return { results: merged, searchPath: `${pass1.searchPath}${searchPathExtra}`, shouldReturn: false };
-            }
+            // Preserve the first pass if only expansion timed out, but make
+            // the incomplete provider coverage visible to the caller.
+            if (pass2.searchTimedOut) return { results: merged, searchPath: `${pass1.searchPath}${searchPathExtra}`,
+                shouldReturn: false, searchTimedOut: true };
+            if (pass2.searchFailed) return { results: merged, searchPath: `${pass1.searchPath}${searchPathExtra}`,
+                shouldReturn: false, searchPartialFailure: true };
         }
 
         // PASS 3 (OR-blast по broadenNosologyTerms) удалён: расширение по
@@ -316,13 +322,24 @@ export class LibraryCascadeSearch {
 
 
     public deduplicateResults(results: any[]): any[] {
-        const seen = new Set<string>();
+        const seen = new Map<string, number>();
         const deduped: any[] = [];
         for (const r of results) {
-            const key = `${r?.filePath ?? ''}::${r?.heading ?? ''}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            deduped.push(r);
+            // Without a source identity it is unsafe to collapse records.
+            if (!r?.filePath) { deduped.push(r); continue; }
+            const key = JSON.stringify([r.filePath, r.heading ?? '', r.headingRaw ?? '', r.page ?? null]);
+            const index = seen.get(key);
+            if (index === undefined) { seen.set(key, deduped.length); deduped.push(r); continue; }
+            const previous = deduped[index];
+            if (Array.isArray(previous.matches) && Array.isArray(r.matches)) {
+                // Provider results are often grouped by file, with distinct
+                // chapters only inside matches. Keep all evidence from both passes.
+                deduped[index] = { ...previous, matches: [...previous.matches, ...r.matches] };
+            } else if (Array.isArray(r.matches) || Array.isArray(previous.matches)) {
+                // Unlike two equivalent match-less rows, mixed shapes cannot be
+                // merged safely; keep the other provider record as well.
+                deduped.push(r);
+            }
         }
         return deduped;
     }

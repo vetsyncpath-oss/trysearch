@@ -90,6 +90,15 @@ test('parent round isolates its plan and retrieves parents without repeating noi
  const kept=await p.executeParentsConceptRound([main],{},main.terms,null,original);
  assert.equal(kept.length,1);assert.equal(kept[0].parentCandidate,true);assert.equal(original.plan.R.length,1);assert.equal(original.parentRoundConcepts,undefined);assert.equal(round.plan.R.length,4);
 });
+test('a failed parent provider round reports incomplete original query coverage',async()=>{
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeParentsConceptRound'],{
+  DebugLogger,...u,...planner,isMainConcept:c=>c.isMain===true,
+  buildParentRoundConcepts:()=>({parentConcepts:parents,parentNames:main.parents,sourceConcepts:[main.source]})});
+ const p=new C(),original={se:{},deferredCtx:null};
+ p.host={plugin:{},libraryApi:()=>({}),cascade:{executeMultiPassSearch:async()=>({results:[],searchFailed:true})}};
+ assert.equal(await p.executeParentsConceptRound([main],{},[],null,original),null);
+ assert.deepEqual(original.searchIncomplete,{reason:'provider-error',total:1,remaining:1});
+});
 test('frontmatter aliases need actual source evidence; genuine metadata matches survive',()=>{
  const {p,qs}=collectorFixture(),file=new TFile('note.md');
  p.host.app={vault:{getAbstractFileByPath:()=>file},metadataCache:{getFileCache:()=>({frontmatter:{aliases:['acute urinary retention']}})}};
@@ -101,7 +110,7 @@ test('frontmatter aliases need actual source evidence; genuine metadata matches 
 test('confirmed parent recovery replaces an unsupported primary pool despite normalized scores',async()=>{
  const {p,qs}=collectorFixture();
  const weak={filePath:'drug.md',heading:'Drug adverse effects',score:100,queryEvidence:'mention',matchKind:'body'};
- const recovered={filePath:'kidney.md',heading:'Обструкция уретры',score:12,parentCandidate:true,originalBodyEvidence:{status:'confirmed'},queryEvidence:'mention',matchKind:'heading'};
+ const recovered={filePath:'kidney.md',heading:'Обструкция уретры',score:12,parentCandidate:true,originalBodyEvidence:{status:'confirmed',current:()=>true},queryEvidence:'mention',matchKind:'heading'};
  let calls=0;p.host.extendedPass={runQueryFallbackChain:async()=>{calls++;return{extendedCandidates:[recovered],bodyBundle:null};}};
  qs.se={unifiedExtendedPass:true,extendedPassMinCandidates:5,deferredExtendedPass:true};
  const result=await p.filterAndFallbackCandidates([weak],[main],{deepMode:true},{},main.terms,qs);
