@@ -15,6 +15,14 @@ test('Papich indication page repairs the gate before corpus fallback',async()=>{
  const c=new C();c.host=f.host;await c.filterAndFallbackCandidates([f.candidate],concepts,{deepMode:false},{hits:[],source:'none'},[],f.qs);
  assert.equal(fallbacks,0);assert.equal(f.candidate.retrievalQuality.status,'direct');assert.deepEqual(f.reads,[[363]]);assert.equal(f.candidate.resolvedPageProof.page,363);
 });
+test('one direct article does not prevent the stronger book candidate from proving its page',async()=>{
+ const f=fixture();f.host.extendedPass={runQueryFallbackChain:async()=>({extendedCandidates:[]})};
+ const C=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',['filterAndFallbackCandidates'],{DebugLogger,...load('library/LibraryScoring'),...load('library/SearchEvidence')});
+ const c=new C();c.host=f.host;
+ const article={...f.candidate,filePath:'article.md',heading:'Erythropoietin anemia',headingRaw:'Erythropoietin anemia',score:40,sectionText:'Erythropoietin anemia'};
+ await c.filterAndFallbackCandidates([f.candidate,article],concepts,{deepMode:true},{hits:[],source:'none'},[],f.qs);
+ assert.equal(f.candidate.retrievalQuality.status,'direct');assert.deepEqual(f.reads,[[363]]);
+});
 test('bounded page hints exclude addresses outside the chapter; wrong text is not proof',async()=>{
  const f=fixture('Эпинефрин. Анестезия.');f.candidate.indexPageHints={translationPath:f.file.path,from:363,to:364,pages:[900,364,363]};
  await verifyCandidatePages(f.host,[f.candidate],concepts,f.qs);assert.deepEqual(f.reads,[[364,363]]);assert.equal(f.candidate.resolvedPageProof,undefined);

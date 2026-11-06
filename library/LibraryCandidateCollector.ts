@@ -2658,7 +2658,9 @@ export class LibraryCandidateCollector {
                 } : undefined);
             }
         }
-        if (!supportedResultCount(candidates)) await verifyCandidatePages(this.host, candidates, concepts, qs);
+        // One title with all terms must not prevent other high-scoring sources
+        // from proving the same requirements in their translated pages.
+        if (supportedResultCount(candidates) < minCandidates) await verifyCandidatePages(this.host, candidates, concepts, qs);
         // Capture alternatives before fallback can replace or return the primary pool.
         qs.shelfCandidates = dedupCandidatesByShelfKey([...candidates, ...(qs.shelfCandidates ?? [])].filter(sourceExists)).slice(0, 96);
         const supportedCount = supportedResultCount(candidates);

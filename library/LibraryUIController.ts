@@ -1745,7 +1745,9 @@ export class LibraryUIController {
         const preview = shelfPreview(entry, footer.cursor?.searchRequirements ?? []);
         const displayHeading = shelfDisplayText(entry.heading);
         const tooltipParts: string[] = [];
-        if (entry.isWeakAlternative) {
+        if (entry.needsSourceCheck && !['species-conflict', 'opposite-direction'].includes(entry.retrievalQuality?.reason ?? '')) {
+            tooltipParts.push('Текст источника ещё не проверен.');
+        } else if (entry.isWeakAlternative) {
             const reason = entry.retrievalQuality?.reason;
             tooltipParts.push(reason === 'species-conflict' ? 'Слабый кандидат: указан другой вид.'
                 : reason === 'opposite-direction' ? 'Слабый кандидат: направление показателя противоположно запросу.'
@@ -1829,9 +1831,9 @@ export class LibraryUIController {
         } else {
             headingEl.setText(displayHeading);
         }
-        if (entry.isWeakAlternative) {
+        if (entry.isWeakAlternative && !entry.needsSourceCheck) {
             headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Слабый кандидат' });
-        } else if (entry.retrievalQuality?.status === 'partial') {
+        } else if (!entry.needsSourceCheck && entry.retrievalQuality?.status === 'partial') {
             headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Частичное совпадение' });
         }
         if (hasNoTranslation) {

@@ -326,7 +326,7 @@ export function readTags(app: App, file: TFile): string[] {
         else if (typeof raw === 'string') tags.push(raw);
     }
     for (const t of (cache.tags || [])) tags.push(t.tag.replace(/^#/, ''));
-    return [...new Set(tags.map(t => t.toLowerCase()))];
+    return [...new Set(tags.map(t => t.trim().replace(/^#/, '').toLowerCase()).filter(Boolean))];
 }
 
 /**
@@ -1238,7 +1238,10 @@ export function computeSpeciesMismatchPenalty(
     if (querySpecies.size === 0) return neutral;
 
     // Уровень 1 — заголовок главы (прежняя семантика HOTFIX 5.1).
-    const headingSpecies = extractSpeciesMentioned(headingText ?? '');
+    // A PDF filename inside a wikilink is not chapter text. In particular,
+    // the `pdf-` prefix can also hide the first species from word-boundary
+    // matching and turn a canine-and-feline book into a false cat-only hit.
+    const headingSpecies = extractSpeciesMentioned(stripPdfWikilinks(headingText ?? ''));
     if (headingSpecies.size >= 2) return { ...neutral, headingSpecies: [...headingSpecies] };
     if (headingSpecies.size === 1) {
         for (const s of headingSpecies) {

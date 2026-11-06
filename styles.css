@@ -2438,15 +2438,13 @@ margin-top: 0.3em;
 .ai-chat-view .ai-lib-shelf-entry-partial,
 .ai-chat-view .ai-lib-shelf-entry-no-trans-badge {
 display: inline-block;
-/* The badges now live inside the 0.78em heading; retain their row-level size. */
-font-size: 1.28em;
+font-size: 0.85em;
 margin-left: 0.4em;
-padding: 0 0.3em;
-border: 1px solid var(--nai-color-warning);
-border-radius: 0.3em;
-color: var(--text-normal);
-background: var(--nai-color-warning-soft);
-font-weight: 600;
+padding: 0;
+border: 0;
+color: var(--text-muted);
+background: transparent;
+font-weight: 400;
 }
 .ai-chat-view .ai-lib-shelf-entry-body-badge,
 .ai-chat-view .ai-lib-shelf-entry-refs-badge {

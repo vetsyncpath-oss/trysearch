@@ -126,6 +126,16 @@ test('weak shelf entries visibly identify conflicts and remain manually openable
   item.onclick({ preventDefault() {}, stopImmediatePropagation() {} }); assert.equal(opened, true);
 });
 
+test('an unchecked candidate is explained as unchecked rather than labelled weak', () => {
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null, shelfDisplayText });
+  const ui = new C(), root = new Element(); ui.view = {};
+  const entry = { heading:'Treatment',outlinePath:'book.md',score:1,isWeakAlternative:true,needsSourceCheck:true,
+    retrievalQuality:{status:'direct',reason:'local-source-evidence',missing:[]} };
+  ui.renderShelfEntry(root,entry,0,{shelfCurrentIndex:-1,cursor:{}},'msg',new Element(),new Element());
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-partial'),null);
+  assert.match(root.querySelector('.ai-lib-shelf-entry').attributes.title,/ещё не проверен/);
+});
+
 test('shelf shows readable Markdown and a complete preview window with the body parent in one tooltip', () => {
   const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview, shelfDisplayText });
   const ui = new C(), root = new Element(), dropdown = new Element();
