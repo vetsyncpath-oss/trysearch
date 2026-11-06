@@ -256,9 +256,30 @@ export function qualityRank(q?: RetrievalQuality): number {
     if (!q) return 0;
     const aspectTotal = (q.aspectMatched?.length ?? 0) + (q.aspectMissing?.length ?? 0);
     const aspectCoverage = aspectTotal ? (q.aspectMatched?.length ?? 0) / aspectTotal : 0;
-    return q.status === 'direct' ? 100 + 50 * aspectCoverage + (q.proximity?.level ?? 0) * 10 + (q.topicAligned ? 1 : 0)
+    // Proximity tiers are ordered first: a soft aspect must not lift a
+    // chapter-wide co-occurrence above a real phrase or a single paragraph.
+    return q.status === 'direct' ? 100 + 50 * aspectCoverage + (q.proximity?.level ?? 0) * 100 + (q.topicAligned ? 1 : 0)
         + Math.min(0.9, 1 / (1 + (q.proximity?.span ?? 1000)))
         : q.status === 'partial' ? 2 : q.status === 'incidental' ? 1 : 0;
+}
+
+/** Compare candidates without letting a parent expansion replace a direct original hit. */
+export function compareEvidencePriority(a: { retrievalQuality?: RetrievalQuality; parentCandidate?: boolean;
+    originalBodyEvidence?: { status: string; current?: () => boolean; parentProximity?: { level: number } } },
+    b: { retrievalQuality?: RetrievalQuality; parentCandidate?: boolean;
+        originalBodyEvidence?: { status: string; current?: () => boolean; parentProximity?: { level: number } } }): number {
+    const aDirect = a.retrievalQuality?.status === 'direct';
+    const bDirect = b.retrievalQuality?.status === 'direct';
+    if (aDirect !== bDirect) return bDirect ? 1 : -1;
+    if (aDirect && bDirect && !!a.parentCandidate !== !!b.parentCandidate)
+        return a.parentCandidate ? 1 : -1;
+    if (a.parentCandidate && b.parentCandidate) {
+        const rank = (x: typeof a) => x.originalBodyEvidence?.status === 'confirmed'
+            && x.originalBodyEvidence.current?.() !== false ? x.originalBodyEvidence.parentProximity?.level ?? 0 : 0;
+        const diff = rank(b) - rank(a);
+        if (diff) return diff;
+    }
+    return qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality);
 }
 
 /** A partial source remains explicitly partial, including fallback delivery.
@@ -285,7 +306,7 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         seen.add(key); return true;
     });
     const direct = distinct.filter(e => !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
-        .sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
+        .sort((a, b) => compareEvidencePriority(a, b) || b.score - a.score);
     const partial = distinct.filter(e => !e.needsSourceCheck && isShelfAlternative(e.retrievalQuality, requirements))
         .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
             || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0) || b.score - a.score)
@@ -294,7 +315,7 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
     // text has not been checked yet; display that uncertainty explicitly.
     const uncheckedTopic = distinct.filter(e => e.needsSourceCheck
         && (e.retrievalQuality?.status === 'direct' || isShelfAlternative(e.retrievalQuality, requirements)))
-        .sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality)
+        .sort((a, b) => compareEvidencePriority(a, b)
             || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
     const accepted = new Set([...direct, ...partial, ...uncheckedTopic]);
     const conflict = (e: ShelfEntry) => e.retrievalQuality?.reason === 'species-conflict'
@@ -530,7 +551,7 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
                 outlinePath: c.filePath, bookName: c.noteName || c.filePath, heading: c.heading, headingRaw: c.headingRaw,
                 headingChain: c.headingChain, score: Number.isFinite(c.score) ? c.score : 0, kind: c.kind,
                 retrievalQuality: c.retrievalQuality ?? assessRetrieval(c.heading, support, requirements, query),
-                originalBodyEvidence: bodyProof, queryEvidence: c.queryEvidence,
+                originalBodyEvidence: bodyProof, queryEvidence: c.queryEvidence, parentCandidate: c.parentCandidate,
                 pdfLinktext: pageProof?.pdfPath, page: pageProof?.page,
                 rawCite: pageProof ? `[[${pageProof.pdfPath}#page=${pageProof.page}]]` : undefined,
                 needsSourceCheck: !bodyProof && !pageProof,

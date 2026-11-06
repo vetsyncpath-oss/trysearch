@@ -137,5 +137,7 @@ export interface DeferredPassCtx {
     opts: LibraryGatherOptions;
     scoreTokens: string[];
     minHits: number;
+    /** Optional diversity target for background expansion, independent of shelf size. */
+    minSources?: number;
     qs: QueryState;
 }

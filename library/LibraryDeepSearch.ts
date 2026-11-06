@@ -1,4 +1,4 @@
-import { qualityRank, assessRetrieval, searchRequirements } from './RetrievalQuality';
+import { qualityRank, assessRetrieval, searchRequirements, compareEvidencePriority } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 // ============================================================================
 //  LibraryDeepSearch.ts — [Э3.3 / модуль 8 карты §5.1] Deep-контур:
@@ -240,7 +240,7 @@ export class LibraryDeepSearch {
             }
             return { c, s };
         });
-        state.scored.sort((a, b) => qualityRank(b.c.retrievalQuality) - qualityRank(a.c.retrievalQuality) || b.s - a.s);
+        state.scored.sort((a, b) => compareEvidencePriority(a.c, b.c) || b.s - a.s);
 
         // [FIX-2.3] Debug log for concept-level alias boost.
         if (concepts && concepts.length > 0 && state.scored[0]) {
@@ -477,8 +477,9 @@ export class LibraryDeepSearch {
             const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
             const proof = candidate?.originalBodyEvidence;
             if (proof?.status !== 'confirmed' || proof.current?.() === false || !proof.pages.length) return hit;
+            const bestPage = proof.pages.find(p => proof.proximity?.pages.includes(p.page)) ?? proof.pages[0];
             return { ...hit, bodyBoost: Math.max(2, hit.bodyBoost),
-                bodyPage: proof.pages[0].page, bodySnippet: proof.pages[0].snippet };
+                bodyPage: bestPage.page, bodySnippet: bestPage.snippet };
         });
 
         // [Волна 8 / SHELF-CONTEXT] Сниппеты ВСЕХ подтверждённых кандидатов —
@@ -513,11 +514,11 @@ export class LibraryDeepSearch {
             const original = resolvedWithScore.find(r => r.hit.filePath === hit.filePath && r.hit.heading === hit.heading);
             const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
             if (!original || !candidate) return [];
-            return [{ hit, originalScore: original.originalScore,
+            return [{ hit, candidate, originalScore: original.originalScore,
                 quality: qualityRank(candidate.retrievalQuality),
                 finalScore: original.originalScore * (qs.se.deepSearchConcentrationMode === true ? 1 : hit.bodyBoost) }];
         });
-        reranked.sort((a, b) => b.quality - a.quality
+        reranked.sort((a, b) => compareEvidencePriority(a.candidate, b.candidate)
             || Number(b.hit.bodyBoost > 1) - Number(a.hit.bodyBoost > 1) || b.finalScore - a.finalScore);
 
         debug.info('deep: body confirmation done', {
@@ -541,7 +542,8 @@ export class LibraryDeepSearch {
         let actualWinner = winner;
         if (currentBestBoost <= 1.0) {
             // Top-1 has no body match — find first candidate with bodyBoost > 1.0
-            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0 && r.quality >= (winner?.quality ?? 0));
+            const withBodyMatch = reranked.find(r => r.hit.bodyBoost > 1.0 && winner
+                && compareEvidencePriority(r.candidate, winner.candidate) <= 0);
             // [H-19 FIX] Allow same-file different-heading swap.
             // Раньше: filePath !== state.best.filePath — блокировал swap если
             // alternative в том же PDF но другая heading.

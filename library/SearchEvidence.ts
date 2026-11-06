@@ -49,6 +49,19 @@ export function supportedResultCount(entries: readonly { queryEvidence?: QueryEv
     }).length;
 }
 
+/** Count source files independently of their number of matching headings.
+ * null means the caller lacks enough identities to make a diversity decision. */
+export function supportedSourceCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string; current?: () => boolean }; retrievalQuality?: import('./RetrievalQuality').RetrievalQuality; isWeakAlternative?: boolean; needsSourceCheck?: boolean; filePath?: string; outlinePath?: string; heading?: string }[]): number | null {
+    const sources = new Set<string>();
+    for (const entry of entries) {
+        if (!supportedResultCount([entry])) continue;
+        const path = (entry.filePath ?? entry.outlinePath ?? '').trim();
+        if (!path) return null;
+        sources.add(path.normalize('NFC').toLowerCase());
+    }
+    return sources.size;
+}
+
 /** The same domain factor must survive the final concentration aggregation. */
 export function domainAdjustedConcentration(score: number, domainPriority?: boolean): number {
     return score * (domainPriority === true ? 1.25 : 1);

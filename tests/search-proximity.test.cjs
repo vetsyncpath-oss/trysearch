@@ -27,6 +27,25 @@ test('proximity cannot override explicit species or direction conflicts',()=>{
 test('matching a word inside a synonym cannot count as a multi-concept phrase',()=>{
  const score=scoreProximity('','urinary retention',[{source:'a',terms:['urinary retention']},{source:'b',terms:['retention']}]);assert.notEqual(score.tier,'phrase');
 });
+test('a single multiword concept has phrase priority, but its single-word alias does not',()=>{
+ const cs=[{source:'карцинома надпочечника',terms:['адренокортикальная карцинома','опухоль']}];
+ const phrase=scoreProximity('','у собак с адренокортикальной карциномой',cs);
+ const single=scoreProximity('','у собаки диагностирована опухоль',cs);
+ assert.equal(phrase.tier,'phrase');assert.equal(single.tier,'paragraph');assert.ok(phrase.level>single.level);
+});
+test('phrase combinations never cross sentence or paragraph boundaries',()=>{
+ const cs=[{source:'лечение',terms:['erythropoietin']},{source:'болезнь',terms:['anemia']}];
+ for(const text of ['erythropoietin. anemia','erythropoietin; anemia','erythropoietin\n\nanemia'])
+  assert.notEqual(scoreProximity('',text,cs,{pages:[{page:1,text}]}).tier,'phrase');
+ assert.equal(scoreProximity('','erythropoietin при anemia',cs).tier,'phrase');
+});
+test('page and verified chapter evidence retain separate page boundaries',()=>{
+ const cs=[{source:'a',terms:['erythropoietin']},{source:'b',terms:['anemia']}];
+ const page=scoreProximity('','',cs,{pages:[{page:1,text:'erythropoietin\n\nanemia'}]});
+ const chapter=scoreProximity('','',cs,{pages:[{page:1,text:'erythropoietin'},{page:2,text:'anemia'}],chapter:{from:1,to:2,verified:true}});
+ const unknown=scoreProximity('','',cs,{pages:[{page:1,text:'erythropoietin'},{page:2,text:'anemia'}],chapter:{from:1,to:2,verified:false}});
+ assert.equal(page.tier,'page');assert.equal(chapter.tier,'chapter');assert.equal(unknown.tier,'partial');assert.ok(page.level>chapter.level);
+});
 test('final validation retains bounded chapter coverage and cloneable evidence',()=>{
  const hit={filePath:'Papich.md',noteName:'Papich',heading:'Treatment',text:'erythropoietin',source:'pdf',pdfName:'Papich.pdf',pdfPage:363,proximityContext:chapter};
  const bundle=q.validateSearchBundle({hits:[hit],source:'library'},concepts,{});

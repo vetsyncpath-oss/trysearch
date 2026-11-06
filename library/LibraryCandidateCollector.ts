@@ -4,7 +4,7 @@ import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
 import { countParentConceptsInText } from './LibraryScoring';
-import { inspectSearchEvidence, supportedResultCount, type AliasEvidence } from './SearchEvidence';
+import { inspectSearchEvidence, supportedResultCount, supportedSourceCount, type AliasEvidence } from './SearchEvidence';
 import { termPagesGet } from '../TextUtils';
 // ============================================================================
 //  LibraryCandidateCollector.ts — сборка кандидатов библиотечного поиска
@@ -2102,6 +2102,7 @@ export class LibraryCandidateCollector {
                 && countParentConceptsInText([
                     stripPdfWikilinks(c.heading),
                     ...(sc.headingChain ?? []).map(h => stripPdfWikilinks(h)),
+                    stripPdfWikilinks(String(c.sectionText ?? '')),
                 ].join(' '), parentScope) >= 1;
             if (parentRetrievalCandidate) {
                 c.parentCandidate = true;
@@ -2650,8 +2651,15 @@ export class LibraryCandidateCollector {
         // Capture alternatives before fallback can replace or return the primary pool.
         qs.shelfCandidates = dedupCandidatesByShelfKey([...candidates, ...(qs.shelfCandidates ?? [])].filter(sourceExists)).slice(0, 96);
         const supportedCount = supportedResultCount(candidates);
+        const sourceCount = supportedSourceCount(candidates);
+        const minSources = Math.min(3, minCandidates);
+        // Diversity is an asynchronous enrichment objective, never a reason to
+        // block an otherwise supported answer or override a requested book.
+        const diversityShortfall = deferredEnabled && qs.se.unifiedExtendedPass === true
+            && !opts.forceBook && supportedCount > 0 && sourceCount !== null && sourceCount < minSources;
         DebugLogger.lib?.info?.('query requirement gate', {
             candidates: candidates.length, supported: supportedCount,
+            supportedSources: sourceCount, minSources, diversityShortfall,
             required: searchRequirements(concepts, qs).map(r => r.source),
             soft: qs.plan?.R_soft.map(r => r.concept.source) ?? [],
             top: candidates.slice(0, 3).map(c => ({ heading: c.heading, status: c.retrievalQuality?.status,
@@ -2659,7 +2667,7 @@ export class LibraryCandidateCollector {
         });
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
-            candidatesCount: supportedCount,
+            candidatesCount: diversityShortfall ? Math.min(supportedCount, minCandidates - 1) : supportedCount,
             // Blocking fallback repairs missing answers; optional shelf refill
             // may run deferred but must not delay an already supported result.
             minCandidates: deferredEnabled ? minCandidates : 1,
@@ -2672,6 +2680,7 @@ export class LibraryCandidateCollector {
             // (finally), полка проверяется после её построения.
             qs.deferredCtx = {
                 concepts, opts, scoreTokens, minHits: minCandidates,
+                minSources: diversityShortfall ? minSources : undefined,
                 // Ссылка на qs исходного запроса: значения полей не мутируют
                 // после разбора, а SE-снапшот и домены доступны фоновой
                 // цепочке напрямую.
@@ -2689,6 +2698,7 @@ export class LibraryCandidateCollector {
             DebugLogger.lib?.info?.('[Ф3/HF11] filterAndFallback: кандидатов 1..N-1 → расширенный пасс ОТЛОЖЕН (ответ стартует сразу, расширение подгрузится в полку)', {
                 candidatesCount: candidates.length,
                 supportedCount,
+                supportedSources: sourceCount, minSources: diversityShortfall ? minSources : undefined,
                 minCandidates,
                 minHits: minCandidates,
             });

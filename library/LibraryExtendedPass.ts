@@ -1,9 +1,9 @@
-import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, type SearchRequirement } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
-import { supportedResultCount } from './SearchEvidence';
+import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
@@ -799,10 +799,9 @@ export class LibraryExtendedPass {
      *      + стемминг токенов), headingBoost, diversity/concentration,
      *      orderBonus (evidenceCtx), thematic class/domain/both, coverageFilter,
      *      kind — как родному запросу;
-     *   4. Фильтр СОЧЕТАНИЯ: N=1 → 1; N=2 → ОБА; N≥3 → ≥2 РАЗНЫХ родителей
-     *      в заголовке ИЛИ цепочке заголовков (словарь или headingchain —
-     *      countParentConceptsInText); выжившие получают parentCandidate=true
-     *      (bypass L0 + метка на полке, как у экс-explosion).
+     *   4. Проверка сочетания в заголовках и страницах главы: единственный
+     *      родитель, два разных родителя, один anatomy или многословный parent.
+     *      После этого обязательны доказательства исходного запроса в тексте.
      *
      * Пример: «карцинома гепатоидной железы» (parents: [опухоль, гепатоидная
      * железа]) → концепты [опухоль (nosology), гепатоидная железа (anatomy)]
@@ -833,26 +832,8 @@ export class LibraryExtendedPass {
             return null;
         }
 
-        // [W3 / PARENT-SPECIFICITY — OVERHAUL v3] Гейт специфичности: раунд с
-        // ЕДИНСТВЕННЫМ generic/subsubject-родителем («морфология» у катагена)
-        // открывает ворота ЛЮБЫМ главам с этим словом (live-кейс: 88
-        // генерик-глав патморфологии). Порог N=1 не фильтрует вовсе — такой
-        // раунд не запускаем, цепочка идёт в topics-pass (B2 — исходные термы)
-        // и body-fallback (словарные термы в теле). Специфичные
-        // одиночные родители (anatomy «гепатоидная железа», nosology «опухоль»)
-        // остаются — их классы достаточно дискриминативны.
-        if (parentConcepts.length === 1) {
-            const onlyClass = parentConcepts[0].class;
-            if (onlyClass === 'generic' || onlyClass === 'subsubject') {
-                debug?.info?.('[Ф3/HF13] раунд родителей: единственный родитель generic/subsubject — пропуск (гейт специфичности)', {
-                    parent: parentNames[0],
-                    parentClass: onlyClass,
-                    hint: 'цепочка продолжится topics-pass/body',
-                });
-                qs.trace?.pass('parentsRoundSkippedGeneric');
-                return null;
-            }
-        }
+        // A single dictionary parent can open a route, regardless of class;
+        // parent eligibility never replaces original-query body verification.
 
         // 2. Полный цикл поиска концептов (PASS 1 + PASS 2 anatomy + re-rank).
         const api = this.host.libraryApi();
@@ -956,34 +937,22 @@ export class LibraryExtendedPass {
         // «ждать простоя» для deferred-режима (как у первого слота выше).
         await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
 
-        // Any parent may open a body-verification route. Parent count is diagnostic,
-        // never a substitute for the original query's body evidence.
-        const kept: Candidate[] = [];
-        for (const c of candidates) {
-            qs.execution?.check();
-            if (qs.execution?.needsYield()) await qs.execution.yield();
-
-            const sc = c as Candidate & ScoredCandidateData;
-            const fields = [cleanHeadingForScoring(c.heading ?? ''),
-                ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch))];
-            const matchedParents = parentConcepts.filter(parent =>
-                fields.some(text => checkConceptsCoverage(text, [parent]).matchedConcepts > 0)).length;
-            if (matchedParents < 1) continue;
-            c.parentCandidate = true;
-            (c as any)._parentRoundMatched = matchedParents;
-            kept.push(c);
-        }
-        trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: kept.length });
-        return this.verifyParentBodies(kept, concepts, originalQs, opts, scoreTokens);
+        // A heading-only gate would discard combinations that appear in the
+        // chapter itself. Verify candidate pages once for both the parent
+        // combination and the mandatory original-query evidence.
+        const verified = await this.verifyParentBodies(candidates, concepts, originalQs, opts, scoreTokens, parentConcepts);
+        trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: verified?.length ?? 0 });
+        return verified;
     }
 
 
     /** Parents retrieve candidates; only original-query body evidence admits them. */
     private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState,
         opts: LibraryGatherOptions = {}, scoreTokens: string[] = [],
+        parentConcepts?: Concept[],
     ): Promise<Candidate[] | null> {
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
-            () => this.deferredRoundBoundaryYield(qs), opts, scoreTokens);
+            () => this.deferredRoundBoundaryYield(qs), opts, scoreTokens, parentConcepts);
     }
 
     public async runExtendedPass(
@@ -1049,8 +1018,8 @@ export class LibraryExtendedPass {
         // [HOTFIX-13 / PARENTS-AS-CONCEPTS] Флаг ON → родители main-концептов
         // становятся ПОЛНОЦЕННЫМИ концептами нового раунда: полный цикл поиска
         // (multi-pass + Phase 2 re-rank + все бусты + coverageFilter) с
-        // фильтром СОЧЕТАНИЯ (N=1 → 1; N=2 → ОБА; N≥3 → ≥2 разных) в
-        // заголовке/цепочке. Прежний заголовочный скан (executeChapterExplosion
+        // проверкой сочетаний и обязательных исходных концептов в главе.
+        // Прежний заголовочный скан (executeChapterExplosion
         // с формулой 50+30p+15b) остаётся каналом отката (флаг OFF).
         // [ВОЛНА 10 / DOMAIN-R2] explosion-канал раунда 2 (skipParentsRound,
         // волна 9) удалён: раунд 2 теперь — доменный проход по ОРИГИНАЛЬНЫМ
@@ -1893,7 +1862,7 @@ export class LibraryExtendedPass {
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
         if (qs.execution?.signal.aborted || qs.deferredPassScheduled) return;
         const continuation = qs.parentBodyContinuation;
-        const ctx = qs.deferredCtx ?? (continuation ? {
+        const ctx: DeferredPassCtx | null = qs.deferredCtx ?? (continuation ? {
             concepts: continuation.concepts, opts: continuation.opts, scoreTokens: continuation.scoreTokens,
             minHits: qs.se.extendedPassMinCandidates ?? 5, qs,
         } : null);
@@ -1912,9 +1881,11 @@ export class LibraryExtendedPass {
             DebugLogger.lib?.debug?.('[Ф3/HF11] фоновый проход не запускается: нет курсора/полки');
             return;
         }
-        if (!continuation && supportedResultCount(shelf) >= ctx.minHits) {
+        const sourceCount = ctx.minSources ? supportedSourceCount(shelf) : null;
+        const diversitySatisfied = !ctx.minSources || sourceCount === null || sourceCount >= ctx.minSources;
+        if (!continuation && supportedResultCount(shelf) >= ctx.minHits && diversitySatisfied) {
             DebugLogger.lib?.info?.('[Ф3/HF11] фоновый проход не нужен: полка достаточна', {
-                shelfCount: shelf.length, minHits: ctx.minHits,
+                shelfCount: shelf.length, minHits: ctx.minHits, supportedSources: sourceCount, minSources: ctx.minSources,
             });
             return;
         }
@@ -1928,6 +1899,7 @@ export class LibraryExtendedPass {
             parentContinuation: !!continuation,
             shelfCount: shelf.length,
             minHits: ctx.minHits,
+            supportedSources: sourceCount, minSources: ctx.minSources,
             cursorId: cursor.cursorId,
         });
         // [ВОЛНА 9 / DEEP-YIELD] Отложенный кооперативный старт вместо
@@ -2184,6 +2156,10 @@ export class LibraryExtendedPass {
         const t0 = Date.now();
         const cursor = bundle.cursor;
         const cursorId = cursor?.cursorId;
+        // Parent proof objects may be mutated in-place while the asynchronous
+        // continuation runs. Preserve what the shelf displayed before awaiting.
+        const parentLevelBefore = new Map((cursor?.shelf ?? []).map(entry => [entry,
+            entry.originalBodyEvidence?.current?.() === false ? -1 : entry.originalBodyEvidence?.parentProximity?.level ?? -1]));
         this.host._activeExpansionCursorId = cursorId;
         try {
             // [Ф3/HF11] Ядро без трейса; trace=null — фоновый проход не
@@ -2278,27 +2254,68 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, searchRequirements(ctx.concepts, ctx.qs), ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' '));
-            if (newEntries.length === 0) {
-                debug?.info?.('[Ф3/HF11] фоновый проход: все кандидаты уже на полке (дедуп)', {
-                    candidates: candidates.length, durationMs: Date.now() - t0,
-                });
-                return 0;
-            }
+            const requirements = searchRequirements(ctx.concepts, ctx.qs);
+            const query = ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, requirements, query);
             // [HOTFIX-9/FIX-1] Бейджи «без перевода» для новых записей — тот же
             // fast-path, что и для родной полки (extractPdfWikilink из заголовка).
-            try {
+            if (newEntries.length) try {
                 await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
             if (bundle.cursor !== cursor) return 0;
             newEntries = newEntries.filter(e => !e.parentCandidate ||
                 (e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() !== false));
-            if (!newEntries.length) return 0;
+            // A resumed parent route may strengthen evidence for a chapter that
+            // is already displayed. Refresh that entry in place without moving
+            // the cursor or adding another row. Do this only after the last
+            // await and re-check the proof guard immediately before mutation.
+            const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            let updated = 0;
+            for (const candidate of candidates) {
+                qs.execution?.check();
+                const entry = existing.get(shelfEntryKey({ outlinePath: candidate.filePath, heading: candidate.heading }));
+                const proof = candidate.originalBodyEvidence;
+                if (!entry || !proof || proof.status !== 'confirmed' || proof.current?.() === false) continue;
+                const previous = entry.originalBodyEvidence;
+                // The continuation can mutate the exact proof object already
+                // referenced by the shelf. Compare with its last displayed
+                // quality snapshot, not that now-mutated proof object.
+                const oldProximity = entry.retrievalQuality?.proximity
+                    ?? (previous !== proof ? previous?.proximity : undefined);
+                const oldLevel = previous?.current?.() === false ? -1 : oldProximity?.level ?? -1;
+                const newLevel = proof.proximity?.level ?? -1;
+                const improved = newLevel > oldLevel || (newLevel === oldLevel && newLevel >= 0
+                    && (proof.proximity?.span ?? Infinity) < (oldProximity?.span ?? Infinity));
+                const parentImproved = (proof.parentProximity?.level ?? -1) > (parentLevelBefore.get(entry) ?? -1);
+                if (!improved && !parentImproved) continue;
+                const support = proof.pages.map(p => p.snippet).join('\n\n');
+                const quality = assessRetrieval(candidate.heading, support, requirements, query, {
+                    pages: proof.pages.map(p => ({ page: p.page, text: p.snippet })),
+                    chapter: { from: proof.from, to: proof.to, verified: true },
+                });
+                if (proof.current?.() === false) continue;
+                entry.originalBodyEvidence = proof;
+                if (qualityRank(quality) >= qualityRank(entry.retrievalQuality)) entry.retrievalQuality = quality;
+                entry.matchExcerpt = quality.evidence || support || undefined;
+                entry.mapRescuePages = proof.pages.map(p => p.page);
+                entry.queryEvidence = candidate.queryEvidence;
+                updated++;
+            }
+            if (!newEntries.length && !updated) return 0;
             cursor.shelf.push(...newEntries);
+            // Reorder only the parent rows; keep other rows stable and preserve
+            // the selected entry by identity when its position changes.
+            const currentEntry = cursor.currentIndex >= 0 ? cursor.shelf[cursor.currentIndex] : undefined;
+            const parentPositions = cursor.shelf.flatMap((entry, index) => entry.parentCandidate ? [index] : []);
+            const parentRows = parentPositions.map(index => cursor.shelf[index]);
+            parentRows.sort((a, b) => compareEvidencePriority(a, b));
+            parentPositions.forEach((position, index) => { cursor.shelf[position] = parentRows[index]; });
+            if (currentEntry) cursor.currentIndex = cursor.shelf.indexOf(currentEntry);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11] фоновый проход: главы ПОДГРУЖЕНЫ в полку', {
                 added: newEntries.length,
+                updated,
                 shelfCount: cursor.shelf.length,
                 topAdded: newEntries.slice(0, 5).map(e => ({
                     heading: e.heading.slice(0, 50), book: e.bookName.slice(0, 30), score: Math.round(e.score),
@@ -2310,6 +2327,7 @@ export class LibraryExtendedPass {
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
                 if (qs.execution?.needsYield()) await qs.execution.yield();
+                if (bundle.cursor !== cursor) return newEntries.length;
 
                 try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
             }

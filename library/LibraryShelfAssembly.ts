@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle, compareEvidencePriority } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -48,7 +48,7 @@ export class LibraryShelfAssembly {
         qs: QueryState, // состояние запроса (preferKind, настройки)
     ): { selected: Candidate[]; unselected: Candidate[] } {
         const ordered = candidates.filter(c => !opts.forceBook || c.filePath === opts.forceBook)
-            .slice().sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality)
+            .slice().sort((a, b) => compareEvidencePriority(a, b)
                 || candidateOrderComparator(a, b));
         const selected: Candidate[] = [], seen = new Set<string>();
         const perBook = new Map<string, number>();

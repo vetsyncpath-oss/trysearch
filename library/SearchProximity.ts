@@ -15,20 +15,31 @@ export interface ProximityScore {
 const has = (text: string, c: ProximityConcept) => c.terms.some(t => searchAliasCount(text, t, c.abbreviations ?? [], 1) > 0);
 /** Minimal token span; alternatives are OR within a concept, never extra concepts. */
 function phraseSpan(text: string, concepts: readonly ProximityConcept[]): number | undefined {
-    if (concepts.length < 2) return undefined;
+    if (!concepts.length) return undefined;
     if (!concepts.every(c => has(text, c))) return undefined;
     const maxSpan = concepts.reduce((n, c) => n + Math.max(1, ...c.terms.map(t => (t.match(/[\p{L}\p{N}]+/gu) ?? []).length)), 0) + 2 * (concepts.length - 1);
-    const words = text.match(/[\p{L}\p{N}]+/gu) ?? [];
-    const occurrences: Array<{ start: number; end: number; concept: number }> = [];
+    const tokens = [...text.matchAll(/[\p{L}\p{N}]+/gu)];
+    const words = tokens.map(t => t[0]);
+    // A short token distance across sentences is not a phrase. Use the same
+    // sentence/paragraph boundaries as the underlying phrase matcher.
+    const sentence: number[] = [];
+    for (let i = 0, current = 0; i < tokens.length; i++) {
+        if (i && /[.!?;:。！？]|\n\s*\n/.test(text.slice(tokens[i - 1].index! + tokens[i - 1][0].length, tokens[i].index))) current++;
+        sentence.push(current);
+    }
+    const occurrences: Array<{ start: number; end: number; concept: number; sentence: number }> = [];
     concepts.forEach((c, concept) => {
         const seen = new Set<string>();
         for (const alias of c.terms) {
             const parts = alias.match(/[\p{L}\p{N}]+/gu) ?? [];
             if (!parts.length) continue;
+            // A one-word match is a paragraph hit, not a multiword phrase.
+            if (concepts.length === 1 && parts.length < 2) continue;
             for (let i = 0; i + parts.length <= words.length; i++) {
+                if (sentence[i] !== sentence[i + parts.length - 1]) continue;
                 if (!parts.every((part, j) => searchAliasCount(words[i + j], part, c.abbreviations ?? [], 1) > 0)) continue;
                 const key = `${i}:${i + parts.length}`;
-                if (!seen.has(key)) { occurrences.push({ start: i, end: i + parts.length, concept }); seen.add(key); }
+                if (!seen.has(key)) { occurrences.push({ start: i, end: i + parts.length, concept, sentence: sentence[i] }); seen.add(key); }
             }
         }
     });
@@ -36,7 +47,7 @@ function phraseSpan(text: string, concepts: readonly ProximityConcept[]): number
     const counts = new Map<number, number>(); let left = 0, best = Infinity;
     for (let right = 0; right < occurrences.length; right++) {
         const r = occurrences[right]; counts.set(r.concept, (counts.get(r.concept) ?? 0) + 1);
-        while (left < right && r.start - occurrences[left].start > maxSpan) {
+        while (left < right && (r.sentence !== occurrences[left].sentence || r.start - occurrences[left].start > maxSpan)) {
             const l = occurrences[left++]; const n = counts.get(l.concept)! - 1;
             if (n) counts.set(l.concept, n); else counts.delete(l.concept);
         }
