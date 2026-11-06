@@ -113,7 +113,7 @@ test('candidate-only shelf shows an honest source label and opens the shelf', ()
   assert.equal(opened, true);
 });
 
-test('weak shelf entries visibly identify conflicts and remain manually openable', () => {
+test('weak shelf entries remain manually openable without a weak-candidate badge', () => {
   const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null, shelfDisplayText });
   const ui = new C(), root = new Element(), dropdown = new Element(), entry = {
     heading: 'Другая глава', outlinePath: 'book.md', score: 1,
@@ -121,19 +121,19 @@ test('weak shelf entries visibly identify conflicts and remain manually openable
   };
   let opened = false; ui.switchShelfEntry = () => { opened = true; }; ui.view = {};
   ui.renderShelfEntry(root, entry, 0, { shelfCurrentIndex: -1, cursor: {} }, 'msg', dropdown, new Element());
-  assert.match(root.querySelector('.ai-lib-shelf-entry-partial').text, /Слабый кандидат/);
-  const item = root.querySelector('.ai-lib-shelf-entry'); assert.match(item.attributes.title, /другой вид/);
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-partial'), null);
+  const item = root.querySelector('.ai-lib-shelf-entry'); assert.doesNotMatch(item.attributes?.title ?? '', /Слабый кандидат|не проверен/);
   item.onclick({ preventDefault() {}, stopImmediatePropagation() {} }); assert.equal(opened, true);
 });
 
-test('an unchecked candidate is explained as unchecked rather than labelled weak', () => {
+test('an unchecked candidate has no weak or unchecked label', () => {
   const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null, shelfDisplayText });
   const ui = new C(), root = new Element(); ui.view = {};
   const entry = { heading:'Treatment',outlinePath:'book.md',score:1,isWeakAlternative:true,needsSourceCheck:true,
     retrievalQuality:{status:'direct',reason:'local-source-evidence',missing:[]} };
   ui.renderShelfEntry(root,entry,0,{shelfCurrentIndex:-1,cursor:{}},'msg',new Element(),new Element());
   assert.equal(root.querySelector('.ai-lib-shelf-entry-partial'),null);
-  assert.match(root.querySelector('.ai-lib-shelf-entry').attributes.title,/ещё не проверен/);
+  assert.doesNotMatch(root.querySelector('.ai-lib-shelf-entry').attributes?.title ?? '',/слабый кандидат|не проверен/i);
 });
 
 test('shelf shows readable Markdown and a complete preview window with the body parent in one tooltip', () => {
