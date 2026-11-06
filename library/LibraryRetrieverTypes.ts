@@ -356,6 +356,8 @@ export interface ShelfEntry {
      * Empty array for flat outlines (no hierarchy).
      */
     headingChain?: string[];
+    /** Closest outline ancestor for display only; does not affect relevance. */
+    displayParentHeading?: string;
     score: number;
     pdfLinktext?: string;
     page?: number;
@@ -805,6 +807,8 @@ export interface OutlineMatch {
     bookName: string;
     heading: string;
     headingRaw: string;
+    /** Closest enclosing outline heading, used only by the shelf tooltip. */
+    displayParentHeading?: string;
     chapterFrom: number;
     chapterTo: number;
     /** False means chapterTo is only the latest observed page, not a proven end. */

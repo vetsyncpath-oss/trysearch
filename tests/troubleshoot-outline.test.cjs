@@ -30,6 +30,17 @@ test('unknown last chapter end includes the requested anchor but is not claimed 
  const result=await outline.resolveOutlineFromPaths(f.app,state(),['book.md'],'Book.pdf',51);
  assert.equal(result.heading,'Last [[Book.pdf#page=50]]');assert.equal(result.chapterTo,51);assert.equal(result.chapterEndKnown,false);
 });
+test('body outline resolution carries the correct immediate parent in both modes, including repeated titles',async()=>{
+ const f=fixture({'book.md':'# Book\n## Part A\n### Chapter one\n[[Book.pdf#page=1]]\n#### Repeated topic\n[[Book.pdf#page=2]]\n### Chapter two\n[[Book.pdf#page=11]]\n#### Repeated topic\n[[Book.pdf#page=12]]\n### Chapter three\n[[Book.pdf#page=21]]\n#### Repeated topic\n[[Book.pdf#page=22]]\n### Chapter four\n[[Book.pdf#page=31]]'});
+ const s=state();
+ const ordinary=await outline.resolveOutlineFromPaths(f.app,s,['book.md'],'Book.pdf',22);
+ assert.equal(ordinary.heading,'Chapter three');
+ assert.equal(ordinary.displayParentHeading,'Part A');
+ const api={searchLibrary:async()=>[{filePath:'book.md'}]};
+ const concentrated=await outline.resolveConcentrationChapterForPdfPage(f.app,f.plugin,s,api,'Book.pdf',22);
+ assert.equal(concentrated.heading,'Repeated topic');
+ assert.equal(concentrated.displayParentHeading,'Chapter three');
+});
 test('preamble of new part never refers back to the chapter of the old part',()=>{
  const h=[{level:2,heading:'Part one',page:1},{level:3,heading:'Chapter one',page:5},{level:2,heading:'Part two',page:50},{level:3,heading:'Chapter two',page:60}];
  const r=scoring.resolveConcentrationChapter(h,55,3);

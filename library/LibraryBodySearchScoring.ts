@@ -101,6 +101,8 @@ export interface ConcentrationChapter {
     resolvedTopic: string;
     /** Уровень пилюли, давшей resolvedTopic (диагностика). */
     resolvedLevel: number;
+    /** Identity in the original heading list, including repeated titles. */
+    resolvedHeadingIndex: number;
 }
 
 // ============================================================================
@@ -302,5 +304,6 @@ export function resolveConcentrationChapter(
         chapterTitle,
         resolvedTopic,
         resolvedLevel: resolved.level,
+        resolvedHeadingIndex: headings.indexOf(resolved),
     };
 }

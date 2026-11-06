@@ -1010,6 +1010,7 @@ export async function resolveOutlineFromPaths(
             bookName,
             heading: match.heading,
             headingRaw: match.heading,
+            displayParentHeading: buildHeadingChain(headings, headings.indexOf(match))[0],
             chapterFrom: match.page!,
             chapterTo,
             headingPage: match.page!,
@@ -1312,6 +1313,7 @@ export async function resolveConcentrationChapterForPdfPage(
             bookName,
             heading: section.resolvedTopic, // заголовок записи (Р4-2)
             headingRaw: section.resolvedTopic,
+            displayParentHeading: buildHeadingChain(headings, headings.indexOf(matchingHeadings[section.resolvedHeadingIndex]))[0],
             chapterFrom: section.from,
             chapterTo: section.to,
             evidenceTo: section.evidenceTo,

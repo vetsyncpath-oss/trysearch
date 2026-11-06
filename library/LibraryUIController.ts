@@ -1,4 +1,5 @@
 import { shelfPreview } from './ShelfPreview';
+import { shelfDisplayText } from './ShelfDisplay';
 import { prepareShelfNavigation } from './ShelfNavigation';
 // ============================================================================
 //  LibraryUIController.ts
@@ -1354,7 +1355,8 @@ export class LibraryUIController {
             const queryLow = searchState.query.toLowerCase();
             searchState.filteredIndices = shelf.map((entry, index) => ({
                 index,
-                score: !queryLow ? 1 : entry.heading.toLowerCase().includes(queryLow) ? 2
+                score: !queryLow ? 1 : (entry.heading.toLowerCase().includes(queryLow)
+                    || shelfDisplayText(entry.heading).toLowerCase().includes(queryLow)) ? 2
                     : entry.bookName.toLowerCase().includes(queryLow) ? 1 : 0,
             })).filter(item => item.score > 0)
                 .sort((a, b) => b.score - a.score)
@@ -1741,6 +1743,7 @@ export class LibraryUIController {
         // только ближайший родитель, без полного breadcrumb). Это даёт контекст, в
         // какой секции находится глава, не раздувая tooltip.
         const preview = shelfPreview(entry, footer.cursor?.searchRequirements ?? []);
+        const displayHeading = shelfDisplayText(entry.heading);
         const tooltipParts: string[] = [];
         if (entry.isWeakAlternative) {
             const reason = entry.retrievalQuality?.reason;
@@ -1754,15 +1757,10 @@ export class LibraryUIController {
         // Parental section — ближайший родитель (headingChain[0]), 1 строка.
         // headingChain[length-1] = H1 (корневой, слишком общий) — не показываем.
         // Breadcrumb с ← убран — был избыточен.
-        const chain = entry.headingChain;
-        if (chain && chain.length > 0) {
-            const cleanParent = chain[0]
-                .replace(/\[\[[^\]]*\]\]/g, '')
-                .replace(/&offset=.*$/g, '')
-                .trim();
-            if (cleanParent) {
-                tooltipParts.push(`📁 ${cleanParent}`);
-            }
+        const parent = entry.headingChain?.[0] || entry.displayParentHeading || entry.chapterTitle;
+        const cleanParent = shelfDisplayText(parent || '');
+        if (cleanParent && cleanParent.toLowerCase() !== displayHeading.toLowerCase()) {
+            tooltipParts.push(`📁 ${cleanParent}`);
         }
 
         // Pages (1 line)
@@ -1776,7 +1774,7 @@ export class LibraryUIController {
         // [v1.2.1] Removed "★ топ-матч" from tooltip — user doesn't want it here.
         const statusParts: string[] = [];
         if (isBodyShelf) statusParts.push('🔎 body search');
-        if (hasNoTranslation) statusParts.push('⚠ нет перевода');
+        if (hasNoTranslation) statusParts.push('⚠ Нет перевода PDF');
         if (isExtendedPass) statusParts.push('🔎+ подгружено расширенным поиском');
         if (isReferences) statusParts.push('📚 страница литературы');
         if (statusParts.length > 0) tooltipParts.push(statusParts.join(' · '));
@@ -1798,15 +1796,6 @@ export class LibraryUIController {
             item.createSpan({
                 cls: 'ai-lib-shelf-entry-body-badge',
                 text: '🔎',
-            });
-        }
-
-        // [AUDIT UX-7] No-translation badge — ⚠ после иконки статуса.
-        // [Q16 FIX] No title on child — parent title covers everything.
-        if (hasNoTranslation) {
-            item.createSpan({
-                cls: 'ai-lib-shelf-entry-no-trans-badge',
-                text: '⚠',
             });
         }
 
@@ -1832,40 +1821,26 @@ export class LibraryUIController {
 
         // Heading с подсветкой matchedTerms (если есть) или searchQuery.
         const headingEl = item.createSpan({ cls: 'ai-lib-shelf-entry-heading' });
-        if (entry.isWeakAlternative) {
-            item.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: ' · Слабый кандидат' });
-        } else if (entry.retrievalQuality?.status === 'partial') {
-            item.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: ' · Частичное совпадение' });
-        }
         if (entry.matchedTerms && Array.isArray(entry.matchedTerms) && entry.matchedTerms.length > 0) {
-            this.renderHighlightedHeading(headingEl, entry.heading, entry.matchedTerms);
+            this.renderHighlightedHeading(headingEl, displayHeading, entry.matchedTerms);
         } else if (searchQuery) {
             // [PDF-MINI-SEARCH] Highlight поискового запроса в heading.
-            this.renderSearchHighlight(headingEl, entry.heading, searchQuery);
+            this.renderSearchHighlight(headingEl, displayHeading, searchQuery);
         } else {
-            headingEl.setText(entry.heading);
+            headingEl.setText(displayHeading);
+        }
+        if (entry.isWeakAlternative) {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Слабый кандидат' });
+        } else if (entry.retrievalQuality?.status === 'partial') {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Частичное совпадение' });
+        }
+        if (hasNoTranslation) {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-no-trans-badge', text: 'Нет перевода PDF' });
         }
 
-        if (preview) {
+        if (preview && preview.label === 'Фрагмент') {
             const previewEl = headingEl.createSpan({ cls: 'ai-lib-shelf-entry-preview' });
-            previewEl.style.cssText = 'display:block;white-space:normal;font-size:0.85em;line-height:1.35;opacity:0.85';
-            previewEl.createSpan({ text: `${preview.label}: ` });
-            const textEl = previewEl.createSpan();
-            this.renderHighlightedHeading(textEl, preview.text, preview.matchedTerms);
-        }
-
-        // [Ф2b / Р4-2] Подзаголовок записи — объемлющая L-пилюля (только при
-        // deepSearchConcentrationMode; отличается от заголовка): «LEUKON» +
-        // серый «CHAPTER 117 · Гематология лагоморфов». Текст — через
-        // textContent (createSpan text), как у всех элементов полки —
-        // пользовательский ввод сюда не попадает, XSS-поверхность отсутствует.
-        // Стиль .ai-lib-shelf-entry-chapter-title — приглушённый серый мелкий
-        // (styles.css плагина; в срез аудора styles.css не входит).
-        if (entry.chapterTitle && entry.chapterTitle !== entry.heading) {
-            item.createSpan({
-                cls: 'ai-lib-shelf-entry-chapter-title',
-                text: entry.chapterTitle,
-            });
+            this.renderHighlightedHeading(previewEl, preview.text, preview.matchedTerms);
         }
 
         // Score индикатор (опционально, для отладки релевантности).

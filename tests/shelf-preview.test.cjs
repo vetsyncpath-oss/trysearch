@@ -2,6 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {load}=require('./runtime.cjs');
 const {shelfPreview}=load('library/ShelfPreview');
+const {shelfDisplayText}=load('library/ShelfDisplay');
 const q=load('library/RetrievalQuality');
 const requirements=[{source:'анемия',terms:['анемия','anemia'],abbreviations:[]}];
 const entry={outlinePath:'book.md',heading:'Epoetin alfa',score:10};
@@ -40,4 +41,9 @@ test('revalidation retains five source-backed candidates even without legacy mat
 test('preview highlights both the main concept and its aliased aspect',()=>{
  const p=shelfPreview({...entry,matchExcerpt:'Trichoblastoma: microscopic morphology.'},[{source:'трихобластома',terms:['trichoblastoma'],aspects:[{source:'морфология',terms:['microscopic morphology']}]}]);
  assert.deepEqual(p.matchedTerms,['Trichoblastoma','microscopic morphology']);
+});
+test('display formatting preserves meaningful names, aliases, page references and paragraphs',()=>{
+ assert.equal(shelfDisplayText('## **Renal** [[folder/Note#part|failure]] [[Book.pdf#page=42]]'), 'Renal failure стр. 42');
+ assert.equal(shelfDisplayText('First.\n\n- **Second** [source](https://example.com)\n- Third',true), 'First.\n\n• Second source\n• Third');
+ assert.equal(shelfDisplayText('GENE_NAME and _italic_'), 'GENE_NAME and italic');
 });

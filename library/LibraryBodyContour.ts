@@ -1188,6 +1188,7 @@ export class LibraryBodyContour {
                 bookName: p.outline?.bookName ?? this.host.noteName(p.m.transFilePath),
                 heading: p.heading,
                 headingRaw: p.outline?.headingRaw ?? '',
+                displayParentHeading: p.outline?.displayParentHeading,
                 score: p.score,
                 // [Ф2 / III.3.3] kind записи body-полки — из kind-кэша (флаг ON).
                 // Если outline-резолв удался — это глава книги; без outline —

@@ -1,6 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { methodClass } = require('./runtime.cjs');
+const { methodClass, load } = require('./runtime.cjs');
+const { shelfDisplayText } = load('library/ShelfDisplay');
+const { shelfPreview } = load('library/ShelfPreview');
 
 // Minimal Obsidian DOM: exercise the actual dropdown handlers and rerenders.
 class Element {
@@ -26,7 +28,7 @@ class Element {
   focus() {}
 }
 const Notice = class { constructor() {} };
-const UI = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['toggleBooksDropdown', 'openShelfEntryDirect'], { Notice });
+const UI = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['toggleBooksDropdown', 'openShelfEntryDirect'], { Notice, shelfDisplayText });
 
 function setupDropdown() {
   const previous = { window: global.window, document: global.document, setTimeout: global.setTimeout };
@@ -112,7 +114,7 @@ test('candidate-only shelf shows an honest source label and opens the shelf', ()
 });
 
 test('weak shelf entries visibly identify conflicts and remain manually openable', () => {
-  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null });
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null, shelfDisplayText });
   const ui = new C(), root = new Element(), dropdown = new Element(), entry = {
     heading: 'Другая глава', outlinePath: 'book.md', score: 1,
     isWeakAlternative: true, retrievalQuality: { status: 'partial', reason: 'species-conflict', missing: [] },
@@ -122,4 +124,45 @@ test('weak shelf entries visibly identify conflicts and remain manually openable
   assert.match(root.querySelector('.ai-lib-shelf-entry-partial').text, /Слабый кандидат/);
   const item = root.querySelector('.ai-lib-shelf-entry'); assert.match(item.attributes.title, /другой вид/);
   item.onclick({ preventDefault() {}, stopImmediatePropagation() {} }); assert.equal(opened, true);
+});
+
+test('shelf shows readable Markdown and a complete preview window with the body parent in one tooltip', () => {
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview, shelfDisplayText });
+  const ui = new C(), root = new Element(), dropdown = new Element();
+  const entry = {
+    heading: '**Treatment** [[Book.pdf#page=12|p.12]]', headingRaw: '**Treatment** [[Book.pdf#page=12|p.12]]',
+    displayParentHeading: '**Chapter 2** [[Book.pdf#page=1|p.1]]', outlinePath: 'book.md', score: 12,
+    matchExcerpt: 'First paragraph.\n\n**Second paragraph** with useful detail.',
+    retrievalQuality: { status: 'partial', reason: 'missing', missing: ['aspect'] }, hasTranslation: false,
+  };
+  ui.renderHighlightedHeading = (el, text) => el.setText(text);
+  ui.switchShelfEntry = () => {}; ui.view = {};
+  ui.renderShelfEntry(root, entry, 0, { shelfCurrentIndex: -1, cursor: { isBodyShelf: true } }, 'msg', dropdown, new Element());
+  const item = root.querySelector('.ai-lib-shelf-entry');
+  assert.match(item.attributes.title, /📁 Chapter 2 p\.1/);
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-heading').text, 'Treatment p.12');
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-preview').text, 'First paragraph.\n\nSecond paragraph with useful detail.');
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-partial').text, 'Частичное совпадение');
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-no-trans-badge').text, 'Нет перевода PDF');
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-chapter-title'), null);
+  assert.equal(entry.headingRaw, '**Treatment** [[Book.pdf#page=12|p.12]]');
+});
+
+test('old body cursors use their enclosing chapter as a tooltip, and no preview duplicates the heading', () => {
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview, shelfDisplayText });
+  const ui = new C(), root = new Element(); ui.view = {};
+  ui.renderShelfEntry(root, { heading: 'Topic', chapterTitle: '**Chapter**', score: 0 }, 0,
+    { shelfCurrentIndex: -1, cursor: { isBodyShelf: true } }, 'msg', new Element(), new Element());
+  assert.match(root.querySelector('.ai-lib-shelf-entry').attributes.title, /📁 Chapter/);
+  assert.equal(root.querySelector('.ai-lib-shelf-entry-preview'), null);
+});
+
+test('shelf filtering also matches the readable title when formatting splits a phrase', () => {
+  const f = setupDropdown();
+  try {
+    f.live.shelf = [f.entry('**Renal** failure', 1)];
+    f.ui.activeShelfDropdown.renderList();
+    f.inputText('Renal failure'); f.key('Enter');
+    assert.equal(f.switched().heading, '**Renal** failure');
+  } finally { f.restore(); }
 });
