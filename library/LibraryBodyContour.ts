@@ -433,7 +433,9 @@ export class LibraryBodyContour {
         // Теперь: если bodySearchCacheEnabled=true и plugin.bodySearchCache существует —
         // используем searchInFiles (ускорение 5-10с → 0.1-0.3с).
         // Fallback на findRareTerms при: cache disabled, cache miss, error.
-        const useCache = opts.forceBodySearch !== true && this.host.plugin.settings?.bodySearchCacheEnabled !== false;
+        // Force Deep selects the body-search route, not a cache bypass. A warm
+        // index can search the full scope before considering a linear fallback.
+        const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false;
         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
         let bodyMatches: BodyMatch[] = [];
         if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
@@ -541,6 +543,10 @@ export class LibraryBodyContour {
                             uncovered, {
                                 ...bodySearchOpts,
                                 forceLinear: true,
+                                // This is a supplemental pass, not the explicit
+                                // exhaustive fallback used after a cache miss.
+                                fullScan: false,
+                                maxFilesToScan: LINEAR_L1_MAX_FILES_DEFAULT,
                                 minConcepts: minConceptsPartial,
                                 // [KH-7 — часть 2] Полный набор для ре-верификации
                                 // AND на каждой странице Фазы 2 (additional-only
@@ -608,7 +614,7 @@ export class LibraryBodyContour {
                     // A global concept mask does not establish coverage of
                     // every file. When all concepts have postings somewhere,
                     // run a bounded vocabulary pass for independent recall.
-                    if (bodyMatches.length > 0 && qs.se.bodyLinearFallbackEnabled !== false
+                    if (bodyMatches.length > 0 && opts.forceBodySearch !== true && qs.se.bodyLinearFallbackEnabled !== false
                         && (!Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
                             || batch.conceptHitMask.every((hit: boolean) => hit))) {
                         try {
@@ -650,7 +656,7 @@ export class LibraryBodyContour {
                         // словарном индексе — для тега причины zero-hit записи
                         // (layer0-blindzone vs not-in-corpus) на терминале.
                         qs.bodyCacheAliasDiag = batch.aliasDiagnostics;
-                        if (qs.se.bodyLinearFallbackEnabled !== false) {
+                        if (qs.se.bodyLinearFallbackEnabled !== false || opts.forceBodySearch === true) {
                             const tLinear = Date.now();
                             bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                             // Кеш ВКЛЮЧЁН и searchInFiles отработал — emergency-IDF

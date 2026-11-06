@@ -4,6 +4,18 @@ const {methodClass,planner,load,DebugLogger,u,score}=require('./runtime.cjs');
 const chapter=load('library/ChapterSearch');
 const concept={source:'needle',terms:['needle'],class:'nosology',isMain:true,weight:1,synonyms:[]};
 
+test('forced deep body search uses the warm index and does not scan the corpus after a cache hit',async()=>{
+ const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['acquireBodyMatches'],
+  {...u,...planner,DebugLogger,isMainConcept:c=>c.isMain===true,LINEAR_L1_MAX_FILES_DEFAULT:60});
+ const hit={transFilePath:'book.translations.md',pdfPath:'book.pdf',page:1,score:1,snippet:'needle',perConcept:[true]};
+ const p=new C();let indexed=0,linear=0;
+ p.host={DEFAULT_MAX_HITS:5,plugin:{settings:{bodySearchCacheEnabled:true},bodySearchCache:{getDfCorpus:()=>null,
+  searchBatch:async()=>{indexed++;return {matches:[hit],conceptHitMask:[true]};}}},
+  translationIndex:{getAllTransPathsSync:()=>['book.translations.md'],findRareTerms:async()=>{linear++;return [];}}};
+ const result=await p.acquireBodyMatches([concept],{forceBodySearch:true},{se:{bodyLinearFallbackEnabled:true}});
+ assert.equal(indexed,1);assert.equal(linear,0);assert.deepEqual(result,[hit]);
+});
+
 test('a cache hit in one book does not hide a linear match in another book',async()=>{
  const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['acquireBodyMatches'],
   {...u,...planner,DebugLogger,isMainConcept:c=>c.isMain===true,LINEAR_L1_MAX_FILES_DEFAULT:60});

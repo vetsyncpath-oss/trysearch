@@ -111,14 +111,15 @@ test('forced body search does not stop at a domain-only result',async()=>{
  assert.equal(domains,0);assert.equal(full,1);assert.equal(result.hits[0].filePath,'full');
 });
 
-test('forced body pass selects complete linear mode even when the persistent cache is enabled',async()=>{
- const planner=load('library/LibrarySearchPlanner');let options;
+test('forced body pass falls back to complete linear mode when the cache has no hits',async()=>{
+ const planner=load('library/LibrarySearchPlanner');let options,cacheCalls=0;
  const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['acquireBodyMatches'],
   {...u,...score,DebugLogger,buildSearchPlan:planner.buildSearchPlan,planMatchesConcepts:planner.planMatchesConcepts,isMainConcept:c=>c.isMain===true});
- const p=new C();p.host={DEFAULT_MAX_HITS:5,plugin:{settings:{bodySearchCacheEnabled:true},bodySearchCache:{getDfCorpus:()=>null,searchBatch:()=>assert.fail('partial index must not gate full pass')}},
-  translationIndex:{findRareTerms:async(_c,opts)=>{options=opts;return [];}}};
- await p.acquireBodyMatches([concept('уремия')],{forceBodySearch:true},{se:{},trace:null});
- assert.equal(options.fullScan,true);assert.ok(options.maxFilesToScan>48);assert.equal(options.scopeFiles,undefined);
+ const p=new C();p.emergencyIdfRerank=async()=>{};
+ p.host={DEFAULT_MAX_HITS:5,plugin:{settings:{bodySearchCacheEnabled:true},bodySearchCache:{getDfCorpus:()=>null,searchBatch:async()=>{cacheCalls++;return {matches:[],conceptHitMask:[false]};}}},
+  translationIndex:{getAllTransPathsSync:()=>['book.translations.md'],findRareTerms:async(_c,opts)=>{options=opts;return [];}}};
+ await p.acquireBodyMatches([concept('уремия')],{forceBodySearch:true},{se:{bodyLinearFallbackEnabled:false},trace:null});
+ assert.equal(cacheCalls,1);assert.equal(options.fullScan,true);assert.ok(options.maxFilesToScan>48);assert.equal(options.scopeFiles,undefined);
 });
 
 test('deep candidate fallback reads the full note when no PDF link resolves',async()=>{
