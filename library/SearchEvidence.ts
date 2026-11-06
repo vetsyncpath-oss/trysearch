@@ -1,7 +1,7 @@
 import { searchAliasCount, foldYo, stripPdfWikilinks } from '../TextUtils';
 
 export type QueryEvidence = 'topic' | 'mention' | 'abbreviation' | 'related' | 'unverified';
-interface EvidenceConcept { terms: string[]; abbreviations?: string[]; isMain?: boolean; }
+interface EvidenceConcept { source?: string; terms: string[]; abbreviations?: string[]; isMain?: boolean; }
 export interface AliasEvidence { alias: string; field: string; conceptIndex: number; abbreviation: boolean; }
 
 /** Provider match labels are claims; only source fields may establish evidence. */
@@ -18,7 +18,8 @@ export function inspectSearchEvidence(
             const source = stripPdfWikilinks(text);
             for (const alias of c.terms) {
                 if (!alias.trim() || searchAliasCount(source, alias, c.abbreviations, 1) === 0) continue;
-                const abbreviation = (c.abbreviations ?? []).some(a => foldYo(a.toLowerCase()) === foldYo(alias.toLowerCase()));
+                const abbreviation = (c.abbreviations ?? []).some(a => foldYo(a.toLowerCase()) === foldYo(alias.toLowerCase()))
+                    || (alias.replace(/[^a-zа-яё0-9]/gi, '').length <= 3 && (c.source?.length ?? 999) > 3);
                 matches.push({ alias, field, conceptIndex: i, abbreviation });
                 if (!abbreviation && (!hasMain || c.isMain === true)) {
                     mention = true;
@@ -31,10 +32,34 @@ export function inspectSearchEvidence(
 }
 
 /** Count independently supported topics, not normalized scores or incidental mentions. */
-export function supportedResultCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string; current?: () => boolean } }[]): number {
-    return entries.filter(e => e.parentCandidate === true
-        ? e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() !== false
-        : e.queryEvidence === 'topic').length;
+export function supportedResultCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string; current?: () => boolean }; retrievalQuality?: import('./RetrievalQuality').RetrievalQuality; isWeakAlternative?: boolean; needsSourceCheck?: boolean; filePath?: string; outlinePath?: string; heading?: string }[]): number {
+    const seen = new Set<string>();
+    return entries.filter(e => {
+        if (e.isWeakAlternative || e.needsSourceCheck) return false;
+        if (e.retrievalQuality && e.retrievalQuality.status !== 'direct') return false;
+        const supported = e.retrievalQuality?.status === 'direct' || (e.parentCandidate === true
+            ? e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() !== false
+            : e.queryEvidence === 'topic');
+        if (!supported) return false;
+        const path = e.filePath ?? e.outlinePath;
+        if (!path || !e.heading) return true;
+        const key = `${path}::${stripPdfWikilinks(e.heading).toLowerCase().trim()}`;
+        if (seen.has(key)) return false;
+        seen.add(key); return true;
+    }).length;
+}
+
+/** Count source files independently of their number of matching headings.
+ * null means the caller lacks enough identities to make a diversity decision. */
+export function supportedSourceCount(entries: readonly { queryEvidence?: QueryEvidence; parentCandidate?: boolean; originalBodyEvidence?: { status: string; current?: () => boolean }; retrievalQuality?: import('./RetrievalQuality').RetrievalQuality; isWeakAlternative?: boolean; needsSourceCheck?: boolean; filePath?: string; outlinePath?: string; heading?: string }[]): number | null {
+    const sources = new Set<string>();
+    for (const entry of entries) {
+        if (!supportedResultCount([entry])) continue;
+        const path = (entry.filePath ?? entry.outlinePath ?? '').trim();
+        if (!path) return null;
+        sources.add(path.normalize('NFC').toLowerCase());
+    }
+    return sources.size;
 }
 
 /** The same domain factor must survive the final concentration aggregation. */

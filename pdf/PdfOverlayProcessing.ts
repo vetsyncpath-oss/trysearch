@@ -212,7 +212,9 @@ export function buildChromeIndex(
         if (!Array.isArray(items)) continue;
         for (const item of items) {
             if (!item || typeof item !== 'object') continue;
-            const t = item.r?.t ?? item.y ?? 0;
+            const t = item.r?.t ?? item.y;
+            // Missing geometry cannot establish that this is a running header.
+            if (typeof t !== 'number' || !Number.isFinite(t)) continue;
             // Top chrome: t < 0.05. Bottom chrome: t > 0.93.
             if (t >= 0.05 && t <= 0.93) continue;
 
@@ -238,13 +240,12 @@ export function buildChromeIndex(
         }
     }
 
-    // Chrome = appears on ≥3 distinct pages
-    // Извлекаем normalized текст из key (format: "tBucket::normalized")
+    // Keep position in the key. A running header and a body heading can have
+    // exactly the same text; a text-only index would discard both.
     const chromeTextsFinal = new Set<string>();
     for (const [key, info] of chromeCandidates) {
         if (info.pages.size >= 3) {
-            const normalized = key.split('::').slice(1).join('::');
-            chromeTextsFinal.add(normalized);
+            chromeTextsFinal.add(key);
         }
     }
 
@@ -279,7 +280,8 @@ export function isPageChrome(
     bodyFs: number | null = null,
 ): boolean {
     const l = item.r?.l ?? item.x ?? 0;
-    const t = item.r?.t ?? item.y ?? 0;
+    const t = item.r?.t ?? item.y;
+    const hasPosition = typeof t === 'number' && Number.isFinite(t);
     const fs = (item.ofs && item.ofs[0]) ?? item.fontSize ?? 0;
 
     // Правый край + верх/низ + крупный шрифт.
@@ -287,19 +289,23 @@ export function isPageChrome(
     const chromeFsMin = bodyFs !== null && bodyFs > 0
         ? bodyFs * 1.05
         : 10;
-    if (l > s.chromeLEdge && (t < s.chromeTTop || t > s.chromeTBottom) && fs > chromeFsMin) return true;
-    // Regex для типичных chrome-строк (русские/английские заголовки глав).
-    if (/^(ГЛАВА\s+\d+|РАЗДЕЛ\s+[IVX]+|Часть\s+\d+|CHAPTER\s+\d+|PART\s+[IVX]+)/i.test(text)) return true;
+    if (hasPosition && l > s.chromeLEdge && (t! < s.chromeTTop || t! > s.chromeTBottom) && fs > chromeFsMin) return true;
+    // A bare chapter label at the outer edge may be a running header. Do not
+    // discard actual chapter headings just because they start with "Chapter 3".
+    if (hasPosition && l > s.chromeLEdge && (t! < s.chromeTTop || t! > s.chromeTBottom)
+        && /^(?:ГЛАВА\s+\d+|РАЗДЕЛ\s+[IVX]+|Часть\s+\d+|CHAPTER\s+\d+|PART\s+[IVX]+)\s*$/i.test(text)) return true;
     // Номера страниц типа "1219.e3" или "182" у правого края.
     if (l > s.chromeLEdge && /^\d+(\.\w+)?$/.test(text)) return true;
 
     // [PHASE 2.2] Cross-page chrome index check.
-    if (chromeIndex && chromeIndex.size > 0 && text.length >= 3 && text.length <= 200) {
+    if (hasPosition && (t! < 0.05 || t! > 0.93)
+        && chromeIndex && chromeIndex.size > 0 && text.length >= 3 && text.length <= 200) {
         const normalized = text.toLowerCase()
             .replace(/\s+/g, ' ')
             .replace(/\d+/g, '#')
             .trim();
-        if (chromeIndex.has(normalized)) {
+        const bucket = Math.round(t! * 100);
+        if ([bucket - 1, bucket, bucket + 1].some(n => chromeIndex.has(`${n}::${normalized}`))) {
             DebugLogger.pdf.trace('isPageChrome: cross-page chrome match', { text: text.slice(0, 50), normalized });
             return true;
         }

@@ -1,7 +1,10 @@
+import { verifyCandidatePages } from './CandidatePageProof';
+import { assessRetrieval, searchRequirements, freshSearchBundle, isShelfAlternative } from './RetrievalQuality';
+import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
 import { countParentConceptsInText } from './LibraryScoring';
-import { inspectSearchEvidence, supportedResultCount, type AliasEvidence } from './SearchEvidence';
+import { inspectSearchEvidence, supportedResultCount, supportedSourceCount, type AliasEvidence } from './SearchEvidence';
 import { termPagesGet } from '../TextUtils';
 // ============================================================================
 //  LibraryCandidateCollector.ts — сборка кандидатов библиотечного поиска
@@ -420,6 +423,16 @@ export class LibraryCandidateCollector {
 
         // Sub-step 2: coverage-фильтр.
         const filtered = this.collectCoverageFilter(candidates, concepts, forceLibraryMode, qs, tr);
+        // Keep real, lower-scored sources as shelf-only alternatives even if
+        // the answer-quality filter rejects them. They are never primary hits.
+        const vault = this.host.app?.vault;
+        const reserve = candidates.filter(c => {
+            if (!Number.isFinite(c.score) || c.score <= 0 || !c.filePath || !c.heading) return false;
+            if (typeof vault?.getAbstractFileByPath !== 'function') return true;
+            try { return vault.getAbstractFileByPath(c.filePath) instanceof TFile; } catch { return false; }
+        })
+            .slice().sort((a, b) => b.score - a.score);
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...(qs.shelfCandidates ?? []), ...filtered, ...reserve]).slice(0, 96);
         // Отбраковки S2: coverage-фильтр (посылки/kept/dropped).
         tr?.funnel({ coverageKept: filtered.length, coverageDropped: candidates.length - filtered.length });
 
@@ -624,6 +637,13 @@ export class LibraryCandidateCollector {
             const file = this.host.app?.vault?.getAbstractFileByPath(r.filePath);
             const fm = file instanceof TFile ? this.host.app.metadataCache.getFileCache(file)?.frontmatter : null;
             if (fm) evidenceFields.push({ field: 'frontmatter', text: JSON.stringify(fm) });
+        }
+        const originalWords = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+        if (directionConflict(originalWords, heading)) {
+            DebugLogger.lib?.debug?.('candidate: rejected query contradiction', {
+                heading, reason: 'opposite-direction', query: originalWords,
+            });
+            return null;
         }
         const sourceEvidence = inspectSearchEvidence(evidenceFields, concepts);
         if (concepts.length > 0 && sourceEvidence.matches.length === 0) {
@@ -1305,6 +1325,12 @@ export class LibraryCandidateCollector {
                     const [first, ...rest] = corePages;
                     coPage = [...first].some(p => rest.every(s => s.has(p)));
                 }
+
+                // Preserve page addresses for bounded source verification before recovery.
+                const pageCounts = new Map<number, number>();
+                for (const pages of corePages) for (const page of pages) pageCounts.set(page, (pageCounts.get(page) ?? 0) + 1);
+                c.indexPageHints = { translationPath: transPath, from: rangeStart, to: rangeEnd,
+                    pages: [...pageCounts.keys()].sort((a, b) => pageCounts.get(b)! - pageCounts.get(a)! || a - b).slice(0, 3) };
 
                 // L1-результаты на кандидата (для трейса/дебага + L2).
                 (c as any).l1Presence = presence;
@@ -2076,6 +2102,7 @@ export class LibraryCandidateCollector {
                 && countParentConceptsInText([
                     stripPdfWikilinks(c.heading),
                     ...(sc.headingChain ?? []).map(h => stripPdfWikilinks(h)),
+                    stripPdfWikilinks(String(c.sectionText ?? '')),
                 ].join(' '), parentScope) >= 1;
             if (parentRetrievalCandidate) {
                 c.parentCandidate = true;
@@ -2535,6 +2562,12 @@ export class LibraryCandidateCollector {
         qs: QueryState, // состояние запроса (настройки, трейс)
     ): Promise<{ candidates: Candidate[]; fallbackBundle: LibraryBundle | null }> {
         qs.execution?.check();
+        const sourceExists = (c: Candidate): boolean => {
+            if (!c.filePath || !c.heading) return false;
+            const vault = this.host.app?.vault;
+            if (typeof vault?.getAbstractFileByPath !== 'function') return true;
+            try { return vault.getAbstractFileByPath(c.filePath) instanceof TFile; } catch { return false; }
+        };
         // В force library mode НЕ уходим в body fallback: пользователь явно
         // запросил режим библиотеки — используем существующих кандидатов, даже
         // если это только body-мэтчи или 0 heading-мэтчей. Body fallback
@@ -2602,11 +2635,42 @@ export class LibraryCandidateCollector {
             ? opts.deferredExtendedPass === true
             : qs.se.deferredExtendedPass === true)
             && opts.deepMode === true;
+        if (qs.plan || qs.roleTelemetry) {
+            const requirements = searchRequirements(concepts, qs);
+            const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            for (const c of candidates) {
+                const proof = c.originalBodyEvidence?.current?.() !== false
+                    ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
+                c.retrievalQuality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false ? {
+                    pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
+                } : undefined);
+            }
+        }
+        if (!supportedResultCount(candidates)) await verifyCandidatePages(this.host, candidates, concepts, qs);
+        // Capture alternatives before fallback can replace or return the primary pool.
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...candidates, ...(qs.shelfCandidates ?? [])].filter(sourceExists)).slice(0, 96);
         const supportedCount = supportedResultCount(candidates);
+        const sourceCount = supportedSourceCount(candidates);
+        const minSources = Math.min(3, minCandidates);
+        // Diversity is an asynchronous enrichment objective, never a reason to
+        // block an otherwise supported answer or override a requested book.
+        const diversityShortfall = deferredEnabled && qs.se.unifiedExtendedPass === true
+            && !opts.forceBook && supportedCount > 0 && sourceCount !== null && sourceCount < minSources;
+        DebugLogger.lib?.info?.('query requirement gate', {
+            candidates: candidates.length, supported: supportedCount,
+            supportedSources: sourceCount, minSources, diversityShortfall,
+            required: searchRequirements(concepts, qs).map(r => r.source),
+            soft: qs.plan?.R_soft.map(r => r.concept.source) ?? [],
+            top: candidates.slice(0, 3).map(c => ({ heading: c.heading, status: c.retrievalQuality?.status,
+                missing: c.retrievalQuality?.missing })),
+        });
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
-            candidatesCount: supportedCount,
-            minCandidates: qs.se.unifiedExtendedPass === true ? minCandidates : 1,
+            candidatesCount: diversityShortfall ? Math.min(supportedCount, minCandidates - 1) : supportedCount,
+            // Blocking fallback repairs missing answers; optional shelf refill
+            // may run deferred but must not delay an already supported result.
+            minCandidates: deferredEnabled ? minCandidates : 1,
             conceptsCount: concepts.length,
             forceLibraryMode: forceLibraryMode === true,
             extendedPassTried: qs.extendedPassTried === true,
@@ -2616,6 +2680,7 @@ export class LibraryCandidateCollector {
             // (finally), полка проверяется после её построения.
             qs.deferredCtx = {
                 concepts, opts, scoreTokens, minHits: minCandidates,
+                minSources: diversityShortfall ? minSources : undefined,
                 // Ссылка на qs исходного запроса: значения полей не мутируют
                 // после разбора, а SE-снапшот и домены доступны фоновой
                 // цепочке напрямую.
@@ -2633,6 +2698,7 @@ export class LibraryCandidateCollector {
             DebugLogger.lib?.info?.('[Ф3/HF11] filterAndFallback: кандидатов 1..N-1 → расширенный пасс ОТЛОЖЕН (ответ стартует сразу, расширение подгрузится в полку)', {
                 candidatesCount: candidates.length,
                 supportedCount,
+                supportedSources: sourceCount, minSources: diversityShortfall ? minSources : undefined,
                 minCandidates,
                 minHits: minCandidates,
             });
@@ -2646,7 +2712,8 @@ export class LibraryCandidateCollector {
             // ЕДИНЫЙ вызов цепочки (расширенный пасс + body). Анти-двойной-
             // запуск: если пасс уже сработал в этом же запросе,
             // runExtendedPass вернёт null и цепочка пойдёт в domain/body.
-            const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(concepts, opts, bundle, scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true }));
+            const chain = await awaitSearch(qs.execution, () => this.host.extendedPass.runQueryFallbackChain(concepts, opts, freshSearchBundle(bundle), scoreTokens, 'filterAndFallback-low-candidates', qs, { baselineExplosion: true }));
+            if (chain.bodyBundle) qs.supplementalBundle = chain.bodyBundle;
             if (chain.extendedCandidates.length > 0) {
                 // Confirmed recovery replaces an unsupported primary pool. Relative
                 // score=100 in that old pool is not comparable to recovered topics.
@@ -2672,7 +2739,7 @@ export class LibraryCandidateCollector {
                     afterDedup: candidates.length,
                     duplicatesRemoved: beforeMerge - candidates.length,
                 });
-            } else if (chain.bodyBundle && supportedCount === 0) {
+            } else if (chain.bodyBundle?.hits.length && supportedCount === 0) {
                 // With no supported topic, weak provider matches cannot veto body recovery.
                 qs.trace?.pass('bodyFallbackAfterExplosion'); // счётчик пассов
                 return { candidates: [], fallbackBundle: chain.bodyBundle };
@@ -2695,6 +2762,19 @@ export class LibraryCandidateCollector {
             }
         }
 
+        // Provider claims without source evidence may trigger recovery, never become output.
+        const beforeEvidenceGate = candidates.length;
+        const shelfRequirements = searchRequirements(concepts, qs);
+        candidates = candidates.filter(c => !['unverified', 'related', 'abbreviation'].includes(c.queryEvidence ?? '')
+            || isShelfAlternative(c.retrievalQuality, shelfRequirements)
+            || (c.originalBodyEvidence?.status === 'confirmed' && c.originalBodyEvidence.current?.() !== false));
+        if (beforeEvidenceGate !== candidates.length) {
+            DebugLogger.lib?.info?.('final candidate evidence gate', {
+                before: beforeEvidenceGate, kept: candidates.length,
+                reason: 'unverified-source',
+            });
+        }
+        qs.shelfCandidates = dedupCandidatesByShelfKey([...(qs.shelfCandidates ?? []), ...candidates].filter(sourceExists)).slice(0, 96);
         return { candidates, fallbackBundle: null };
     }
 

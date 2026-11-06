@@ -68,6 +68,8 @@ const WBS = '(?<![а-яёa-z0-9])';
  * (ConceptBuilder использует `?? source` fallback при чтении).
  */
 export interface IntentConcept {
+    /** Exact descriptive phrases consumed before standalone-token alias lookup. */
+    matchedPhrases?: string[];
     /** Список терминов для matching'а. Всегда [canonical subsubject term]. */
     terms: string[];
     /** Canonical subsubject term (то же, что terms[0]). */
@@ -99,6 +101,8 @@ export interface IntentConcept {
  * LibraryAliasDictionary.ts), который будет добавлен как implicit концепт.
  */
 export interface IntentPattern {
+    /** A bounded section-request phrase, whose words are not separate subjects. */
+    consumePhrase?: boolean;
     /** RegExp для матчинга intent'а в запросе. Always case-insensitive. */
     pattern: RegExp;
     /** Canonical subsubject term из SUBSUBJECT_TERMS. */
@@ -129,6 +133,24 @@ export interface IntentPattern {
 //    'профилактика', 'prevention', 'введение', 'introduction'.
 
 export const INTENT_PATTERNS: IntentPattern[] = [
+    // Section requests must be recognized as a unit before e.g. "картина"
+    // receives unrelated aliases picture/painting. No disease names here.
+    {
+        pattern: new RegExp(`${WBS}(?:морфологическ[а-яё]*\\s+(?:картин[а-яё]*|описани[а-яё]*|признак[а-яё]*|особенност[а-яё]*)|morpholog(?:ic|ical)\\s+(?:features?|appearance|picture|description))${WB}`, 'i'),
+        subsubject: 'морфология', weight: 1.5, description: 'morphological section request', consumePhrase: true,
+    },
+    {
+        pattern: new RegExp(`${WBS}(?:(?:гистологическ|гистопатологическ|микроскопическ)[а-яё]*\\s+(?:картин[а-яё]*|описани[а-яё]*|признак[а-яё]*|особенност[а-яё]*)|hist(?:olog|opatholog)(?:ic|ical)\\s+(?:features?|appearance|picture|description))${WB}`, 'i'),
+        subsubject: 'гистология', weight: 1.5, description: 'histological section request', consumePhrase: true,
+    },
+    {
+        pattern: new RegExp(`${WBS}(?:цитологическ[а-яё]*\\s+(?:картин[а-яё]*|описани[а-яё]*|признак[а-яё]*|особенност[а-яё]*)|cytolog(?:ic|ical)\\s+(?:features?|appearance|picture|description))${WB}`, 'i'),
+        subsubject: 'цитология', weight: 1.5, description: 'cytological section request', consumePhrase: true,
+    },
+    {
+        pattern: new RegExp(`${WBS}(?:клиническ[а-яё]*\\s+картин[а-яё]*|clinical\\s+(?:picture|presentation|features))${WB}`, 'i'),
+        subsubject: 'клинические признаки', weight: 1.5, description: 'clinical section request', consumePhrase: true,
+    },
     // ─── Therapeutic intent (RU) ─────────────────────────────────────────
     //  «чем лечить», «как лечить», «лекарство от/для», «препарат от/для»,
     //  bare «лечение» / «терапия» (also matches prepositional «лечении» etc.)
@@ -455,9 +477,13 @@ export function detectIntentConcepts(query: string): IntentConcept[] {
 
     const implicitConcepts: IntentConcept[] = [];
     const seenSubsubjects = new Set<string>();
+    const phraseRanges = INTENT_PATTERNS.filter(p => p.consumePhrase).flatMap(p =>
+        [...q.matchAll(new RegExp(p.pattern.source, 'gi'))].map(m => ({ from: m.index!, to: m.index! + m[0].length })));
 
     for (const intent of INTENT_PATTERNS) {
-        if (intent.pattern.test(q)) {
+        const matches = [...q.matchAll(new RegExp(intent.pattern.source, 'gi'))]
+            .filter(m => intent.consumePhrase || !phraseRanges.some(r => m.index! >= r.from && m.index! + m[0].length <= r.to));
+        if (matches.length) {
             // Дедупликация по canonical subsubject: если 2 паттерна матчат
             // одно и то же canonical term, создаём только один концепт.
             // (First match wins — порядок в INTENT_PATTERNS имеет значение
@@ -473,6 +499,7 @@ export function detectIntentConcepts(query: string): IntentConcept[] {
                 synonyms: [],
                 isImplicit: true,
                 intentDescription: intent.description,
+                ...(intent.consumePhrase ? { matchedPhrases: matches.map(m => m[0]) } : {}),
             });
         }
     }

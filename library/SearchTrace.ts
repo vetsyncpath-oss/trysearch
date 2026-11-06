@@ -174,10 +174,14 @@ export interface TraceFunnel {
  *   score      = finalScore / max(finalScore) × 100   ← нормализация :2170-2175
  */
 export interface CandidateTraceEntry {
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     heading: string;
     filePath: string;
     noteName: string;
     matchKind: string;
+    queryEvidence?: string;
+    parentCandidate?: boolean;
+    originalBodyStatus?: string;
     /** Нормализованный скор 0–100 (после :2170-2175).
      * [FIX P3-22 / OVERHAUL] Клампится в [0.01, 100] при записи: прежде
      * сюда протекали сырые канальные скоры (explosion до 155) и сентинел
@@ -435,6 +439,10 @@ export class TraceCollector {
                     filePath: String(c.filePath ?? ''),
                     noteName: String(c.noteName ?? ''),
                     matchKind: String(c.matchKind ?? ''),
+                    queryEvidence: c.queryEvidence,
+            retrievalQuality: c.retrievalQuality,
+                    parentCandidate: c.parentCandidate === true,
+                    originalBodyStatus: c.originalBodyEvidence?.status,
                     // [FIX P3-22 / OVERHAUL] Кламп в инвариант шкалы + сырое
                     // значение отдельно; сентинел -1 — только для genuinely
                     // отсутствующих скоров (не для NaN/Infinity — те
@@ -560,6 +568,9 @@ export interface SnapshotKeyInput {
     hits?: unknown;
     alternativesCount?: number;
     alternatives?: unknown;
+    shelf?: unknown;
+    navStatus?: string;
+    error?: string;
 }
 
 /** Из трейса вырезается всё, что является метрикой времени или снимком
@@ -600,6 +611,9 @@ export function bundleSnapshotKey(e: SnapshotKeyInput): string {
         source: e.source,
         searchPath: e.searchPath,
         hits: e.hits,
+        shelf: e.shelf,
+        navStatus: e.navStatus,
+        error: e.error,
         alternativesCount: e.alternativesCount,
         alternatives: e.alternatives,
     };

@@ -1,3 +1,4 @@
+import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -134,7 +135,8 @@ export class LibraryBodyContour {
     ): Promise<LibraryBundle> {
         opts.execution?.check();
         const debug = DebugLogger.lib;
-        const pageMaxChars = (opts as LibraryDeepOptions).pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
+        const pageMaxChars = (opts as LibraryGatherOptions).deep?.pageMaxChars
+            ?? (opts as LibraryDeepOptions).pageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS;
 
         let noteText: string | null = null;
         let notePath = target.outlinePath;
@@ -143,8 +145,10 @@ export class LibraryBodyContour {
             const file = this.host.app.vault.getAbstractFileByPath(target.outlinePath);
             if (file instanceof TFile) {
                 const content = await awaitSearch(opts.execution, () => this.host.app.vault.cachedRead(file));
-                // Извлекаем секцию под target.heading
-                noteText = this.host.chapterMap.extractSectionFromOutline(content, target.heading, target.headingRaw || '');
+                // This fallback promises the note itself. A selected outline
+                // heading often contains only a PDF link, while the useful
+                // summary is elsewhere in the same Markdown file.
+                noteText = content;
             }
         } catch (e) {
             opts.execution?.check();
@@ -162,16 +166,15 @@ export class LibraryBodyContour {
         }
 
         const clippedText = this.host.clip(noteText, pageMaxChars);
-        const rawCite = link?.raw ?? `[[${notePath}]]`;
+        const rawCite = `[[${notePath}]]`;
 
         bundle.hits.push({
             noteName: target.bookName,
             filePath: notePath,
             heading: target.heading,
-            text: `[Заметка без перевода PDF — используется содержимое outline-заметки]\n\n${clippedText}`,
+            text: clippedText,
             source: 'section',
-            pdfName: link?.linktext,
-            pdfPage: link?.page,
+            outlineNoteFallback: true,
             rawCite,
         });
         bundle.source = 'library';
@@ -249,19 +252,18 @@ export class LibraryBodyContour {
                 return;
             }
             const content = await this.host.app.vault.cachedRead(file);
-            const noteText = this.host.chapterMap.extractSectionFromOutline(content, entry.heading, entry.headingRaw || '');
+            const noteText = content;
             if (!noteText || !noteText.trim()) return;
 
             const clippedText = this.host.clip(noteText, maxChars);
-            const rawCite = link?.raw ?? `[[${entry.outlinePath}]]`;
+            const rawCite = `[[${entry.outlinePath}]]`;
             bundle.hits.push({
                 noteName: entry.bookName,
                 filePath: entry.outlinePath,
                 heading: entry.heading,
-                text: `[Заметка без перевода PDF — используется содержимое outline-заметки]\n\n${clippedText}`,
+                text: clippedText,
                 source: 'section',
-                pdfName: link?.linktext,
-                pdfPage: link?.page,
+                outlineNoteFallback: true,
                 rawCite,
             });
             bundle.source = 'library';
@@ -372,6 +374,10 @@ export class LibraryBodyContour {
                     : 1));
         const bodySearchOpts: any = {
             execution: qs.execution,
+            onIncomplete: (detail: NonNullable<LibraryBundle['searchIncomplete']>) => {
+                if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
+                    qs.searchIncomplete = detail;
+            },
             maxResults: maxHits * 5,
             minConcepts,
             // [P0-b / §10.3 стадии 4–5] full-AND v2 + драйверные кандидаты.
@@ -383,6 +389,12 @@ export class LibraryBodyContour {
             // поле из этих opts.
             referencesPolicy: qs.se.bodyReferencesPolicy === 'badge' ? 'badge' : 'exclude',
         };
+        if (opts.forceBodySearch === true) {
+            // The explicit/automatic full pass must not stop at the ordinary
+            // default cold-cache budget or at exact-index candidate postings.
+            bodySearchOpts.fullScan = true;
+            bodySearchOpts.maxFilesToScan = Number.MAX_SAFE_INTEGER;
+        }
         if (planHardIdx && planHardIdx.length > 1) {
             const ranges = new Map<string, ChapterRange[]>();
             bodySearchOpts.matchScope = 'chapter';
@@ -391,7 +403,7 @@ export class LibraryBodyContour {
                 if (known) return known;
                 const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveConcentrationChapterForPdfPage(pdfPath, page));
                 if (!outline || outline.evidenceTo == null) return null;
-                const range = { from: outline.chapterFrom, to: outline.evidenceTo, title: outline.chapterTitle };
+                const range = { from: outline.chapterFrom, to: outline.evidenceTo, title: outline.chapterTitle, verified: true };
                 if (!Number.isInteger(range.from) || !Number.isInteger(range.to)
                     || range.from! < 1 || range.from! > page || range.to! < page) return null;
                 const confirmed = range as ChapterRange;
@@ -420,7 +432,7 @@ export class LibraryBodyContour {
         // Теперь: если bodySearchCacheEnabled=true и plugin.bodySearchCache существует —
         // используем searchInFiles (ускорение 5-10с → 0.1-0.3с).
         // Fallback на findRareTerms при: cache disabled, cache miss, error.
-        const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false; // [Ф1] типизировано
+        const useCache = opts.forceBodySearch !== true && this.host.plugin.settings?.bodySearchCacheEnabled !== false;
         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
         let bodyMatches: BodyMatch[] = [];
         if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
@@ -438,10 +450,14 @@ export class LibraryBodyContour {
                 // скоринге). Пересечение пусто → честная пустота (rescue-раунд
                 // вызывателя); телеметрия — файлов отброшено (шаг 10).
                 if (planAligned && planHardIdx && planHardIdx.length > 0
-                    && typeof bodySearchCache.filesWithTerm === 'function') {
+                    && typeof bodySearchCache.filesWithTerm === 'function'
+                    && typeof bodySearchCache.hasIndexedFile === 'function') {
                     try {
                         const before = transPaths.length;
                         let preAnd: string[] | null = null;
+                        // An absent entry is unknown, not a negative posting.
+                        // searchBatch can rebuild these paths before examining text.
+                        const unknownPaths = transPaths.filter((path: string) => !bodySearchCache.hasIndexedFile(path));
                         // [§10.6] unindexed-концепт невидим termPages — его файлы
                         // НЕ ограничивают пересечение (верифицируется текстом
                         // стадий 4–5); иначе опечатка обнуляла бы F ложно.
@@ -449,7 +465,7 @@ export class LibraryBodyContour {
                             qs.execution?.check();
                             if (qs.execution?.needsYield()) await qs.execution.yield();
 
-                            if (p.unindexed) continue;
+                            if (p.unindexed || !planHardIdx.includes(p.idx)) continue;
                             const c = p.concept;
                             let filesOfConcept: Set<string> | null = null;
                             for (const term of c.terms) {
@@ -473,7 +489,7 @@ export class LibraryBodyContour {
                         }
                         if (preAnd !== null) {
                             const allowed = new Set(transPaths);
-                            preAnd = preAnd.filter(f => allowed.has(f));
+                            preAnd = [...new Set([...preAnd.filter(f => allowed.has(f)), ...unknownPaths])];
                             DebugLogger.lib?.info?.('[P0-b] file pre-AND (R_hard)', {
                                 filesBefore: before,
                                 filesAfter: preAnd.length,
@@ -661,7 +677,7 @@ export class LibraryBodyContour {
         // по Veterinary Surgical Oncology без перевода) больше не выполняется.
         // Применяется ТОЛЬКО при полном обходе (не в fast-path-скоупе —
         // анти-двойной-счёт III.5.6). Трейс-лог до/после — данные для ворот G4.
-        if (domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
+        if (bodyMatches.length > 0 && domainScope?.domainBoost === true && qs.se.domainPriorityMode === true) {
             const domains = this.host.intake.queryDomains(qs, concepts);
             if (domains.length > 0) {
                 try {
@@ -790,6 +806,8 @@ export class LibraryBodyContour {
                 topBookName, topOutlinePath } =
             await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
                 execution: qs.execution,
+                requirements: searchRequirements(concepts, qs),
+                qualityQuery: qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
                 reverseLookupLimit: maxHits * 5,
                 kindWarmup: qs.se.kindAwareCollection === true,
                 trace: qs.trace ?? null, // [W1 / SPECIES-BY-NAME] счётчик speciesPenaltyByName
@@ -799,6 +817,7 @@ export class LibraryBodyContour {
                 // [KS-4 / P0-d] база капа полки основного body-пути.
                 maxHits,
             }));
+        if (shelf.length === 0) return bundle;
 
         // [Ф2 / III.3.5 — C5-гэп] preResolveShelfTranslations для body-полки:
         // до Ф2 вызывался ТОЛЬКО из deep-резолва — записи body-полки оставались
@@ -836,11 +855,18 @@ export class LibraryBodyContour {
         source: { bookName: string; outlinePath: string; heading: string; pdfLinktext?: string },
     ): void {
         if (!source.pdfLinktext) return;
+        const proximityContext = evidence?.verified === true ? {
+            pages: evidence.pages.map(p => ({ page: p.page, text: p.snippet })), chapter: evidence,
+        } : undefined;
+        if (proximityContext) for (const hit of bundle.hits) {
+            if (hit.filePath === source.outlinePath && hit.heading === source.heading && hit.pdfName === source.pdfLinktext)
+                hit.proximityContext = proximityContext;
+        }
         for (const support of evidence?.pages ?? []) {
             if (bundle.hits.some(h => h.pdfName === source.pdfLinktext && h.pdfPage === support.page)) continue;
             bundle.hits.push({
                 noteName: source.bookName, filePath: source.outlinePath, heading: source.heading,
-                text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
+                proximityContext, text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,
                 rawCite: this.host.makeCiteWithAlias(source.pdfLinktext, support.page),
             });
         }
@@ -961,7 +987,7 @@ export class LibraryBodyContour {
             }
             try {
                 const entry = bsc && typeof bsc.get === 'function' ? await bsc.get(path) : null;
-                const pageCount = (entry as any)?.termPages?.size ?? 0;
+                const pageCount = (entry as any)?.pagesCount ?? 0;
                 result.set(path, pageCount > 0 && pageCount <= PSEUDO_CHAPTER_MAX_PAGES);
             } catch { result.set(path, false); }
         }
@@ -974,6 +1000,8 @@ export class LibraryBodyContour {
         concepts: Concept[] = [],
         opts: {
             execution?: import('./SearchExecution').SearchExecution;
+            requirements?: import('./RetrievalQuality').SearchRequirement[];
+            qualityQuery?: string;
             reverseLookupLimit?: number;
             kindWarmup?: boolean;
             /** [W1 / SPECIES-BY-NAME] Трейс вызывающего (qs.trace) — счётчик
@@ -1160,6 +1188,7 @@ export class LibraryBodyContour {
                 bookName: p.outline?.bookName ?? this.host.noteName(p.m.transFilePath),
                 heading: p.heading,
                 headingRaw: p.outline?.headingRaw ?? '',
+                displayParentHeading: p.outline?.displayParentHeading,
                 score: p.score,
                 // [Ф2 / III.3.3] kind записи body-полки — из kind-кэша (флаг ON).
                 // Если outline-резолв удался — это глава книги; без outline —
@@ -1236,8 +1265,18 @@ export class LibraryBodyContour {
         // visited/currentPage/isTopMatch пересчитываются по новым индексам.
         // Записи без outline-резолва (за REVERSE_LOOKUP_LIMIT) остаются
         // постраничными — поведение не хуже исходного.
+        if (opts.requirements?.length) for (const entry of shelf) {
+            const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n') ?? entry.matchExcerpt ?? '';
+            entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '', shelfProximityContext(entry));
+        }
         const pagesIn = shelf.length;
-        const dedupedShelf = dedupeBodyShelfByChapter(shelf);
+        // Pick the best evidence before collapsing pages, but count all pages
+        // of each chapter before filtering distinct results for display.
+        if (opts.requirements?.length) shelf.sort((a, b) =>
+            qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
+        const byChapter = dedupeBodyShelfByChapter(shelf);
+        const dedupedShelf = opts.requirements?.length
+            ? selectShelfEntries(byChapter, opts.requirements) : byChapter;
         if (dedupedShelf.length !== pagesIn) {
             DebugLogger.lib?.info?.('bodyBuildShelf: chapter dedup', {
                 pagesIn,
@@ -1255,50 +1294,6 @@ export class LibraryBodyContour {
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
             if (entry.chapterEvidence) entry.pageHits = entry.chapterEvidence.matchedPageCount;
-        }
-
-        // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
-        // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
-        // память страниц росла с полкой — KL-11-эвикция была мёртвой).
-        // Кап = max(maxHits × 3, 24): коэффициент 3 — запас для «расширить
-        // поиск» и курсорной навигации, 24 — нижняя планка для малых maxHits.
-        // Срез СНАЧАЛА, в текущем порядке пар (концентрация: двухполосная
-        // CD-сортировка :899 уже применена — усекается линейный хвост;
-        // не-концентрация: score-desc движка). Позиционные флаги
-        // (visited/currentPage/isTopMatch) относятся к голове полки (топ-3,
-        // pairs[0]) — усечение хвоста их не задевает.
-        // Счётчик «усечено N» — полпрозрачность (debug-лог + trace; инвариант 7:
-        // полка ≤ cap). Усечение ДО финализации — нормализуется итоговая партия.
-        const shelfCap = Math.max((opts.maxHits ?? this.host.DEFAULT_MAX_HITS) * 3, 24);
-        if (finalShelf.length > shelfCap) {
-            const truncatedCount = finalShelf.length - shelfCap;
-            // [KS-4] Срез хвоста: топ по двухполосной сортировке остаётся.
-            finalShelf.length = shelfCap;
-            opts.trace?.pass?.('shelfTruncated', truncatedCount);
-            DebugLogger.lib?.info?.('[KS-4] bodyBuildShelf: полка усечена до капа', {
-                cap: shelfCap,
-                truncated: truncatedCount,
-                maxHits: opts.maxHits ?? this.host.DEFAULT_MAX_HITS,
-            });
-            // [KS-4 / KL-11] Оживление LRU-эвикции: страницы файлов, чьи записи
-            // усечены (за пределами окна полки/курсора), вытесняются из
-            // pages-LRU первыми — память кеша отслеживает видимую полку.
-            try {
-                const bsc = (this.host.plugin as any).bodySearchCache;
-                if (bsc && typeof bsc.trimPagesLru === 'function') {
-                    const keep = new Set<string>();
-                    for (const e of finalShelf) {
-                        opts.execution?.check();
-                        if (opts.execution?.needsYield()) await opts.execution.yield();
-
-                        if (e.transFilePath) keep.add(e.transFilePath);
-                    }
-                    const evicted = bsc.trimPagesLru(keep);
-                    if (evicted > 0) {
-                        opts.trace?.pass?.('pagesLruTrimmed', evicted);
-                    }
-                }
-            } catch { opts.execution?.check(); /* телеметрический вызов — не имеет права ломать полку */ }
         }
 
         // ── [Ф2b / §4-8] G-АГРЕГАТ И ТОП-ГЛАВА КОНЦЕНТРАЦИОННОГО РЕЖИМА ────
@@ -1376,7 +1371,47 @@ export class LibraryBodyContour {
         // [Ф2b] За флагом — пара топ-ГЛАВЫ (после G-пересортировки), а не
         // глобально лучшей CD-страницы: G-множитель coPages может поднять
         // многостраничную главу над одностраничной (поведение V7).
-        const effTopPair = concentrationTopPair ?? topPair;
+        finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+        // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
+        // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
+        // память страниц росла с полкой — KL-11-эвикция была мёртвой).
+        // Кап = max(maxHits × 3, 24): коэффициент 3 — запас для «расширить
+        // поиск» и курсорной навигации, 24 — нижняя планка для малых maxHits.
+        // Усекать только после вычисления G и итогового порядка качества: иначе
+        // многостраничная глава с высоким G может исчезнуть до ранжирования.
+        const shelfCap = Math.max((opts.maxHits ?? this.host.DEFAULT_MAX_HITS) * 3, 24);
+        if (finalShelf.length > shelfCap) {
+            const truncatedCount = finalShelf.length - shelfCap;
+            // [KS-4] Срез хвоста: топ по двухполосной сортировке остаётся.
+            finalShelf.length = shelfCap;
+            opts.trace?.pass?.('shelfTruncated', truncatedCount);
+            DebugLogger.lib?.info?.('[KS-4] bodyBuildShelf: полка усечена до капа', {
+                cap: shelfCap,
+                truncated: truncatedCount,
+                maxHits: opts.maxHits ?? this.host.DEFAULT_MAX_HITS,
+            });
+            // [KS-4 / KL-11] Оживление LRU-эвикции: страницы файлов, чьи записи
+            // усечены (за пределами окна полки/курсора), вытесняются из
+            // pages-LRU первыми — память кеша отслеживает видимую полку.
+            try {
+                const bsc = (this.host.plugin as any).bodySearchCache;
+                if (bsc && typeof bsc.trimPagesLru === 'function') {
+                    const keep = new Set<string>();
+                    for (const e of finalShelf) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+
+                        if (e.transFilePath) keep.add(e.transFilePath);
+                    }
+                    const evicted = bsc.trimPagesLru(keep);
+                    if (evicted > 0) {
+                        opts.trace?.pass?.('pagesLruTrimmed', evicted);
+                    }
+                }
+            } catch { opts.execution?.check(); /* телеметрический вызов — не имеет права ломать полку */ }
+        }
+
+        const effTopPair = (finalShelf[0] && pairOf.get(finalShelf[0])) ?? concentrationTopPair ?? topPair;
         const top = effTopPair.m;
         const topHeading = effTopPair.heading; // = bodyMatchHeading(top.page, topOutline)
         const topOutline = effTopPair.outline;
@@ -1718,9 +1753,9 @@ export class LibraryBodyContour {
             return bundle;
         }
 
-        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution));
+        const transFile = await awaitSearch(qs.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, qs.execution, target.transFilePath));
         if (!transFile) {
-            debug.warn('gatherBodySwitchToIndex: transFile not found');
+            debug.warn('gatherBodySwitchToIndex: transFile not found', { pdfPath: pdfFile.path, targetIndex, page: target.page });
             // [C-19 FIX] Set navStatus для UI badge.
             bundle.navStatus = 'cursor-translation-missing';
             return bundle;
@@ -1732,9 +1767,9 @@ export class LibraryBodyContour {
             transFile, target.page, pdfFile, this.host.headingForExtraction(target.heading),
          undefined, qs.execution));
         if (!pageText) {
-            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page });
+            debug.warn('gatherBodySwitchToIndex: pageText empty', { page: target.page, pdfPath: pdfFile.path, translationPath: transFile.path, heading: target.heading, targetIndex });
             // [C-19 FIX] Set navStatus + fallback hit (как bodyFetchPage).
-            bundle.navStatus = 'cursor-translation-missing';
+            bundle.navStatus = 'cursor-translation-page-empty';
             this.host.shelfAssembly.pushBodyFallbackHit(bundle, {
                 bookName: target.bookName, outlinePath: target.outlinePath,
                 heading: target.heading,
@@ -1896,10 +1931,6 @@ export class LibraryBodyContour {
             const f = this.host.app.vault.getAbstractFileByPath(target.transFilePath);
             if (f instanceof TFile) transFile = f;
         } catch { /* non-fatal: невалидный путь записи → фолбэк ниже (A-10) */ }
-        if (!transFile) {
-            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
-            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
-        }
 
         // PDF — для цитат/курсора/айди; при неудаче загрузка НЕ гейтится (A-6):
         // getTranslationForPage резолвит PDF сам из frontmatter перевода.
@@ -1910,6 +1941,15 @@ export class LibraryBodyContour {
             }
         } catch { /* non-fatal */ }
         if (!(pdfFile instanceof TFile)) pdfFile = null;
+        if (pdfFile) {
+            const resolved = await awaitSearch(opts.execution, () => this.host.pdfHelper.findTranslationFile(pdfFile!, opts.execution, target.transFilePath));
+            if (resolved) transFile = resolved;
+        }
+        if (!transFile) {
+            debug?.warn?.('gatherBodyChapterSwitch: transFile missing', { path: target.transFilePath });
+            return this.useOutlineNoteAsFallback(target, null, opts, bundle, shelf, cursor, targetIndex);
+        }
+
 
         // Диапазон главы — из записи (outline-резолв body-канала), кламп
         // MAX_CHAPTER_SPAN — тот же предел, что у outline-пути (A-7).

@@ -174,7 +174,7 @@ export class LibraryArticleSearch {
             articles, opts, ctx.maxHits, qs,
         );
         await awaitSearch(qs.execution, () => this.host.shelfAssembly.resolvePdfAndAlternatives(
-            selected, unselected, ctx.resolvePdf, ctx.scoreTokens, bundle,
+            selected, unselected, ctx.resolvePdf, ctx.scoreTokens, bundle, ctx.concepts, qs,
         ));
 
         if (bundle.hits.length === 0) {
