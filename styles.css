@@ -1,0 +1,3756 @@
+/* styles.css - Note AI Assistant Plugin */
+
+
+
+/* ============================================================================
+   QUIZ MODAL — используется другим модулем (восстановлено в P3.3)
+   ============================================================================ */
+
+.quiz-modal {
+    max-width: 560px;
+    width: 100%;
+}
+
+/* Override Obsidian's .modal-content padding and let it scroll naturally */
+.quiz-modal .modal-content {
+    padding: 20px;
+    box-sizing: border-box;
+    overflow-x: hidden;
+    overflow-y: auto;
+}
+
+/* Question heading */
+.quiz-question-heading {
+    margin: 0 0 28px 0;
+    white-space: pre-wrap;
+    line-height: 1.5;
+    font-size: 1.2em;
+    font-weight: 600;
+    overflow-wrap: break-word;
+    word-break: break-word;
+    min-width: 0;
+}
+
+/* MCQ options container — no inner scroll, let the modal scroll */
+.quiz-options-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+}
+
+/*
+ * MCQ option buttons
+ * !important needed to override Obsidian theme globals:
+ *   - button { height: var(--input-height); }  → blocks height growth
+ *   - button { white-space: nowrap; }           → blocks text wrap
+ */
+.quiz-option-btn {
+    display: flex !important;
+    align-items: flex-start !important;
+    justify-content: flex-start !important;
+    gap: 12px;
+    text-align: left;
+    padding: 14px 16px !important;
+    border-radius: 8px !important;
+    border: 1px solid var(--background-modifier-border) !important;
+    background: var(--background-primary) !important;
+    cursor: pointer;
+    width: 100% !important;
+    box-sizing: border-box;
+    line-height: 1.5 !important;
+    white-space: normal !important;
+    word-break: break-word;
+    overflow-wrap: break-word;
+    height: auto !important;
+    min-height: 0 !important;
+    transition: border-color .15s, background .15s;
+    font-size: inherit;
+}
+
+/* Hover via CSS — no JS handlers needed */
+.quiz-option-btn:hover:not(:disabled) {
+    border-color: var(--interactive-accent) !important;
+    background: var(--background-secondary) !important;
+}
+
+.quiz-option-btn:disabled {
+    cursor: default;
+}
+
+/* Letter badge inside MCQ button */
+.quiz-option-badge {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 28px;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: var(--background-secondary);
+    font-size: 0.82em;
+    font-weight: 600;
+    flex-shrink: 0;
+    align-self: flex-start;  /* stay at top when text wraps to multiple lines */
+    margin-top: 1px;         /* optical alignment with text cap-height */
+    color: var(--text-muted);
+    transition: background .15s, color .15s;
+}
+
+/* Text span inside MCQ button */
+.quiz-option-text {
+    flex: 1;
+    min-width: 0;      /* critical for flex shrink below content size */
+    display: block;
+    line-height: 1.5;
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: break-word;
+}
+
+/* Flashcard answer box */
+.quiz-answer-box {
+    font-size: 1.05em;
+    padding: 20px;
+    background: var(--background-secondary);
+    border-radius: 8px;
+    border-left: 3px solid var(--interactive-accent);
+    white-space: pre-wrap;
+    line-height: 1.5;
+    margin-bottom: 16px;
+    box-sizing: border-box;
+    overflow-wrap: break-word;
+    word-break: break-word;
+    min-width: 0;
+}
+
+/* ============================================================================
+   ══════════════════════════════════════════════════════════════════════════
+   SETTINGS UI v2 — Design Tokens + Components (Phase 1-3)
+   ══════════════════════════════════════════════════════════════════════════
+   ============================================================================ */
+
+/* ============================================================
+   DESIGN TOKENS (CSS custom properties in :root)
+   ============================================================ */
+
+:root {
+    /* ── Color: backgrounds (3-tier) ─────────────────────────── */
+    --nai-color-bg:           var(--background-primary);
+    --nai-color-surface:      var(--background-secondary);
+    --nai-color-surface-alt:  var(--background-primary-alt);
+    --nai-color-section:      var(--background-secondary);
+
+    /* ── Color: borders ──────────────────────────────────────── */
+    --nai-color-border:        var(--background-modifier-border);
+    --nai-color-border-soft:   var(--background-modifier-border-hover);
+    --nai-color-border-strong: var(--background-modifier-border-hover);
+
+    /* ── Color: text ─────────────────────────────────────────── */
+    --nai-color-text:          var(--text-normal);
+    --nai-color-text-muted:    var(--text-muted);
+    --nai-color-text-faint:    var(--text-faint);
+
+    /* ── Color: accent (cascade palette) ─────────────────────── */
+    /* [CSS-1 FIX] Use Obsidian's --interactive-accent with hardcoded fallback.
+       Previously: #2482b2 hardcoded — didn't follow user's theme accent color.
+       Now: respects theme, falls back to original blue if theme doesn't define it. */
+    --nai-color-accent:        var(--interactive-accent, #2482b2);
+    --nai-color-accent-hover:  var(--interactive-accent-hover, #1c6a93);
+    --nai-color-accent-soft:   color-mix(in srgb, var(--nai-color-accent) 10%, transparent);
+
+    /* ── Color: semantic ─────────────────────────────────────── */
+    /* [CSS-1 FIX] Semantic colors: try Obsidian vars first, fallback to hardcoded.
+       Obsidian doesn't have standard --text-success/--text-warning, but some themes do. */
+    --nai-color-success:       var(--text-success, #469c62);
+    --nai-color-success-soft:  color-mix(in srgb, var(--nai-color-success) 10%, transparent);
+    --nai-color-warning:       var(--text-warning, #8e5c2a);
+    --nai-color-warning-soft:  color-mix(in srgb, var(--nai-color-warning) 10%, transparent);
+    --nai-color-warning-border: var(--text-warning, #d4a868);
+    --nai-color-danger:        var(--text-error, #bb4f61);
+    --nai-color-danger-soft:   color-mix(in srgb, var(--nai-color-danger) 10%, transparent);
+    --nai-color-info:          var(--text-info, #4f6f8f);
+    --nai-color-info-soft:     color-mix(in srgb, var(--nai-color-info) 10%, transparent);
+
+    /* ── Color: level badges ─────────────────────────────────── */
+    --nai-level-basic:         var(--nai-color-success);
+    --nai-level-basic-soft:    var(--nai-color-success-soft);
+    --nai-level-advanced:      var(--nai-color-danger);
+    --nai-level-advanced-soft: var(--nai-color-danger-soft);
+    --nai-level-technical:     var(--nai-color-text-faint);
+    --nai-level-technical-soft: var(--background-modifier-border);
+
+    /* ── Spacing scale (base 4px) ────────────────────────────── */
+    --nai-space-0: 0;
+    --nai-space-1: 4px;
+    --nai-space-2: 8px;
+    --nai-space-3: 12px;
+    --nai-space-4: 16px;
+    --nai-space-5: 20px;
+    --nai-space-6: 24px;
+    --nai-space-8: 32px;
+
+    /* ── Typography ──────────────────────────────────────────── */
+    --nai-font-body:      13px;
+    --nai-font-body-lh:   1.5;
+    --nai-font-sm:        11px;
+    --nai-font-sm-lh:     1.4;
+    --nai-font-xs:        10px;
+    --nai-font-xs-lh:     1.35;
+    --nai-font-heading:   15px;
+    --nai-font-heading-lh: 1.3;
+    --nai-font-display:   18px;
+    --nai-font-display-lh: 1.25;
+    --nai-font-caption:   10px;
+    --nai-font-caption-lh: 1.35;
+
+    --nai-font-weight-normal:   400;
+    --nai-font-weight-medium:   500;
+    --nai-font-weight-semibold: 600;
+    --nai-font-weight-bold:     700;
+
+    --nai-font-mono: var(--font-monospace);
+
+    /* ── Radius ──────────────────────────────────────────────── */
+    --nai-radius-sm: 4px;
+    --nai-radius-md: 8px;
+    --nai-radius-lg: 12px;
+    --nai-radius-pill: 999px;
+
+    /* ── Shadow ──────────────────────────────────────────────── */
+    --nai-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --nai-shadow-2: 0 2px 8px rgba(0, 0, 0, 0.08);
+    --nai-shadow-modal: 0 12px 40px rgba(0, 0, 0, 0.18);
+
+    /* ── Layout ──────────────────────────────────────────────── */
+    --nai-sidebar-width: 200px;
+    /* [v1.2 / Phase 6.3] Increased from 720px → 900px.
+       Previously: cards were too narrow, large empty space between right edge
+       and scrollbar. Especially bad in Prompts tab (sidebar 200px + content
+       squeezed). 900px gives comfortable room for sidebar + content. */
+    --nai-content-max-width: 900px;
+    --nai-tab-height: 38px;
+    --nai-touch-target: 44px;
+
+    /* ── Transitions ─────────────────────────────────────────── */
+    --nai-transition-fast: 0.12s ease;
+    --nai-transition-base: 0.18s ease;
+}
+
+/* ============================================================
+   BASE SETTINGS LAYOUT
+   ============================================================ */
+
+.nai-settings-root { max-width: var(--nai-content-max-width); }
+
+/* ── Tab bar ─────────────────────────────────────────────── */
+.nai-tab-bar {
+    display: flex; gap: 0;
+    border-bottom: 1px solid var(--nai-color-border);
+    margin-bottom: var(--nai-space-4);
+    flex-wrap: wrap;
+}
+.nai-tab {
+    display: flex; align-items: center; gap: var(--nai-space-1);
+    padding: var(--nai-space-2) 13px;
+    font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-medium);
+    color: var(--nai-color-text-muted);
+    border-bottom: 2px solid transparent; cursor: pointer;
+    transition: color var(--nai-transition-fast), border-color var(--nai-transition-fast);
+    user-select: none; min-height: var(--nai-tab-height);
+}
+.nai-tab:hover { color: var(--nai-color-text); }
+.nai-tab.is-active { color: var(--nai-color-text); border-bottom-color: var(--nai-color-accent); font-weight: var(--nai-font-weight-semibold); }
+.nai-tab-icon { display: flex; align-items: center; justify-content: center; width: 16px; height: 16px; }
+.nai-tab-icon .nai-icon { width: 14px; height: 14px; }
+.nai-tab-label { white-space: nowrap; }
+
+/* ── Level selector ──────────────────────────────────────── */
+.nai-level-selector { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--nai-space-2); margin-bottom: var(--nai-space-4); }
+.nai-level-card { padding: var(--nai-space-2) var(--nai-space-3); border: 2px solid var(--nai-color-border); border-radius: var(--nai-radius-md); background: var(--nai-color-surface); cursor: pointer; transition: border-color var(--nai-transition-fast), background var(--nai-transition-fast); user-select: none; }
+.nai-level-card:hover { border-color: var(--nai-color-border-strong); }
+.nai-level-card.is-active { border-color: var(--nai-color-accent); background: var(--nai-color-accent-soft); }
+.nai-level-card-name { font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-bold); margin-bottom: var(--nai-space-1); color: var(--nai-color-text); }
+.nai-level-card.is-active .nai-level-card-name { color: var(--nai-color-accent); }
+.nai-level-card-desc { font-size: var(--nai-font-xs); color: var(--nai-color-text-muted); line-height: var(--nai-font-xs-lh); }
+
+/* ── Tab intro ───────────────────────────────────────────── */
+.nai-tab-intro { background: var(--nai-color-surface); border: 1px solid var(--nai-color-border-soft); border-radius: var(--nai-radius-md); padding: var(--nai-space-2) var(--nai-space-3); margin-bottom: var(--nai-space-4); font-size: var(--nai-font-sm); color: var(--nai-color-text-muted); line-height: var(--nai-font-sm-lh); }
+
+/* ============================================================
+   CARD COMPONENT
+   ============================================================ */
+.nai-card { background: var(--background-secondary); border: 1px solid var(--nai-color-border); border-radius: var(--nai-radius-md); margin-bottom: var(--nai-space-4); overflow: hidden; box-shadow: var(--nai-shadow-1); }
+.nai-card-head { display: flex; align-items: center; gap: var(--nai-space-2); padding: var(--nai-space-2) var(--nai-space-3); border-bottom: 1px solid var(--nai-color-border-soft); background: var(--background-secondary-alt); }
+.nai-card-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--nai-color-accent); flex-shrink: 0; }
+.nai-card-dot.is-advanced { background: var(--nai-level-advanced); }
+.nai-card-dot.is-technical { background: var(--nai-level-technical); }
+.nai-card-title { flex: 1; font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-bold); color: var(--nai-color-text); min-width: 0; }
+.nai-card-body { padding: var(--nai-space-2) var(--nai-space-3); background: var(--background-primary); }
+.nai-card-hidden { display: none !important; }
+
+/* ── Card badge ───────────────────────────────────────────── */
+.nai-badge { display: inline-flex; align-items: center; font-size: 9px; font-weight: var(--nai-font-weight-bold); padding: 1px 6px; border-radius: var(--nai-radius-pill); text-transform: uppercase; letter-spacing: 0.3px; flex-shrink: 0; }
+.nai-badge.is-basic { background: var(--nai-level-basic-soft); color: var(--nai-level-basic); }
+.nai-badge.is-advanced { background: var(--nai-level-advanced-soft); color: var(--nai-level-advanced); }
+.nai-badge.is-technical { background: var(--nai-level-technical-soft); color: var(--nai-level-technical); }
+.nai-badge.is-neutral { background: var(--background-modifier-border); color: var(--nai-color-text-faint); }
+.nai-badge.is-accent { background: var(--nai-color-accent-soft); color: var(--nai-color-accent); }
+
+/* ============================================================
+   SECTION COMPONENT
+   ============================================================ */
+.nai-section { margin-bottom: var(--nai-space-3); }
+.nai-section-head { display: flex; align-items: flex-start; gap: var(--nai-space-2); padding: var(--nai-space-2) var(--nai-space-3); border-radius: var(--nai-radius-md) var(--nai-radius-md) 0 0; background: var(--nai-color-section); border: 1px solid var(--nai-color-border); border-bottom: none; }
+.nai-section-head.is-sticky { position: sticky; top: 52px; z-index: 10; }
+.nai-section-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; margin-top: 6px; background: var(--nai-color-accent); }
+.nai-section-dot.is-advanced { background: var(--nai-level-advanced); }
+.nai-section-dot.is-technical { background: var(--nai-level-technical); }
+.nai-section-title-wrap { flex: 1; min-width: 0; }
+.nai-section-title { font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-bold); color: var(--nai-color-text); line-height: var(--nai-font-sm-lh); }
+.nai-section-desc { font-size: var(--nai-font-xs); font-weight: var(--nai-font-weight-normal); color: var(--nai-color-text-muted); line-height: var(--nai-font-xs-lh); margin-top: 2px; }
+.nai-section-body { padding: var(--nai-space-3); border: 1px solid var(--nai-color-border); border-top: none; border-radius: 0 0 var(--nai-radius-md) var(--nai-radius-md); background: var(--nai-color-bg); }
+
+/* ============================================================
+   INFO BOX
+   ============================================================ */
+.nai-info-box { display: flex; gap: var(--nai-space-2); align-items: flex-start; padding: var(--nai-space-2) var(--nai-space-3); border-left: 3px solid var(--nai-color-accent); background: var(--nai-color-accent-soft); border-radius: 0 var(--nai-radius-sm) var(--nai-radius-sm) 0; margin: var(--nai-space-2) 0; font-size: var(--nai-font-sm); color: var(--nai-color-text); line-height: var(--nai-font-sm-lh); }
+.nai-info-box.is-success { border-left-color: var(--nai-color-success); background: var(--nai-color-success-soft); }
+.nai-info-box.is-warning { border-left-color: var(--nai-color-warning); background: var(--nai-color-warning-soft); }
+.nai-info-box.is-danger { border-left-color: var(--nai-color-danger); background: var(--nai-color-danger-soft); }
+.nai-info-box.is-info { border-left-color: var(--nai-color-info); background: var(--nai-color-info-soft); }
+.nai-info-box-label { font-size: var(--nai-font-xs); font-weight: var(--nai-font-weight-bold); text-transform: uppercase; letter-spacing: 0.3px; margin-bottom: 2px; color: var(--nai-color-accent); }
+.nai-info-box.is-success .nai-info-box-label { color: var(--nai-color-success); }
+.nai-info-box.is-warning .nai-info-box-label { color: var(--nai-color-warning); }
+.nai-info-box.is-danger .nai-info-box-label { color: var(--nai-color-danger); }
+.nai-info-box.is-info .nai-info-box-label { color: var(--nai-color-info); }
+
+/* ============================================================
+   WARNING BANNER (Agent tab)
+   ============================================================ */
+.nai-warn-banner { display: flex; gap: var(--nai-space-3); align-items: flex-start; padding: var(--nai-space-3) var(--nai-space-4); background: var(--nai-color-warning-soft); border: 1px solid var(--nai-color-warning-border); border-left: 4px solid var(--nai-color-warning); border-radius: var(--nai-radius-md); margin-bottom: var(--nai-space-4); }
+.nai-warn-banner-icon { font-size: 18px; line-height: 1; color: var(--nai-color-warning); flex-shrink: 0; margin-top: 1px; }
+.nai-warn-banner-body { flex: 1; min-width: 0; }
+.nai-warn-banner-title { font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-bold); color: var(--nai-color-warning); margin-bottom: var(--nai-space-1); }
+.nai-warn-banner-text { font-size: var(--nai-font-sm); color: var(--nai-color-text); line-height: var(--nai-font-sm-lh); }
+.nai-warn-banner-text strong { color: var(--nai-color-warning); font-weight: var(--nai-font-weight-bold); }
+
+/* ============================================================
+   SIDEBAR OUTLINE (Prompts tab)
+   ============================================================ */
+.nai-prompts-layout { display: grid; grid-template-columns: var(--nai-sidebar-width) 1fr; gap: var(--nai-space-4); align-items: start; }
+.nai-sidebar { position: sticky; top: 52px; max-height: calc(100vh - 100px); overflow-y: auto; border-right: 1px solid var(--nai-color-border-soft); padding-right: var(--nai-space-3); }
+.nai-sidebar-group { display: flex; justify-content: space-between; align-items: center; font-size: var(--nai-font-xs); font-weight: var(--nai-font-weight-bold); color: var(--nai-color-text-faint); text-transform: uppercase; letter-spacing: 0.5px; margin: var(--nai-space-3) 0 var(--nai-space-1); padding-left: var(--nai-space-2); }
+.nai-sidebar-group:first-child { margin-top: 0; }
+.nai-sidebar-group-count { font-weight: var(--nai-font-weight-normal); color: var(--nai-color-text-faint); }
+.nai-sidebar-item { display: flex; justify-content: space-between; align-items: center; padding: var(--nai-space-1) var(--nai-space-2); font-size: var(--nai-font-sm); color: var(--nai-color-text-muted); cursor: pointer; border-radius: var(--nai-radius-sm); transition: background var(--nai-transition-fast), color var(--nai-transition-fast); min-height: 28px; }
+.nai-sidebar-item:hover { background: var(--nai-color-surface); color: var(--nai-color-text); }
+.nai-sidebar-item.is-active { background: var(--nai-color-accent-soft); color: var(--nai-color-accent); font-weight: var(--nai-font-weight-semibold); }
+.nai-sidebar-item.is-empty { font-style: italic; color: var(--nai-color-text-faint); cursor: default; }
+.nai-sidebar-item.is-empty:hover { background: transparent; color: var(--nai-color-text-faint); }
+.nai-sidebar-item-badge { font-size: 8.5px; font-weight: var(--nai-font-weight-bold); padding: 1px 5px; border-radius: var(--nai-radius-pill); text-transform: uppercase; letter-spacing: 0.3px; flex-shrink: 0; }
+.nai-sidebar-item-badge.is-basic { background: var(--nai-level-basic-soft); color: var(--nai-level-basic); }
+.nai-sidebar-item-badge.is-advanced { background: var(--nai-level-advanced-soft); color: var(--nai-level-advanced); }
+.nai-sidebar-item-badge.is-technical { background: var(--nai-level-technical-soft); color: var(--nai-level-technical); }
+.nai-sidebar-content { min-width: 0; }
+
+/* ============================================================
+   SETTING ROW
+   ============================================================ */
+.nai-setting-row { display: flex; align-items: flex-start; justify-content: space-between; padding: var(--nai-space-2) 0; border-bottom: 1px solid var(--nai-color-border-soft); gap: var(--nai-space-3); }
+.nai-setting-row:last-child { border-bottom: none; }
+.nai-setting-row-info { flex: 1; min-width: 0; }
+.nai-setting-row-name { font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-semibold); color: var(--nai-color-text); }
+.nai-setting-row-desc { font-size: var(--nai-font-xs); color: var(--nai-color-text-muted); margin-top: 2px; line-height: var(--nai-font-xs-lh); }
+.nai-setting-row-ctrl { display: flex; align-items: center; gap: var(--nai-space-1); flex-shrink: 0; }
+
+/* ============================================================
+   CHIP / PILL / BUTTON
+   ============================================================ */
+.nai-chip { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: var(--nai-radius-pill); border: 1px solid var(--nai-color-border); background: transparent; color: var(--nai-color-text-muted); font-size: var(--nai-font-xs); white-space: nowrap; cursor: pointer; transition: all var(--nai-transition-fast); min-height: 24px; }
+.nai-chip:hover { border-color: var(--nai-color-border-strong); color: var(--nai-color-text); }
+.nai-chip.is-active { background: var(--nai-color-accent); color: var(--text-on-accent); border-color: var(--nai-color-accent); }
+
+.nai-btn { display: inline-flex; align-items: center; gap: var(--nai-space-1); padding: 3px 9px; border: 1px solid var(--nai-color-border); border-radius: var(--nai-radius-sm); background: var(--nai-color-surface); font-size: var(--nai-font-sm); cursor: pointer; transition: all var(--nai-transition-fast); min-height: 28px; }
+.nai-btn:hover { border-color: var(--nai-color-border-strong); }
+.nai-btn.is-cta { background: var(--nai-color-accent); color: var(--text-on-accent); border-color: var(--nai-color-accent); }
+.nai-btn.is-cta:hover { background: var(--nai-color-accent-hover); border-color: var(--nai-color-accent-hover); }
+.nai-btn.is-warning { background: var(--nai-color-warning-soft); color: var(--nai-color-warning); border-color: var(--nai-color-warning-border); }
+.nai-btn.is-danger { background: var(--nai-color-danger-soft); color: var(--nai-color-danger); border-color: var(--nai-color-danger); }
+
+/* ============================================================
+   LUCIDE ICONS
+   ============================================================ */
+.nai-icon { display: inline-block; vertical-align: middle; flex-shrink: 0; }
+
+/* ============================================================
+   DOMAIN MODULE EDITOR
+   [v1.2 / Phase 6.4] Visual style unified with .nai-card pattern.
+   Previously: flat list with border-bottom separators — looked different
+   from other settings cards. Now: each module is a card-like container
+   with border, radius, padding, and shadow matching .nai-card.
+   ============================================================ */
+.nai-domain-module {
+    background: var(--background-secondary);
+    border: 1px solid var(--nai-color-border);
+    border-radius: var(--nai-radius-md);
+    padding: var(--nai-space-2) var(--nai-space-3);
+    margin-bottom: var(--nai-space-2);
+    box-shadow: var(--nai-shadow-1);
+}
+.nai-domain-module:last-child { margin-bottom: 0; }
+.nai-domain-module-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--nai-space-1); padding-bottom: var(--nai-space-1); border-bottom: 1px solid var(--nai-color-border-soft); }
+.nai-domain-module-name { font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-semibold); color: var(--nai-color-text); }
+.nai-domain-module-tags { font-size: var(--nai-font-xs); color: var(--nai-color-text-muted); margin-top: 2px; }
+.nai-domain-module-tags code { background: var(--nai-color-surface); padding: 0 4px; border-radius: var(--nai-radius-sm); font-family: var(--nai-font-mono); font-size: 9px; margin-right: 3px; }
+.nai-domain-module-prompt { width: 100%; min-height: 80px; padding: var(--nai-space-2); border: 1px solid var(--nai-color-border); border-radius: var(--nai-radius-sm); background: var(--nai-color-bg); color: var(--nai-color-text); font-family: var(--nai-font-mono); font-size: var(--nai-font-xs); line-height: var(--nai-font-sm-lh); resize: vertical; margin-top: var(--nai-space-1); }
+.nai-domain-module-prompt:focus { outline: none; border-color: var(--nai-color-accent); box-shadow: 0 0 0 2px var(--nai-color-accent-soft); }
+.nai-domain-module-actions { display: flex; gap: var(--nai-space-1); margin-top: var(--nai-space-1); }
+
+/* ============================================================
+   FUSION GROUP
+   ============================================================ */
+.nai-fusion-result { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--nai-space-1); margin-top: var(--nai-space-1); }
+.nai-fusion-pane { padding: var(--nai-space-2); background: var(--nai-color-bg); border: 1px solid var(--nai-color-border-soft); border-radius: var(--nai-radius-sm); font-size: var(--nai-font-xs); }
+.nai-fusion-pane-name { font-size: 9px; font-weight: var(--nai-font-weight-bold); color: var(--nai-color-text-muted); text-transform: uppercase; letter-spacing: 0.3px; margin-bottom: 3px; }
+.nai-fusion-pane-body { color: var(--nai-color-text); line-height: var(--nai-font-xs-lh); }
+
+.nai-empty-state { text-align: center; padding: var(--nai-space-6) var(--nai-space-3); border: 2px dashed var(--nai-color-border); border-radius: var(--nai-radius-md); color: var(--nai-color-text-muted); font-size: var(--nai-font-sm); margin: var(--nai-space-1) 0; }
+.nai-empty-state-icon { font-size: 24px; color: var(--nai-color-text-faint); margin-bottom: var(--nai-space-1); }
+.nai-empty-state-title { font-weight: var(--nai-font-weight-semibold); color: var(--nai-color-text); margin-bottom: var(--nai-space-1); }
+.nai-empty-state-desc { font-size: var(--nai-font-xs); color: var(--nai-color-text-muted); line-height: var(--nai-font-xs-lh); max-width: 340px; margin: 0 auto; }
+
+/* ============================================================
+   AGENT-MARKED PROMPTS LIST
+   ============================================================ */
+.nai-prompt-item { display: flex; align-items: center; gap: var(--nai-space-3); padding: var(--nai-space-2) 0; border-bottom: 1px solid var(--nai-color-border-soft); }
+.nai-prompt-item:last-child { border-bottom: none; }
+.nai-prompt-item-icon { width: 20px; height: 20px; border-radius: 50%; background: var(--nai-color-accent-soft); color: var(--nai-color-accent); font-size: 10px; font-weight: var(--nai-font-weight-bold); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.nai-prompt-item-name { flex: 1; min-width: 0; }
+.nai-prompt-item-title { font-size: var(--nai-font-sm); font-weight: var(--nai-font-weight-semibold); color: var(--nai-color-text); }
+.nai-prompt-item-meta { font-size: var(--nai-font-xs); color: var(--nai-color-text-muted); margin-top: 2px; line-height: var(--nai-font-xs-lh); }
+.nai-prompt-item-meta code { background: var(--nai-color-surface); padding: 0 4px; border-radius: var(--nai-radius-sm); font-family: var(--nai-font-mono); font-size: 9px; }
+.nai-prompt-item-actions { display: flex; gap: var(--nai-space-1); flex-shrink: 0; }
+
+/* ============================================================
+   BOTTOM-SHEET (mobile)
+   ============================================================ */
+.nai-bottom-sheet { border-radius: 16px 16px 0 0 !important; background: var(--nai-color-bg); }
+.nai-bottom-sheet-title { text-align: center; padding: 16px 20px 8px !important; font-size: var(--nai-font-heading) !important; }
+.nai-bottom-sheet-handle { width: 36px; height: 4px; background: var(--nai-color-border); border-radius: 2px; margin: -8px auto 12px; }
+.nai-bottom-sheet-body { padding: 0 20px; max-height: 60vh; overflow-y: auto; }
+.nai-bottom-sheet-actions { display: flex; gap: 8px; padding: 12px 20px 20px; border-top: 1px solid var(--nai-color-border-soft); }
+.nai-bottom-sheet-actions .nai-btn { flex: 1; min-height: 44px; font-size: var(--nai-font-body); }
+.nai-bottom-sheet-actions .nai-btn.is-cta { flex: 2; }
+
+/* ============================================================
+   ONBOARDING MODAL
+   ============================================================ */
+.nai-onboarding-step { display: flex; gap: 14px; align-items: flex-start; padding: 12px 0; border-bottom: 1px solid var(--nai-color-border-soft); }
+.nai-onboarding-step:last-child { border-bottom: none; }
+.nai-onboarding-icon { flex-shrink: 0; width: 36px; height: 36px; border-radius: 50%; background: var(--nai-color-accent-soft); color: var(--nai-color-accent); display: flex; align-items: center; justify-content: center; }
+.nai-onboarding-text { flex: 1; min-width: 0; }
+.nai-onboarding-title { font-weight: var(--nai-font-weight-bold); font-size: var(--nai-font-sm); margin-bottom: 4px; color: var(--nai-color-text); }
+.nai-onboarding-body { font-size: var(--nai-font-xs); color: var(--nai-color-text-muted); line-height: var(--nai-font-xs-lh); }
+
+/* ============================================================
+   FUSION EDITOR
+   ============================================================ */
+.nai-fusion-panes-list { margin-bottom: var(--nai-space-2); }
+.nai-fusion-panes-list .nai-card { margin-bottom: 8px; }
+.nai-fusion-panes-list .nai-card-head { background: var(--nai-color-section); }
+
+/* ============================================================
+   UTILITY CLASSES
+   ============================================================ */
+.nai-text-muted { color: var(--nai-color-text-muted); }
+.nai-text-faint { color: var(--nai-color-text-faint); }
+.nai-text-mono { font-family: var(--nai-font-mono); }
+.nai-text-xs { font-size: var(--nai-font-xs); }
+.nai-text-sm { font-size: var(--nai-font-sm); }
+.nai-mt-2 { margin-top: var(--nai-space-2); } .nai-mt-3 { margin-top: var(--nai-space-3); } .nai-mt-4 { margin-top: var(--nai-space-4); }
+.nai-mb-2 { margin-bottom: var(--nai-space-2); } .nai-mb-3 { margin-bottom: var(--nai-space-3); } .nai-mb-4 { margin-bottom: var(--nai-space-4); }
+.nai-flex { display: flex; } .nai-flex-col { flex-direction: column; } .nai-flex-wrap { flex-wrap: wrap; }
+.nai-items-center { align-items: center; } .nai-justify-between { justify-content: space-between; }
+.nai-gap-1 { gap: var(--nai-space-1); } .nai-gap-2 { gap: var(--nai-space-2); } .nai-gap-3 { gap: var(--nai-space-3); }
+.nai-flex-1 { flex: 1; } .nai-flex-shrink-0 { flex-shrink: 0; }
+
+/* ============================================================
+   PHASE 3 — Touch targets, hover, focus, reduced-motion
+   ============================================================ */
+@media (max-width: 768px) {
+    .nai-prompts-layout { grid-template-columns: 1fr; }
+    .nai-sidebar { position: static; max-height: none; border-right: none; border-bottom: 1px solid var(--nai-color-border-soft); padding-right: 0; padding-bottom: var(--nai-space-3); margin-bottom: var(--nai-space-3); }
+    .nai-tab { min-height: var(--nai-touch-target); padding: var(--nai-space-2) var(--nai-space-3); }
+    .nai-chip { min-height: 32px; padding: 4px 12px; }
+    .nai-btn { min-height: 36px; padding: 6px 12px; }
+    .nai-level-selector { grid-template-columns: 1fr; gap: var(--nai-space-1); }
+    .nai-fusion-result { grid-template-columns: 1fr; }
+    .nai-setting-row { flex-direction: column; gap: var(--nai-space-1); }
+    .nai-setting-row-ctrl { width: 100%; justify-content: flex-start; }
+    .nai-tab { min-height: var(--nai-touch-target); padding: var(--nai-space-3) var(--nai-space-3); font-size: var(--nai-font-body); }
+    .nai-chip { min-height: 36px; padding: 6px 14px; font-size: var(--nai-font-sm); }
+    .nai-btn { min-height: 40px; padding: 8px 14px; font-size: var(--nai-font-body); }
+    .nai-level-card { padding: var(--nai-space-3); min-height: 60px; }
+    .nai-card-body .setting-item { padding: 14px 0; }
+    .nai-card-body .setting-item-control { min-height: 36px; }
+    .nai-sidebar-item { min-height: 36px; padding: var(--nai-space-2); }
+    .nai-info-box { padding: var(--nai-space-3); }
+    .nai-warn-banner { padding: var(--nai-space-4); }
+    .nai-tab-bar { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; }
+    .nai-tab { flex-shrink: 0; white-space: nowrap; }
+    .nai-domain-module-prompt { min-height: 100px; font-size: var(--nai-font-sm); }
+}
+@media (min-width: 769px) and (max-width: 1023px) {
+    .nai-prompts-layout { grid-template-columns: 180px 1fr; }
+}
+
+@media (hover: hover) {
+    .nai-card { transition: border-color var(--nai-transition-fast); }
+    .nai-card:hover { border-color: var(--nai-color-border-strong); }
+    .nai-sidebar-item:hover { background: var(--nai-color-surface); color: var(--nai-color-text); }
+    .nai-tab:hover { color: var(--nai-color-text); }
+    .nai-level-card:hover { border-color: var(--nai-color-border-strong); }
+    .nai-btn:hover { border-color: var(--nai-color-border-strong); }
+    .nai-btn.is-cta:hover { background: var(--nai-color-accent-hover); }
+}
+
+.nai-tab:focus-visible, .nai-level-card:focus-visible, .nai-chip:focus-visible,
+.nai-btn:focus-visible, .nai-sidebar-item:focus-visible {
+    outline: 2px solid var(--nai-color-accent); outline-offset: 2px;
+}
+
+@keyframes nai-highlight { 0% { background: var(--nai-color-accent-soft); } 100% { background: transparent; } }
+/* [v1.3.1] Reduced from 2s to 1s — snappier feel, less visual lag. */
+.nai-highlight { animation: nai-highlight 1s ease-out; }
+.nai-pin-icon { color: var(--nai-color-accent); flex-shrink: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+    .nai-bottom-sheet { transition: none !important; }
+    .nai-highlight { animation: none; }
+    /* [FIX ANDROID-SCROLL] Scoped only to plugin elements.
+       Глобальный `*` selector ломал native scroll smoothing на Android
+       WebView при prefers-reduced-motion: reduce — momentum накапливался
+       между touch-жестами, scroll "выстреливал" без возможности остановить.
+       Scoped к .nai-* и .ai-chat-view элементам, native Obsidian UI не трогаем. */
+    .nai-bottom-sheet,
+    .nai-tab,
+    .nai-card,
+    .nai-btn,
+    .nai-chip,
+    .nai-level-card,
+    .nai-sidebar-item,
+    .nai-info-box,
+    .nai-warn-banner,
+    .nai-fusion-result,
+    .nai-domain-module-prompt,
+    .ai-chat-view .msg-action-btn,
+    .ai-chat-view .ai-lib-pill-btn,
+    .ai-chat-view .ai-lib-icon-btn,
+    .ai-chat-view .ai-lib-chapter-map-pill,
+    .ai-chat-view .ai-msg-topic-pill,
+    .ai-chat-view .ai-msg-actions,
+    .ai-chat-view .model-dropdown-panel,
+    .enrich-review-modal .enrich-btn,
+    .quiz-option-btn {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+    }
+}
+
+@media print {
+    .nai-tab-bar, .nai-level-selector, .nai-sidebar { display: none; }
+    .nai-prompts-layout { grid-template-columns: 1fr; }
+    .nai-card { break-inside: avoid; page-break-inside: avoid; }
+}
+
+/* ============================================================
+   [CSS-2 FIX] Touch-friendly sizes for Android tablet / iPad.
+   Targets: pointer:coarse (touch devices) + width up to 1024px.
+   Fixes: library footer pills too small (26px) for touch,
+   shelf entries hard to tap, model dropdown items cramped.
+   Touch target minimum: 36px (smaller than 44px desktop standard,
+   but practical for dense footer layouts on 10" tablets).
+   ============================================================ */
+@media (pointer: coarse) and (max-width: 1024px) {
+    /* Library footer pills — primary touch target issue */
+    .ai-chat-view .ai-lib-pill-btn {
+        min-height: 36px;
+        padding: 4px 12px;
+        font-size: 12px;
+    }
+    .ai-chat-view .ai-lib-pill-btn svg {
+        width: 14px;
+        height: 14px;
+    }
+    .ai-chat-view .ai-lib-pill-btn.is-standalone {
+        min-height: 38px;
+        padding: 5px 14px;
+    }
+    /* Shelf dropdown entries — easier to tap */
+    .ai-chat-view .ai-lib-shelf-entry {
+        min-height: 36px;
+        padding: 6px 8px 6px 12px;
+    }
+    .ai-chat-view .ai-lib-shelf-entry-heading {
+        font-size: 0.85em;
+    }
+    /* Chapter map pills */
+    .ai-chat-view .ai-lib-chapter-map-pill {
+        min-height: 32px;
+        padding: 4px 10px;
+        font-size: 11px;
+    }
+    /* Topic pills in messages */
+    .ai-chat-view .ai-msg-topic-pill {
+        min-height: 32px;
+        padding: 4px 10px;
+        font-size: 11px;
+    }
+    /* Model dropdown items */
+    .ai-chat-view .model-dropdown-list-item {
+        min-height: 38px;
+        padding: 8px 12px;
+    }
+    /* Message action buttons */
+    .ai-chat-view .msg-action-btn {
+        min-height: 34px;
+        min-width: 34px;
+    }
+    /* Library footer: reduce gap between pill groups for compact layout */
+    .ai-chat-view .ai-lib-footer-inline {
+        gap: 4px;
+    }
+    .ai-chat-view .ai-lib-group {
+        gap: 3px;
+    }
+}
+
+
+/* ── Prompt wrapper (card inside card) ────────────────────── */
+.nai-prompt-wrapper { background: var(--background-secondary) !important; border: 1px solid var(--background-modifier-border) !important; border-radius: var(--nai-radius-md); padding: 12px; margin-bottom: var(--nai-space-4); }
+.nai-prompt-wrapper .nai-card { background: var(--background-primary); border: 1px solid var(--background-modifier-border-hover); }
+
+
+/* ============================================================================
+   CHAT VIEW STYLES (migrated from chatViewStyles.ts)
+   All CSS for ChatView — header, messages, library footer, dropdowns.
+   Previously runtime-injected via injectSelectionStyles();
+   now static for earlier loading + single source of truth.
+   ============================================================================ */
+
+
+/* ════════ [v3.3.3.3] Design tokens — Tonal 60/40 palette + radii ════════ */
+/* Tonal blends: accent #2482b2 60% + semantic 40% (RGB average) */
+.ai-chat-view {
+--nai-r-sharp: 6px;
+--nai-r-medium: 10px;
+--nai-r-large: 14px;
+--nai-r-pill: 999px;
+
+--nai-tonal-nav:    #357AA4;  /* accent + info */
+--nai-tonal-shelf:  #4F7374;  /* accent + warning */
+--nai-tonal-enrich: #2482B2;  /* accent alone */
+--nai-tonal-pin:    #318C80;  /* accent + success */
+
+--nai-tonal-nav-soft:    color-mix(in srgb, var(--nai-tonal-nav) 10%, transparent);
+--nai-tonal-shelf-soft:  color-mix(in srgb, var(--nai-tonal-shelf) 12%, transparent);
+--nai-tonal-enrich-soft: color-mix(in srgb, var(--nai-tonal-enrich) 8%, transparent);
+--nai-tonal-pin-soft:    color-mix(in srgb, var(--nai-tonal-pin) 10%, transparent);
+
+/* === [v3.3.3.3-pinned] User-tuned values (v2) === */
+--pill-height: 23px;
+--pill-padding-x: 7px;
+--pill-icon-size: 11px;
+--pill-font-size: 10.5px;
+--pill-gap: 8px;
+
+--actionbar-padding: 3px;
+--actionbar-radius: 13px;
+--actionbar-radius-right: 2px;
+--actionbar-margin-top: 10px;
+--accent-line-width: 2px;
+--accent-line-radius: 0px;
+
+--divider-margin-x: 7px;
+
+--shelf-min-width: 50px;
+--shelf-padding-x: 21px;
+
+--nav-pill-radius: 9px;
+--shelf-pill-radius: 9px;
+--icon-btn-radius: 7px;
+--input-action-radius: 13px;
+--hover-btn-radius: 6px;
+
+--count-top: 1px;
+--count-right: 0px;
+
+--hover-btn-height: 22px;
+--hover-btn-padding-x: 6px;
+--hover-icon-size: 13px;
+
+--topic-pill-border: 1.5px;
+--topic-pill-padding-x: 0.75em;
+
+--input-action-padding: 0.35em;
+--input-icon-size: 20px;
+
+--source-link-font-size: 10.5px;
+--source-link-line-clamp: 3;
+
+/* Source group horizontal alignment */
+--source-group-justify: center;
+}
+
+/* ════════ Sleek Layout Foundation (Batch 3 restyle) ════════ */
+.ai-chat-view {
+display: flex;
+flex-direction: column;
+height: 100%;
+min-height: 0;
+}
+/* Compact header — slim bar, small title, icons aligned right. */
+.ai-chat-view .ai-chat-header {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 0.5em;
+padding: 0.25em 0.5em;
+min-height: 0;
+border-bottom: 1px solid var(--background-modifier-border);
+flex-shrink: 0;
+}
+.ai-chat-view .ai-chat-header-info {
+display: flex;
+align-items: baseline;
+gap: 0.5em;
+min-width: 0;
+overflow: hidden;
+}
+.ai-chat-view .ai-chat-title {
+font-size: 0.82em;
+font-weight: 600;
+color: var(--text-muted);
+white-space: nowrap;
+letter-spacing: 0.02em;
+}
+/* [ASSISTANT-ICON] Иконка рядом с именем: эмодзи или PNG. Пустой контейнер скрыт.
+   Правило идёт ДО мобильного `.ai-chat-title { display:none }` — оно выигрывает. */
+.ai-chat-view .ai-chat-title {
+display: inline-flex;
+align-items: center;
+gap: 0.35em;
+}
+.nai-assistant-icon {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+flex-shrink: 0;
+line-height: 1;
+}
+.nai-assistant-icon:empty { display: none; }
+.nai-assistant-icon img {
+width: 1.35em;
+height: 1.35em;
+object-fit: contain;
+display: block;
+}
+.nai-assistant-icon--setting { margin-right: 0.45em; vertical-align: middle; }
+/* [AVATARS] Аватар ИИ — картинка («лицо» плагина / кастомная иконка) вместо эмодзи.
+   Размер от font-size аватара: сообщения 1.1em × 1.7 ≈ 1.9em от базового текста. */
+.ai-chat-view .ai-msg-avatar.is-ai-avatar .nai-assistant-icon img {
+width: 1.7em;
+height: 1.7em;
+object-fit: contain;
+display: block;
+}
+.ai-chat-view .ai-mobile-avatar .nai-assistant-icon img {
+width: 1.5em;
+height: 1.5em;
+object-fit: contain;
+display: block;
+}
+.ai-chat-view .ai-mobile-avatar {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+}
+/* Встроенное «лицо» плагина (45×43) — чуть крупнее обычных аватаров: рисуется
+   ~40 px (почти в натуральную величину, без дальнейшего уменьшения).
+   Размеры — переменные: меняются в одном месте. Пропорции сохраняются (height:auto). */
+.ai-chat-view {
+--nai-avatar-face-size: 40px;
+--nai-avatar-face-size-mobile: 34px;   /* кнопка в мобильной шапке ограничена высотой ~36px */
+}
+.ai-chat-view .ai-msg-avatar.is-ai-avatar .nai-avatar-face img {
+width: var(--nai-avatar-face-size);
+height: auto;
+}
+.ai-chat-view .ai-mobile-avatar .nai-avatar-face img {
+width: var(--nai-avatar-face-size-mobile);
+height: auto;
+}
+.ai-chat-view .ai-chat-context-indicator {
+font-size: 0.7em;
+color: var(--text-faint);
+white-space: nowrap;
+overflow: hidden;
+text-overflow: ellipsis;
+min-width: 0;
+}
+.ai-chat-view .ai-chat-header-actions {
+display: flex;
+align-items: center;
+gap: 0.1em;
+flex-shrink: 0;
+}
+.ai-chat-view .ai-chat-header-actions .clickable-icon {
+padding: 3px;
+--icon-size: 15px;
+}
+/* Messages take ALL remaining height and scroll internally. */
+/* [P3.9 FIX] padding restored to original value (0 0.2em) — был изменён
+   на 0.4em 0.3em 0.2em в P3.8, что нарушило оригинальный layout.
+   scrollbar-gutter: stable остаётся — это bug fix, не style change. */
+.ai-chat-view .ai-chat-messages {
+flex: 1 1 auto;
+min-height: 0;
+overflow-y: auto;
+overflow-x: hidden;
+padding: 0 0.2em;
+scrollbar-width: thin;
+scrollbar-gutter: stable;
+}
+.ai-chat-view .ai-chat-messages::-webkit-scrollbar { width: 5px; }
+.ai-chat-view .ai-chat-messages::-webkit-scrollbar-thumb {
+background: var(--background-modifier-border);
+border-radius: 3px;
+}
+/* Controls + input stay their natural height, never squeeze messages. */
+.ai-chat-view .ai-chat-controls-panel,
+.ai-chat-view .ai-chat-input-area { flex-shrink: 0; }
+
+/* ── System-based Typography & Selection ── */
+.ai-chat-view .ai-msg-content {
+user-select: text !important;
+-webkit-user-select: text !important;
+cursor: text;
+font-size: 0.8em; /* Привязано к системному шрифту */
+line-height: 1.25;
+}
+.ai-chat-view .ai-msg-content a {
+pointer-events: auto !important;
+cursor: pointer;
+text-decoration: underline;
+color: var(--link-color, #7b6cd9);
+}
+.ai-chat-view .ai-msg-content a.external-link {
+text-decoration: underline;
+}
+.ai-chat-view .ai-msg-content a.internal-link {
+text-decoration: underline;
+color: var(--link-color, #7b6cd9);
+}
+.ai-chat-view .ai-msg-content code,
+.ai-chat-view .ai-msg-content pre {
+user-select: text !important;
+-webkit-user-select: text !important;
+}
+
+/* [Task 32 / PROMPTS-FORMAT] Markdown-подача в ответах ИИ: списки / таблицы /
+   callouts. Дефолтные промпты (rulesStrict/rulesCompanion #7, plainRules #4,
+   summaryStructureNote, librarySummaryPromptTemplate) разрешают LLM эти
+   форматы — «не обязательно, но можно». MarkdownRenderer генерирует
+   стандартные ul/ol/p/table/.callout, но чат-пузырь не наследует стили
+   markdown-preview, поэтому базовые отступы/рамки задаём здесь. Все
+   селекторы ограничены .ai-msg-content — остальной UI не затрагивается.
+   Таблицы: display:block + overflow-x:auto — широкие таблицы скроллятся
+   внутри пузыря, а не растягивают layout. */
+.ai-chat-view .ai-msg-content p { margin: 0.35em 0; }
+.ai-chat-view .ai-msg-content > p:first-child,
+.ai-chat-view .ai-msg-content > ul:first-child,
+.ai-chat-view .ai-msg-content > ol:first-child,
+.ai-chat-view .ai-msg-content > table:first-child { margin-top: 0; }
+.ai-chat-view .ai-msg-content > p:last-child,
+.ai-chat-view .ai-msg-content > ul:last-child,
+.ai-chat-view .ai-msg-content > ol:last-child,
+.ai-chat-view .ai-msg-content > table:last-child { margin-bottom: 0; }
+.ai-chat-view .ai-msg-content ul,
+.ai-chat-view .ai-msg-content ol {
+margin: 0.35em 0;
+padding-inline-start: 1.4em;
+}
+.ai-chat-view .ai-msg-content ul { list-style: disc; }
+.ai-chat-view .ai-msg-content ol { list-style: decimal; }
+.ai-chat-view .ai-msg-content li { margin: 0.15em 0; }
+.ai-chat-view .ai-msg-content table {
+display: block;
+margin: 0.45em 0;
+max-width: 100%;
+overflow-x: auto;
+border-collapse: collapse;
+}
+.ai-chat-view .ai-msg-content th,
+.ai-chat-view .ai-msg-content td {
+border: 1px solid var(--background-modifier-border);
+padding: 0.25em 0.55em;
+text-align: left;
+vertical-align: top;
+}
+.ai-chat-view .ai-msg-content th {
+background: var(--background-secondary);
+font-weight: 600;
+}
+.ai-chat-view .ai-msg-content .callout { margin: 0.45em 0; }
+.ai-chat-view .ai-chat-header,
+.ai-chat-view .ai-chat-controls-panel,
+.ai-chat-view .ai-msg-actions,
+.ai-chat-view .ai-chat-input-area {
+user-select: none !important;
+-webkit-user-select: none !important;
+}
+
+/* [P3.8 FIX 6.1] Дубликат .ai-chat-messages padding удалён.
+   Раньше: строка 590 задаёт padding: 0.4em 0.3em 0.2em, а этот блок
+   молча переопределял на padding: 0 0.2em. Это вызывало layout shift
+   при добавлении сообщений. Теперь padding задаётся только в одном месте. */
+
+/* ── Stacked Layout (Avatar on top) ── */
+.ai-chat-view .ai-msg-row {
+display: flex;
+flex-direction: column; /* Колонка: аватар над облачком */
+gap: 1px;
+position: relative;
+margin-bottom: 0.5em;
+}
+.ai-chat-view .ai-msg-row.is-user {
+align-items: flex-end; /* Прижато вправо */
+}
+.ai-chat-view .ai-msg-row.is-ai {
+align-items: flex-start; /* Прижато влево */
+}
+
+/* ── Sleek Avatars ── */
+/* [P3.6 FIX 3] Аватары — среднее между прежним (0.9em) и увеличенным (1.3em) → 1.1em */
+.ai-chat-view .ai-msg-avatar {
+font-size: 1.1em;
+width: auto;
+height: auto;
+display: flex;
+align-items: center;
+justify-content: center;
+border-radius: 0;
+flex-shrink: 0;
+background: transparent;
+border: none;
+margin: 0 0.4em;
+opacity: 0.85;
+line-height: 1;
+}
+
+/* ── Full-Width Bubbles ── */
+/* [P3.9 FIX] width:100% только для AI bubble. User bubble должен оставаться
+   width:auto — иначе align-items:flex-end не может сдвинуть его вправо. */
+.ai-chat-view .ai-msg-bubble {
+max-width: 100%;
+min-width: 0;
+position: relative;
+}
+.ai-chat-view .is-ai .ai-msg-bubble {
+width: 100%;
+}
+
+.ai-chat-view .ai-msg-content {
+padding: 0.5em 0.8em;
+border-radius: 1em;
+border: 1px solid transparent;
+}
+
+.ai-chat-view .is-ai .ai-msg-content {
+background: var(--background-secondary-alt);
+border-top-left-radius: 0.2em;
+width: 100%; /* Текст ИИ на всю ширину */
+}
+/* [P3.8 FIX 6.5] .ai-msg-content.is-loading — стиль для loading-состояния
+   (когда AI генерирует ответ). Раньше не было CSS — loading-индикатор
+   мог вызывать layout shift. Теперь: opacity + italic для визуальной индикации. */
+.ai-chat-view .ai-msg-content.is-loading {
+opacity: 0.7;
+font-style: italic;
+}
+
+.ai-chat-view .is-user .ai-msg-content {
+background: var(--interactive-accent);
+color: var(--text-on-accent);
+border-top-right-radius: 0.2em;
+width: fit-content; /* Текст пользователя по размеру */
+max-width: 100%;
+box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+}
+.ai-chat-view .is-user .ai-msg-content a {
+color: var(--text-on-accent);
+}
+
+/* ── [v3.3.3.3] Sleek Hover Actions (compact overlay) ── */
+/* [v1.2.3] Added transition-delay: 0.3s on show (hover in), 0s on hide.
+   Prevents actions from flashing when user moves mouse across messages
+   during normal scrolling. Quick hide = no visual lag when leaving. */
+.ai-chat-view .ai-msg-actions {
+position: absolute;
+top: -3px;
+opacity: 0;
+pointer-events: none;
+transition: opacity 0.14s ease 0s, transform 0.14s ease 0s;
+transition-delay: 0s;
+transform: translateY(2px);
+display: flex;
+gap: 0;
+padding: 1px;
+border-radius: var(--nai-r-medium, 6px);
+background: var(--background-primary);
+border: 1px solid var(--background-modifier-border);
+z-index: 2;
+}
+.ai-chat-view .is-ai .ai-msg-actions,
+.ai-chat-view .is-user .ai-msg-actions {
+right: 4px;
+}
+.ai-chat-view .ai-msg-row:hover .ai-msg-actions,
+.ai-chat-view .ai-msg-row:focus-within .ai-msg-actions {
+opacity: 1;
+pointer-events: auto;
+transform: translateY(0);
+transition-delay: 0.3s;
+}
+/* [v3.3.3.3] Compact action buttons — target .msg-action-btn (not .clickable-icon) */
+.ai-chat-view .ai-msg-actions .msg-action-btn {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+height: var(--hover-btn-height, 22px);
+min-width: var(--hover-btn-height, 22px);
+padding: 0 var(--hover-btn-padding-x, 6px);
+background: transparent;
+border: none;
+border-radius: var(--hover-btn-radius, 6px);
+color: var(--text-muted);
+cursor: pointer;
+position: relative;
+z-index: 3;
+transition: background 0.1s, color 0.1s;
+}
+.ai-chat-view .ai-msg-actions .msg-action-btn:hover {
+background: var(--background-modifier-hover);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-msg-actions .msg-action-btn svg {
+width: var(--hover-icon-size, 13px);
+height: var(--hover-icon-size, 13px);
+position: relative;
+z-index: 4;
+}
+.ai-chat-view .edit-action-btn {
+opacity: 0.7;
+}
+/* [v9-topics] Кнопка «💡 Темы» в actions (hover overlay) — выделена. */
+.ai-chat-view .msg-action-btn-topics {
+opacity: 0.85;
+color: var(--text-accent, var(--interactive-accent));
+}
+.ai-chat-view .msg-action-btn-topics:hover {
+opacity: 1;
+}
+.ai-chat-view .msg-action-btn-topics.is-loading {
+opacity: 0.5;
+pointer-events: none;
+animation: ai-topics-spin 1s linear infinite;
+}
+@keyframes ai-topics-spin {
+from { transform: rotate(0deg); }
+to { transform: rotate(360deg); }
+}
+/* [v9-topics] Видимая кнопка «💡 Предложить темы» — отдельный блок
+под сообщением, ВНЕ hover overlay. Всегда видна, чтобы пользователь
+мог найти функцию без наведения мыши. */
+.ai-chat-view .ai-msg-topics-action {
+margin-top: 0.4em;
+padding-left: 0.2em;
+display: flex;
+align-items: center;
+gap: 6px;
+/* NO flex-wrap — notice строго справа от Темы */
+}
+/* [P3.6 FIX 2] Topics кнопка — больший радиус (4px → 8px) */
+.ai-chat-view .msg-action-btn-topics-visible {
+display: inline-flex;
+align-items: center;
+gap: 0.3em;
+padding: 4px 10px;
+border: 1px solid var(--nai-tonal-enrich, var(--interactive-accent));
+border-radius: var(--nai-r-large, 8px);
+background: var(--nai-tonal-enrich-soft, var(--background-secondary));
+color: var(--nai-tonal-enrich, var(--text-normal));
+font-size: 11px;
+font-weight: 500;
+flex-shrink: 0;
+cursor: pointer;
+transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.ai-chat-view .msg-action-btn-topics-visible:hover {
+background: var(--nai-tonal-enrich, var(--interactive-accent));
+color: var(--text-on-accent);
+}
+.ai-chat-view .msg-action-btn-topics-visible.is-loading {
+opacity: 0.6;
+pointer-events: none;
+}
+.ai-chat-view .msg-action-btn-topics-visible:disabled {
+opacity: 0.5;
+cursor: not-allowed;
+}
+/* [v9-topics] Pills рекомендованных тем — под контентом сообщения. */
+.ai-chat-view .ai-msg-topics {
+margin-top: 0.6em;
+padding-top: 0.5em;
+border-top: 1px dashed var(--background-modifier-border);
+}
+.ai-chat-view .ai-msg-topics-label {
+display: block;
+font-size: 0.8em;
+color: var(--text-muted);
+font-style: italic;
+margin-bottom: 0.4em;
+}
+.ai-chat-view .ai-msg-topics-pills {
+display: flex;
+flex-wrap: wrap;
+gap: 0.4em;
+}
+/* [v3.3.3.3] Topic pills — 4 цветные категории (t-nav / t-shelf / t-enrich / t-pin),
+   тонкая равномерная 1.5px рамка, без жирного утолщения слева. */
+.ai-chat-view .ai-msg-topic-pill {
+display: inline-flex;
+align-items: center;
+gap: 0.3em;
+padding: 0.25em var(--topic-pill-padding-x, 0.75em);
+border: var(--topic-pill-border, 1.5px) solid var(--background-modifier-border);
+border-radius: var(--nai-r-pill, 1em);
+background: var(--background-primary);
+color: var(--text-normal);
+font-size: 0.85em;
+cursor: pointer;
+transition: background 0.18s, border-color 0.18s, color 0.18s, transform 0.12s;
+}
+.ai-chat-view .ai-msg-topic-pill:hover {
+transform: translateY(-1px);
+}
+.ai-chat-view .ai-msg-topic-pill:active {
+transform: translateY(0);
+}
+/* Category: Navigation (tonal-nav) */
+.ai-chat-view .ai-msg-topic-pill.t-nav {
+border-color: var(--nai-tonal-nav);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-msg-topic-pill.t-nav:hover {
+background: var(--nai-tonal-nav-soft);
+color: var(--nai-tonal-nav);
+}
+/* Category: Shelf (tonal-shelf) */
+.ai-chat-view .ai-msg-topic-pill.t-shelf {
+border-color: var(--nai-tonal-shelf);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-msg-topic-pill.t-shelf:hover {
+background: var(--nai-tonal-shelf-soft);
+color: var(--nai-tonal-shelf);
+}
+/* Category: Enrich (tonal-enrich) */
+.ai-chat-view .ai-msg-topic-pill.t-enrich {
+border-color: var(--nai-tonal-enrich);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-msg-topic-pill.t-enrich:hover {
+background: var(--nai-tonal-enrich-soft);
+color: var(--nai-tonal-enrich);
+}
+/* Category: Pin (tonal-pin) */
+.ai-chat-view .ai-msg-topic-pill.t-pin {
+border-color: var(--nai-tonal-pin);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-msg-topic-pill.t-pin:hover {
+background: var(--nai-tonal-pin-soft);
+color: var(--nai-tonal-pin);
+}
+
+/* ── Controls Panel ── */
+.ai-chat-view .ai-chat-controls-panel {
+padding: 0.3em 0.5em 0;
+}
+.ai-chat-view .controls-row {
+display: flex;
+align-items: center;
+gap: 0.35em;
+margin-bottom: 0.3em;
+position: relative;
+width: 100%;
+}
+.ai-chat-view .controls-row > * {
+min-width: 0;
+}
+.ai-chat-view .controls-row:last-child {
+margin-bottom: 0.35em;
+}
+.ai-chat-view select.dropdown {
+flex: 1;
+text-overflow: ellipsis;
+font-size: 0.85em;
+height: auto;
+padding: 0.3em 0.5em;
+appearance: none;
+-webkit-appearance: none;
+background-image: url("data:image/svg+xml;charset=UTF-8,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpolyline points='6 9 12 15 18 9'%3e%3c/polyline%3e%3c/svg%3e");
+background-repeat: no-repeat;
+background-position: right 0.3em center;
+background-size: 0.8em;
+}
+.ai-chat-view .controls-toggles {
+display: flex;
+gap: 0.2em;
+flex-shrink: 0;
+align-items: center;
+}
+/* [P3.6 FIX 4] Library/History кнопки — меньше + enabled=accent */
+.ai-chat-view .controls-toggles button {
+padding: 2px 4px;
+--icon-size: 13px;
+border-radius: 6px;
+color: var(--text-muted);
+background: transparent;
+border: none;
+cursor: pointer;
+transition: background 0.12s, color 0.12s;
+}
+.ai-chat-view .controls-toggles button:hover {
+background: var(--background-modifier-hover);
+color: var(--text-normal);
+}
+.ai-chat-view .controls-toggles button.is-active {
+color: var(--text-on-accent);
+background: var(--interactive-accent);
+}
+
+/* [QoL-2] Agent Mode — toggle в header actions (без collapsible) */
+.ai-chat-view .ai-chat-header-actions .clickable-icon[aria-label="Agent Mode"] {
+opacity: 0.7;
+}
+.ai-chat-view .ai-chat-header-actions .clickable-icon[aria-label="Agent Mode"]:hover {
+opacity: 1;
+}
+
+/* [QoL-2] Библиотекарь toggle в toggles row */
+.ai-chat-view .librarian-toggle-btn {
+color: var(--text-muted);
+transition: color 0.2s, background 0.2s;
+}
+/* [P3.7 FIX 2] enabled = accent ФОН (не только цвет текста) */
+.ai-chat-view .librarian-toggle-btn.is-active {
+color: var(--text-on-accent);
+background: var(--interactive-accent);
+}
+.ai-chat-view .librarian-toggle-btn:hover {
+color: var(--text-normal);
+background: var(--background-modifier-hover);
+}
+
+/* [QoL-4 / notice] Inline notice — справа от Темы pill, с цветным выделением сбоку */
+.ai-chat-view .ai-msg-notices {
+display: inline-flex;
+align-items: center;
+gap: 4px;
+flex: 1;
+min-width: 0;
+}
+.ai-chat-view .ai-msg-notice {
+display: inline-flex;
+align-items: center;
+padding: 2px 8px 2px 6px;
+border-left: 3px solid var(--text-accent);
+border-radius: 0 4px 4px 0;
+background: var(--background-primary);
+color: var(--text-muted);
+font-size: 0.8em;
+line-height: 1.3;
+/* Перенос по словам, авто-уменьшение шрифта через clamp */
+white-space: normal;
+word-break: break-word;
+overflow-wrap: anywhere;
+min-width: 0;
+flex: 1;
+}
+.ai-chat-view .ai-msg-notice.notice-tip {
+border-left-color: var(--text-success, #4caf50);
+}
+.ai-chat-view .ai-msg-notice.notice-warning {
+border-left-color: var(--text-warning, #ff9800);
+}
+.ai-chat-view .ai-msg-notice.notice-info {
+border-left-color: var(--text-accent);
+}
+.ai-chat-view .ai-msg-notice-text {
+/* Текст переносится по словам, шрифт уменьшается если тесно */
+font-size: clamp(0.65em, 2.2vw, 0.8em);
+}
+
+/* ── Searchable Model Selector (Восстановлено) ── */
+.ai-chat-view .model-selector-container {
+flex: 0 1 auto;
+min-width: 0;
+max-width: 55%;
+}
+.ai-chat-view .model-selector-trigger {
+display: inline-flex;
+align-items: center;
+gap: 4px;
+padding: 2px 8px 2px 6px;
+background: transparent;
+border: 1px solid transparent;
+border-radius: 10px;
+cursor: pointer;
+font-size: 11px;
+color: var(--text-muted);
+white-space: nowrap;
+overflow: hidden;
+max-width: 100%;
+transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.ai-chat-view .model-selector-trigger:hover {
+background: var(--background-secondary);
+border-color: var(--background-modifier-border);
+color: var(--text-normal);
+}
+.ai-chat-view .model-selector-trigger.is-open {
+background: var(--background-secondary);
+border-color: var(--interactive-accent);
+box-shadow: 0 0 0 1px var(--interactive-accent);
+color: var(--text-normal);
+}
+.ai-chat-view .model-selector-trigger .model-selector-icon {
+display: flex;
+align-items: center;
+justify-content: center;
+width: 16px;
+height: 16px;
+flex-shrink: 0;
+color: var(--text-faint);
+}
+.ai-chat-view .model-selector-trigger.is-open .model-selector-icon {
+color: var(--interactive-accent);
+}
+.ai-chat-view .model-selector-label {
+overflow: hidden;
+text-overflow: ellipsis;
+flex: 1;
+min-width: 0;
+}
+.ai-chat-view .model-selector-chevron {
+font-size: 8px;
+opacity: 0.5;
+flex-shrink: 0;
+transition: transform 0.2s ease, opacity 0.15s;
+}
+.ai-chat-view .model-selector-trigger.is-open .model-selector-chevron {
+transform: rotate(180deg);
+opacity: 0.8;
+}
+
+/* ── Model Dropdown Panel (Восстановлено) ── */
+.ai-chat-view .model-dropdown-panel {
+position: absolute;
+top: calc(100% + 4px);
+left: 0;
+width: 250px;
+max-width: 100%;
+z-index: 100;
+background: var(--background-primary);
+border: 1px solid var(--background-modifier-border);
+border-radius: 8px;
+box-shadow: 0 6px 20px rgba(0,0,0,0.3);
+max-height: 280px;
+display: flex;
+flex-direction: column;
+overflow: hidden;
+}
+/* [MOBILE-FIX] Floating overlay для mobile model dropdown */
+/* [M1 FIX] Removed `top: auto !important` and `left: auto !important` —
+   they were overriding the inline positioning set by toggleMobile().
+   The panel was created on document.body with position:fixed but top/left
+   were reset to `auto` by these !important rules, causing the panel to
+   render off-screen (at the bottom of the body, invisible to user).
+   Now top/left come from inline styles in toggleMobile() as intended. */
+.mobile-dropdown-overlay {
+position: fixed !important;
+width: 260px;
+max-width: 90vw;
+z-index: 1000;
+background: var(--background-primary);
+border: 1px solid var(--background-modifier-border);
+border-radius: 8px;
+box-shadow: 0 6px 20px rgba(0,0,0,0.3);
+max-height: 300px;
+display: flex;
+flex-direction: column;
+overflow: hidden;
+animation: modelDropdownSlideIn 0.12s ease-out;
+}
+@keyframes modelDropdownSlideIn {
+from { opacity: 0; transform: translateY(-4px); }
+to { opacity: 1; transform: translateY(0); }
+}
+.ai-chat-view .model-search-box {
+padding: 5px 6px;
+border-bottom: 1px solid var(--background-modifier-border);
+flex-shrink: 0;
+}
+.ai-chat-view .model-search-box input {
+width: 100%;
+box-sizing: border-box;
+padding: 3px 6px;
+font-size: 11px;
+background: var(--background-secondary);
+border: 1px solid var(--background-modifier-border);
+border-radius: 4px;
+color: var(--text-normal);
+outline: none;
+transition: border-color 0.15s;
+}
+.ai-chat-view .model-search-box input:focus {
+border-color: var(--interactive-accent);
+}
+.ai-chat-view .model-dropdown-list {
+overflow-y: auto;
+flex: 1;
+padding: 2px 0;
+}
+.ai-chat-view .model-dropdown-list::-webkit-scrollbar {
+width: 4px;
+}
+.ai-chat-view .model-dropdown-list::-webkit-scrollbar-thumb {
+background: var(--background-modifier-border);
+border-radius: 2px;
+}
+.ai-chat-view .model-dropdown-section-label {
+padding: 3px 8px 1px;
+font-size: 9px;
+font-weight: 600;
+text-transform: uppercase;
+letter-spacing: 0.5px;
+color: var(--text-faint);
+user-select: none;
+}
+.ai-chat-view .model-dropdown-item {
+display: flex;
+align-items: center;
+gap: 4px;
+padding: 3px 8px;
+cursor: pointer;
+font-size: 11px;
+color: var(--text-normal);
+white-space: nowrap;
+overflow: hidden;
+border-radius: 4px;
+margin: 0 3px;
+transition: background 0.1s;
+}
+.ai-chat-view .model-dropdown-item:hover,
+.ai-chat-view .model-dropdown-item.is-highlighted {
+background: var(--background-secondary);
+}
+.ai-chat-view .model-dropdown-item.is-selected {
+background: var(--interactive-accent);
+color: var(--text-on-accent);
+}
+.ai-chat-view .model-dropdown-item.is-selected .model-pin-btn {
+color: var(--text-on-accent);
+}
+.ai-chat-view .model-dropdown-item .model-item-name {
+overflow: hidden;
+text-overflow: ellipsis;
+flex: 1;
+min-width: 0;
+}
+.ai-chat-view .model-pin-btn {
+display: flex;
+align-items: center;
+justify-content: center;
+width: 16px;
+height: 16px;
+border-radius: 3px;
+flex-shrink: 0;
+cursor: pointer;
+color: var(--text-muted);
+font-size: 9px;
+background: transparent;
+border: none;
+padding: 0;
+opacity: 0.3;
+transition: opacity 0.15s, color 0.15s;
+}
+.ai-chat-view .model-dropdown-item:hover .model-pin-btn {
+opacity: 0.7;
+}
+.ai-chat-view .model-pin-btn.is-pinned {
+opacity: 1;
+color: var(--text-accent);
+}
+.ai-chat-view .model-dropdown-empty {
+padding: 8px 8px;
+font-size: 11px;
+color: var(--text-muted);
+text-align: center;
+}
+
+/* ── Input area — compact, flush to the bottom ── */
+.ai-chat-view .ai-chat-input-area {
+padding: 0.3em 0.4em 0.4em;
+border-top: 1px solid var(--background-modifier-border);
+}
+/* [v1.2 / Phase 11.4] Drag-over visual state for image drop. */
+.ai-chat-view .ai-chat-input-area.is-drag-over {
+background: var(--nai-color-accent-soft, rgba(36, 130, 178, 0.08));
+border-top-color: var(--interactive-accent);
+}
+.ai-chat-view .ai-chat-input-row {
+display: flex;
+align-items: flex-end;
+gap: 0.3em;
+background: var(--background-secondary);
+border: 1px solid var(--background-modifier-border);
+border-radius: var(--nai-r-large, 0.9em);
+padding: 0.15em 0.3em;
+position: relative;
+}
+.ai-chat-view .ai-chat-input-row:focus-within {
+border-color: var(--interactive-accent);
+}
+.ai-chat-view .ai-chat-input-action {
+display: flex;
+align-items: center;
+justify-content: center;
+color: var(--text-muted);
+cursor: pointer;
+padding: var(--input-action-padding, 0.35em);
+flex-shrink: 0;
+border-radius: var(--input-action-radius, 13px);
+background: transparent;
+transition: background 0.12s, color 0.12s;
+--icon-size: 20px;
+}
+.ai-chat-view .ai-chat-input-action svg {
+width: var(--input-icon-size, 20px);
+height: var(--input-icon-size, 20px);
+}
+.ai-chat-view .ai-chat-input-action:hover {
+color: var(--text-normal);
+background: var(--background-modifier-hover);
+}
+/* [LIB-DEEP-TOGGLE] Тумблер «Глубокий поиск» (library mode) — подсветка как у
+   .controls-toggles button.is-active. Не затрагивает is-send / is-stop. */
+.ai-chat-view .ai-chat-input-action.is-active,
+.ai-chat-view .ai-chat-input-action.is-active:hover {
+color: var(--text-on-accent);
+background: var(--interactive-accent);
+}
+/* [P3.8 FIX 6.4] .ai-chat-input-actions-right — контейнер для send/stop/image кнопок. */
+.ai-chat-view .ai-chat-input-actions-right {
+display: flex;
+align-items: center;
+gap: 0.2em;
+flex-shrink: 0;
+}
+/* [v3.3.3.3] Send button — accent-filled CTA (matches user bubble background) */
+.ai-chat-view .ai-chat-input-action.is-send {
+background: var(--interactive-accent);
+color: var(--text-on-accent);
+padding: var(--input-action-padding, 0.35em);
+border-radius: var(--input-action-radius, 13px);
+}
+.ai-chat-view .ai-chat-input-action.is-send:hover {
+background: var(--interactive-accent-hover);
+color: var(--text-on-accent);
+}
+/* [v3.3.3.3] Stop button — danger-styled (visible when processing) */
+.ai-chat-view .ai-chat-input-action.is-stop {
+background: var(--nai-color-danger, #bb4f61);
+color: var(--text-on-accent, #fff);
+padding: var(--input-action-padding, 0.35em);
+border-radius: var(--input-action-radius, 13px);
+}
+.ai-chat-view .ai-chat-input-action.is-stop:hover {
+background: var(--nai-color-danger, #bb4f61);
+opacity: 0.85;
+}
+.ai-chat-view .ai-chat-textarea {
+flex: 1;
+min-width: 0;
+resize: none;
+border: none;
+background: transparent;
+outline: none;
+box-shadow: none;
+padding: 0.35em 0.2em;
+font-size: 0.85em;
+line-height: 1.3;
+max-height: 150px;
+}
+.ai-chat-view .ai-chat-image-preview { margin-bottom: 0.3em; }
+
+/* ── Mobile/Tablet: single-row compact header ── */
+/* Desktop: hide mobile controls, show desktop actions + controls panel */
+/* [P3.3 FIX] !important — гарантировать скрытие на десктопе даже если
+   другой CSS пытается показать. Без этого мобильные иконки могут быть
+   видимы на десктопе из-за specificity конфликтов. */
+.ai-chat-view .ai-mobile-controls { display: none !important; }
+
+@media (max-width: 900px) {
+/* [QoL-mobile] Mobile controls visible, desktop actions + controls panel hidden */
+/* [P3.3 FIX] !important — перекрыть десктопное display:none !important */
+.ai-chat-view .ai-mobile-controls {
+display: flex !important;
+align-items: center;
+gap: 0.15em;
+flex: 1;
+min-width: 0;
+overflow-x: auto;       /* [M2 FIX] horizontal scroll instead of hidden */
+overflow-y: hidden;
+scrollbar-width: none;   /* hide scrollbar — swipe is enough */
+}
+.ai-chat-view .ai-mobile-controls::-webkit-scrollbar {
+display: none;
+}
+/* Hide desktop-only elements on mobile */
+.ai-chat-view .ai-chat-header-actions > .clickable-icon:not(.ai-mobile-controls .clickable-icon) {
+display: none;
+}
+.ai-chat-view .ai-chat-controls-panel { display: none; }
+.ai-chat-view .ai-chat-title { display: none; }
+
+/* Header — одна строка */
+.ai-chat-view .ai-chat-header {
+display: flex;
+align-items: center;
+gap: 0.3em;
+padding: 0.25em 0.4em;
+flex-wrap: nowrap;
+overflow: hidden;
+}
+.ai-chat-view .ai-chat-header-info {
+flex: 0 0 auto;
+min-width: 0;
+}
+.ai-chat-view .ai-chat-context-indicator {
+font-size: 0.6em;
+white-space: nowrap;
+overflow: hidden;
+text-overflow: ellipsis;
+max-width: 60px;
+display: none;  /* [M9 FIX] Hidden on mobile — footer shows context */
+}
+
+/* Compact icon buttons */
+/* [M5 FIX] Larger touch targets — was padding 0.3em + icon 16px (~22px total).
+   Apple HIG recommends min 44px. Now 36px min — compromise for compact header. */
+.ai-chat-view .ai-mobile-controls .clickable-icon {
+padding: 0.45em;
+--icon-size: 20px;
+flex-shrink: 0;
+min-width: 36px;
+min-height: 36px;
+}
+.ai-chat-view .ai-mobile-controls .ai-mobile-avatar {
+font-size: 0.85em;
+padding: 0.15em;
+}
+
+/* Messages — максимум места */
+.ai-chat-view .ai-chat-messages { padding: 0.3em 0.2em 0.15em; flex: 1; }
+.ai-chat-view .ai-msg-row { margin-bottom: 0.4em; }
+.ai-chat-view .ai-msg-content { font-size: 0.82em; padding: 0.45em 0.7em; }
+.ai-chat-view .ai-msg-actions { opacity: 0.5; pointer-events: auto; }
+
+/* Library footer — compact inline */
+.ai-chat-view .ai-lib-footer-inline {
+padding: 4px 8px 6px; font-size: 0.85em; margin-top: 4px;
+}
+.ai-chat-view .ai-lib-source { gap: 4px; }
+/* [v3.3.3.3] На мобильном возвращаем nowrap — 2-line clamp занимает слишком много места */
+/* [M7 FIX] Reduced max-width from 180px to 120px — frees space for actionbar buttons */
+.ai-chat-view .ai-lib-source-link {
+font-size: 0.85em; max-width: 120px;
+overflow: hidden; text-overflow: ellipsis;
+white-space: nowrap; display: inline-block; vertical-align: middle;
+-webkit-line-clamp: unset; -webkit-box-orient: unset;
+}
+/* [M3 FIX] Actionbar: horizontal scroll on mobile instead of clipping buttons */
+.ai-chat-view .ai-lib-actionbar {
+overflow-x: auto;
+overflow-y: visible;
+scrollbar-width: none;
+}
+.ai-chat-view .ai-lib-actionbar::-webkit-scrollbar {
+display: none;
+}
+.ai-chat-view .ai-lib-group {
+flex-shrink: 0;
+}
+/* [M5 FIX] Taller pills for touch — was 20px height, now 26px */
+.ai-chat-view .ai-lib-icon-btn { width: 28px; height: 28px; }
+.ai-chat-view .ai-lib-icon-btn svg { width: 14px; height: 14px; }
+.ai-chat-view .ai-lib-pill-btn { height: 26px; padding: 0 8px; font-size: 11px; min-height: 26px; }
+.ai-chat-view .ai-lib-pill-btn svg { width: 12px; height: 12px; }
+.ai-chat-view .ai-lib-pill-btn.is-standalone { height: 28px; padding: 0 9px; }
+.ai-chat-view .ai-lib-group { padding: 2px; }
+/* [M8 FIX] Readable group labels — was 7px (unreadable), now 8px */
+.ai-chat-view .ai-lib-group-label { font-size: 8px; top: -6px; }
+.ai-chat-view .ai-lib-count { min-width: 12px; height: 12px; font-size: 8px; }
+.ai-chat-view .ai-lib-actionbar { gap: 4px; }
+
+/* Topics — compact */
+.ai-chat-view .ai-topics-btn-label { display: none; }
+.ai-chat-view .msg-action-btn-topics-visible { padding: 0.25em 0.5em; font-size: 0.8em; }
+.ai-chat-view .ai-msg-topics-action { margin-top: 0.25em; }
+.ai-chat-view .ai-msg-topics { margin-top: 0.4em; padding-top: 0.3em; }
+.ai-chat-view .ai-msg-topics-label { font-size: 0.72em; margin-bottom: 0.25em; }
+.ai-chat-view .ai-msg-topic-pill { padding: 0.2em 0.5em; font-size: 0.78em; }
+
+/* Input — компактнее */
+.ai-chat-view .ai-chat-input-area { padding: 0.2em 0.3em 0.3em; }
+.ai-chat-view .ai-chat-textarea { font-size: 0.82em; padding: 0.25em 0.15em; }
+/* [v3.3.3.3] Все input-action кнопки (attach/send/stop) — одинаковый padding для консистентной формы */
+/* [M5 FIX] Larger touch targets — was 0.28em (~18px), now 0.4em (~24px) + min 36px */
+.ai-chat-view .ai-chat-input-action { padding: 0.4em; min-width: 36px; min-height: 36px; --icon-size: 22px; }
+.ai-chat-view .ai-chat-input-action.is-send,
+.ai-chat-view .ai-chat-input-action.is-stop { padding: 0.4em; min-width: 36px; min-height: 36px; }
+
+/* Footer link — обрезаем на мобильном */
+.ai-chat-view .ai-lib-source-link {
+font-size: 0.85em; overflow: hidden; text-overflow: ellipsis;
+white-space: nowrap; max-width: 200px; display: inline-block; vertical-align: middle;
+}
+/* [P3.1] Tooltip — только native title, без кастомного CSS ::after.
+На мобильном native tooltip не показывается (нет hover) — это нормально. */
+}
+
+/* [v3.3.3.3] Narrow screens — pills compress via ellipsis first, hide labels on very narrow */
+/* [v1.2 / Phase 13.5 / B10] Two-row layout: source link on row 1, actionbar on row 2.
+   No horizontal scroll — takes more vertical space but cleaner. */
+@media (max-width: 520px) {
+.ai-chat-view .ai-lib-footer-inline {
+    flex-direction: column;
+    gap: 6px;
+}
+.ai-chat-view .ai-lib-source {
+    width: 100%;
+}
+.ai-chat-view .ai-lib-actionbar {
+    width: 100%;
+    overflow-x: visible;
+    padding: 4px 4px 3px;
+    margin-top: 0;
+}
+.ai-chat-view .ai-lib-group-label {
+display: none;
+}
+}
+@media (max-width: 380px) {
+.ai-chat-view .ai-lib-pill-btn .pill-label {
+display: none;
+}
+.ai-chat-view .ai-lib-pill-btn {
+padding: 0 6px;
+gap: 0;
+}
+.ai-chat-view .ai-lib-pill-btn.is-standalone .pill-label {
+display: none;
+}
+}
+
+/* ════════ [P3.1 INLINE] Library Footer — Compact Inline redesign ════════ */
+/* Design principles:
+- Obsidian theme variables ONLY (--text-normal, --interactive-accent, etc.)
+NO hardcoded --nai-color-* tokens — adapts to user's theme automatically.
+- Emojis as primary icon (always visible, colorful)
+- Buttons with flex:1 to fill the actionbar row
+- Native tooltip via title attribute (no custom CSS ::after — no duplicates)
+- Stale notice does NOT replace footer */
+
+.ai-chat-view .ai-lib-footer-inline {
+width: 100%;
+margin-top: 8px;
+padding: 6px 12px 8px;
+border-top: 1px solid var(--background-modifier-border);
+background: var(--background-secondary-alt, var(--background-secondary));
+border-radius: 0 0 var(--nai-r-large, 8px) var(--nai-r-large, 8px);
+display: flex;
+flex-direction: column;
+gap: 4px;
+font-size: 11px;
+color: var(--text-muted);
+}
+
+/* ─── Source line ─────────────────────────────────── */
+.ai-chat-view .ai-lib-source {
+display: flex;
+align-items: center;
+gap: 6px;
+min-width: 0;
+}
+.ai-chat-view .ai-lib-source-icon {
+font-size: 12px;
+flex-shrink: 0;
+opacity: 0.8;
+}
+/* [v3.3.3.3] Source link — 2-line clamp instead of nowrap.
+   Лимит cut-off увеличен ~в 2 раза, длинные названия книг видны полностью. */
+.ai-chat-view .ai-lib-source-link {
+color: var(--text-normal);
+text-decoration: none;
+font-family: var(--font-monospace, monospace);
+font-size: var(--source-link-font-size, 10.5px);
+overflow: hidden;
+display: -webkit-box;
+-webkit-line-clamp: var(--source-link-line-clamp, 3);
+-webkit-box-orient: vertical;
+word-break: break-word;
+line-height: 1.35;
+min-width: 0;
+flex: 1;
+}
+.ai-chat-view .ai-lib-source-link:hover {
+color: var(--nai-tonal-enrich, var(--interactive-accent));
+text-decoration: underline;
+}
+
+/* Badges — using tonal palette */
+.ai-chat-view .ai-lib-source-badge {
+display: inline-flex;
+align-items: center;
+font-size: 9px;
+font-weight: 700;
+padding: 1px 6px;
+border-radius: var(--nai-r-pill, 999px);
+text-transform: uppercase;
+letter-spacing: 0.3px;
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-source-badge.is-body {
+background: var(--nai-tonal-nav-soft, var(--background-modifier-hover));
+color: var(--nai-tonal-nav, var(--text-muted));
+}
+.ai-chat-view .ai-lib-source-badge.is-vault {
+background: var(--nai-tonal-enrich-soft, var(--interactive-accent));
+color: var(--nai-tonal-enrich, var(--text-on-accent));
+}
+.ai-chat-view .ai-lib-source-badge.is-page {
+background: var(--background-modifier-border);
+color: var(--text-muted);
+}
+
+/* ─── Stale notice (inline, does NOT replace footer) ─── */
+/* [P3.9 FIX] red-on-red fix: text → --text-normal, icon stays red, left border */
+.ai-chat-view .ai-lib-stale {
+display: flex;
+align-items: center;
+gap: 6px;
+font-size: 11px;
+color: var(--text-normal);
+padding: 4px 8px;
+background: var(--background-modifier-error, rgba(255, 100, 100, 0.08));
+border-left: 3px solid var(--text-error);
+border-radius: 4px;
+}
+.ai-chat-view .ai-lib-stale-icon {
+flex-shrink: 0;
+color: var(--text-error);
+}
+.ai-chat-view .ai-lib-stale-text {
+flex: 1;
+min-width: 0;
+}
+.ai-chat-view .ai-lib-stale-btn {
+font-size: 10px;
+color: var(--text-error);
+background: transparent;
+border: 1px solid var(--text-error);
+border-radius: 4px;
+padding: 2px 8px;
+cursor: pointer;
+flex-shrink: 0;
+transition: all 0.12s ease;
+}
+.ai-chat-view .ai-lib-stale-btn:hover {
+background: var(--text-error);
+color: var(--text-on-accent);
+}
+
+/* ─── Nav note (info inline) ─── */
+.ai-chat-view .ai-lib-note {
+display: flex;
+align-items: center;
+gap: 6px;
+font-size: 10px;
+color: var(--text-muted);
+padding: 3px 8px;
+background: var(--background-modifier-hover);
+border-radius: 4px;
+}
+.ai-chat-view .ai-lib-note-icon {
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-note-text { flex: 1; min-width: 0; }
+
+/* ─── [v3.3.3.3] Action bar — tooltip-style: white bg + straight colored vertical line (right) ─── */
+.ai-chat-view .ai-lib-actionbar {
+display: flex;
+align-items: stretch;
+gap: 0;
+flex-wrap: nowrap;
+overflow: visible;
+padding: var(--actionbar-padding, 3px);
+background: var(--background-primary);
+border: 1px solid var(--background-modifier-border);
+border-radius: var(--actionbar-radius, 13px) var(--actionbar-radius-right, 2px) var(--actionbar-radius-right, 2px) var(--actionbar-radius, 13px);
+position: relative;
+margin-top: var(--actionbar-margin-top, 10px);
+}
+/* Straight vertical accent line flush to the right edge. */
+.ai-chat-view .ai-lib-actionbar::after {
+content: '';
+position: absolute;
+top: -1px;
+bottom: -1px;
+right: 0;
+width: var(--accent-line-width, 2px);
+background: var(--nai-tonal-nav, var(--interactive-accent));
+border-radius: var(--accent-line-radius, 0px);
+pointer-events: none;
+z-index: 0;
+}
+
+/* Group — no individual border, content container only */
+.ai-chat-view .ai-lib-group {
+display: inline-flex;
+align-items: center;
+gap: 1px;
+padding: 0;
+background: transparent;
+border: none;
+border-radius: 0;
+position: relative;
+flex-shrink: 1;
+min-width: 0;
+overflow: visible;
+}
+/* Source group — expand to fill remaining width, distribute items */
+.ai-chat-view .ai-lib-group.cat-source {
+flex: 1;
+justify-content: flex-end;
+gap: 4px;
+}
+/* [v3.3.3.3] Override: source group justify can be tweaked via --source-group-justify */
+.ai-chat-view .ai-lib-group.cat-source {
+justify-content: var(--source-group-justify, flex-end);
+}
+/* Group-labels — fieldset-legend style: no border, bg = actionbar bg, breaks top border */
+.ai-chat-view .ai-lib-group-label {
+position: absolute;
+top: -6px;
+left: 6px;
+font-size: 8px;
+font-weight: 700;
+letter-spacing: 0.4px;
+text-transform: uppercase;
+color: var(--text-faint);
+background: var(--background-primary);
+border: none;
+border-radius: 0;
+padding: 0 4px;
+line-height: 1.2;
+pointer-events: none;
+user-select: none;
+z-index: 2;
+white-space: nowrap;
+}
+.ai-chat-view .ai-lib-group.cat-nav .ai-lib-group-label {
+color: var(--nai-tonal-nav, var(--text-faint));
+}
+.ai-chat-view .ai-lib-group.cat-source .ai-lib-group-label {
+color: var(--text-faint);
+}
+/* Vertical divider between groups — thin, compact */
+.ai-chat-view .ai-lib-group-divider {
+width: 1px;
+align-self: stretch;
+background: var(--background-modifier-border);
+margin: 2px var(--divider-margin-x, 7px);
+flex-shrink: 0;
+}
+
+/* ═══ [v3.3.3.3] Labeled pill button (inside group) ═══ */
+.ai-chat-view .ai-lib-pill-btn {
+display: inline-flex;
+align-items: center;
+gap: var(--pill-gap, 8px);
+height: var(--pill-height, 23px);
+padding: 0 var(--pill-padding-x, 7px);
+border-radius: var(--nav-pill-radius, 9px);
+color: var(--text-muted);
+background: transparent;
+border: none;
+cursor: pointer;
+font-size: var(--pill-font-size, 10.5px);
+font-weight: 500;
+white-space: nowrap;
+min-width: 0;
+overflow: hidden;
+transition: background 0.12s, color 0.12s;
+position: relative;
+flex-shrink: 1;
+}
+.ai-chat-view .ai-lib-pill-btn:hover {
+background: var(--background-modifier-hover);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-lib-pill-btn svg {
+width: var(--pill-icon-size, 11px);
+height: var(--pill-icon-size, 11px);
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-pill-btn .pill-emoji {
+font-size: 13px;
+line-height: 1;
+flex-shrink: 0;
+}
+/* [v3.3.3.3] Pill label — ellipsis when narrow */
+.ai-chat-view .ai-lib-pill-btn .pill-label {
+overflow: hidden;
+text-overflow: ellipsis;
+white-space: nowrap;
+min-width: 0;
+flex-shrink: 1;
+}
+/* Navigation group buttons — tonal-nav colored */
+.ai-chat-view .ai-lib-group.cat-nav .ai-lib-pill-btn {
+color: var(--nai-tonal-nav, var(--text-muted));
+}
+.ai-chat-view .ai-lib-group.cat-nav .ai-lib-pill-btn svg {
+color: var(--nai-tonal-nav, var(--text-muted));
+}
+.ai-chat-view .ai-lib-group.cat-nav .ai-lib-pill-btn:hover {
+background: var(--nai-tonal-nav-soft, var(--background-modifier-hover));
+color: var(--nai-tonal-nav, var(--text-normal));
+}
+/* Standalone labeled pill (Shelf) — tint style: soft bg + colored text */
+.ai-chat-view .ai-lib-pill-btn.is-standalone {
+background: color-mix(in srgb, var(--nai-tonal-shelf, #4F7374) 14%, transparent);
+color: var(--nai-tonal-shelf, var(--text-muted));
+border: none;
+padding: 0 var(--shelf-padding-x, 21px);
+height: var(--pill-height, 23px);
+min-width: var(--shelf-min-width, 50px);
+justify-content: center;
+border-radius: var(--shelf-pill-radius, 9px);
+}
+.ai-chat-view .ai-lib-pill-btn.is-standalone:hover {
+background: color-mix(in srgb, var(--nai-tonal-shelf, #4F7374) 24%, transparent);
+color: var(--nai-tonal-shelf, var(--text-normal));
+}
+.ai-chat-view .ai-lib-pill-btn.is-standalone .pill-emoji {
+font-size: 14px;
+}
+
+/* Icon-only buttons (inside group) — compact, soft-rounded */
+.ai-chat-view .ai-lib-icon-btn {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+width: var(--icon-btn-size, 22px);
+height: var(--icon-btn-size, 22px);
+border-radius: var(--icon-btn-radius, 7px);
+color: var(--text-muted);
+background: transparent;
+border: none;
+cursor: pointer;
+transition: background 0.12s ease, color 0.12s ease;
+position: relative;
+flex-shrink: 0;
+z-index: 1;
+}
+.ai-chat-view .ai-lib-icon-btn:hover {
+background: var(--background-modifier-hover);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-lib-icon-btn:active {
+transform: scale(0.95);
+}
+/* [RESTORED] Enrich — original 'sparkles' icon + original --nai-tonal-enrich color.
+   Key fix from v9: explicit svg color rule with !important (was missing in
+   .ai-lib-icon-btn, which relied on inheritance blocked by theme).
+   Background: transparent default, --nai-tonal-enrich-soft on hover (original). */
+.ai-chat-view .ai-lib-pill-btn.is-enrich {
+background: transparent !important;
+color: var(--nai-tonal-enrich, var(--text-muted));
+padding: 0 7px;
+}
+.ai-chat-view .ai-lib-pill-btn.is-enrich:hover {
+background: var(--nai-tonal-enrich-soft, var(--background-modifier-hover)) !important;
+color: var(--nai-tonal-enrich, var(--text-normal));
+}
+.ai-chat-view .ai-lib-pill-btn.is-enrich svg {
+color: var(--nai-tonal-enrich, var(--text-muted)) !important;
+stroke: currentColor !important;
+fill: none !important;
+width: 14px !important;
+height: 14px !important;
+stroke-width: 2;
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-pill-btn.is-enrich:hover svg {
+color: var(--nai-tonal-enrich, var(--text-normal)) !important;
+stroke: currentColor !important;
+}
+/* [RESTORED] Pin — original 'pin'/'pin-off' icons + original --nai-tonal-pin color.
+   Key fix: explicit svg color with !important.
+   is-pin class always present; is-active added on top when pinned.
+   Background: transparent default, --nai-tonal-pin-soft on hover (original).
+   Active (pinned): filled soft bg + full tonal-pin color — original behavior. */
+.ai-chat-view .ai-lib-pill-btn.is-pin {
+background: transparent !important;
+color: var(--nai-tonal-pin, var(--text-muted));
+padding: 0 7px;
+}
+.ai-chat-view .ai-lib-pill-btn.is-pin:hover {
+background: var(--nai-tonal-pin-soft, var(--background-modifier-hover)) !important;
+color: var(--nai-tonal-pin, var(--text-normal));
+}
+.ai-chat-view .ai-lib-pill-btn.is-pin svg {
+color: var(--nai-tonal-pin, var(--text-muted)) !important;
+stroke: currentColor !important;
+fill: none !important;
+width: 14px !important;
+height: 14px !important;
+stroke-width: 2;
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-pill-btn.is-pin:hover svg {
+color: var(--nai-tonal-pin, var(--text-normal)) !important;
+stroke: currentColor !important;
+}
+/* Pin — active (pinned) state: filled soft bg + full tonal-pin color (original).
+   The pinned state is visible at a glance: filled background + colored icon.
+   Original behavior preserved. */
+.ai-chat-view .ai-lib-pill-btn.is-pin.is-active {
+background: var(--nai-tonal-pin-soft, var(--background-modifier-hover)) !important;
+color: var(--nai-tonal-pin, var(--text-normal));
+}
+.ai-chat-view .ai-lib-pill-btn.is-pin.is-active svg {
+color: var(--nai-tonal-pin, var(--text-normal)) !important;
+stroke: var(--nai-tonal-pin, var(--text-normal)) !important;
+}
+.ai-chat-view .ai-lib-pill-btn.is-pin.is-active:hover {
+filter: brightness(0.92);
+}
+/* [GALLERY-BACKDOOR] Gallery button — same pill-btn pattern as enrich/pin.
+   Icon: 'image' (core Lucide, universally available).
+   Color: --nai-tonal-shelf (gallery = visual library, shares shelf tonal).
+   Opens gallery plugin in a new tab with keywords from library cursor. */
+.ai-chat-view .ai-lib-pill-btn.is-gallery {
+background: transparent !important;
+color: var(--nai-tonal-shelf, var(--text-muted));
+padding: 0 7px;
+}
+.ai-chat-view .ai-lib-pill-btn.is-gallery:hover {
+background: var(--nai-tonal-shelf-soft, var(--background-modifier-hover)) !important;
+color: var(--nai-tonal-shelf, var(--text-normal));
+}
+.ai-chat-view .ai-lib-pill-btn.is-gallery svg {
+color: var(--nai-tonal-shelf, var(--text-muted)) !important;
+stroke: currentColor !important;
+fill: none !important;
+width: 14px !important;
+height: 14px !important;
+stroke-width: 2;
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-pill-btn.is-gallery:hover svg {
+color: var(--nai-tonal-shelf, var(--text-normal)) !important;
+stroke: currentColor !important;
+}
+.ai-chat-view .ai-lib-icon-btn:disabled {
+opacity: 0.4;
+cursor: not-allowed;
+pointer-events: none;
+}
+.ai-chat-view .ai-lib-icon-btn svg {
+width: var(--icon-btn-icon-size, 11px);
+height: var(--icon-btn-icon-size, 11px);
+position: relative;
+z-index: 2;
+}
+
+/* Tooltip via ::after (also applies to labeled pill) */
+.ai-chat-view .ai-lib-icon-btn[data-tooltip]:hover::after,
+.ai-chat-view .ai-lib-pill-btn[data-tooltip]:hover::after {
+content: attr(data-tooltip);
+position: absolute;
+bottom: calc(100% + 4px);
+left: 50%;
+transform: translateX(-50%);
+background: var(--background-secondary);
+color: var(--text-normal);
+padding: 4px 8px;
+border-radius: var(--nai-r-medium, 4px);
+font-size: 10px;
+white-space: pre-line;
+max-width: 320px;
+pointer-events: none;
+border: 1px solid var(--background-modifier-border);
+box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+z-index: 100;
+overflow: hidden;
+text-overflow: ellipsis;
+}
+
+/* [v1.2 / Phase 2.1] Removed duplicate shelf entry tooltip CSS.
+   Previously: .ai-lib-shelf-entry[data-tooltip] + :hover::before rules
+   created a CUSTOM CSS tooltip that overlapped with the NATIVE `title`
+   attribute tooltip (set in LibraryUIController.ts:1322). User saw two
+   tooltips overlapping. Q16 fix comment claimed duplicates removed, but
+   the CSS rule was still active.
+   Now: native `title` attribute is the single source. No custom CSS tooltip.
+   The [data-tooltip] attribute is no longer set on shelf entries (TS code
+   uses setAttribute('title', ...) instead). */
+
+/* Counter badge on shelf button — tonal-shelf / tonal-pin when selected */
+.ai-chat-view .ai-lib-count {
+position: absolute;
+top: var(--count-top, 1px);
+right: var(--count-right, 0px);
+background: var(--nai-tonal-shelf, var(--interactive-accent));
+color: var(--text-on-accent, #fff);
+font-size: 8.5px;
+font-weight: 700;
+min-width: 14px;
+height: 14px;
+border-radius: var(--nai-r-pill, 999px);
+display: flex;
+align-items: center;
+justify-content: center;
+padding: 0 3px;
+line-height: 1;
+border: 2px solid var(--background-secondary-alt, var(--background-secondary));
+}
+.ai-chat-view .ai-lib-count.is-selected {
+background: var(--nai-tonal-pin, var(--text-success, #469c62));
+}
+
+/* [P3.1] Старые классы .ai-lib-icon-btn, .ai-lib-actionbar-sep, .ai-lib-pages,
+.ai-lib-pages-current, tooltip ::after — удалены.
+Причины:
+- .ai-lib-icon-btn → .ai-lib-action-btn (emoji + label, flex:1)
+- .ai-lib-actionbar-sep → не нужен (кнопки с labels сами визуально разделены)
+- .ai-lib-pages → page indicator в source line badge, не в actionbar
+- tooltip ::after → удалён, используется native title attribute
+(избегаем дублирования tooltips с Obsidian native) */
+
+/* ════════ [SHELF-E] Library Shelf Dropdown ════════ */
+.ai-chat-view .ai-lib-shelf-dropdown {
+margin-top: 0.4em;
+padding: 0.5em;
+border: 1px solid var(--background-modifier-border);
+border-radius: 0.4em;
+background: var(--background-primary);
+max-height: 320px;
+overflow-y: auto;
+/* [FIX Audit-UI-2] Горизонтальный скролл для длинных заголовков. */
+overflow-x: auto;
+box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+}
+.ai-chat-view .ai-lib-shelf-dropdown-header {
+display: flex;
+justify-content: space-between;
+align-items: center;
+padding-bottom: 0.4em;
+margin-bottom: 0.4em;
+border-bottom: 1px solid var(--background-modifier-border);
+}
+.ai-chat-view .ai-lib-shelf-dropdown-title {
+font-weight: 600;
+font-size: 0.85em;
+color: var(--text-muted);
+}
+.ai-chat-view .ai-lib-shelf-book-group {
+margin-bottom: 0.5em;
+}
+.ai-chat-view .ai-lib-shelf-book-name {
+font-weight: 600;
+font-size: 0.8em;
+color: var(--text-accent, var(--text-normal));
+padding: 0.2em 0.3em;
+background: var(--background-secondary, transparent);
+border-radius: 0.3em;
+margin-bottom: 0.15em;
+/* [FIX Audit-UI-3] Перенос + компактный шрифт для длинных имён книг. */
+word-break: break-word;
+white-space: normal;
+line-height: 1.2;
+}
+.ai-chat-view .ai-lib-shelf-entry {
+display: flex;
+align-items: flex-start;
+gap: 0.4em;
+padding: 0.3em 0.5em 0.3em 1em;
+border-radius: 0.3em;
+cursor: pointer;
+line-height: 1.3;
+font-size: 0.9em;
+transition: background 0.1s;
+/* [T23 / SHELF-TT] Якорь (containing block) для hover-tooltip надсекции —
+   см. правило .ai-lib-shelf-entry-chapter-title ниже. На вид/укладку записи
+   не влияет: до T23 у записи не было ни одного position-потомка. */
+position: relative;
+}
+.ai-chat-view .ai-lib-shelf-entry:hover {
+background: var(--background-modifier-hover);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-current {
+background: var(--background-modifier-active-hover, var(--background-modifier-hover));
+font-weight: 600;
+}
+/* Dim individual indicators, never the entire entry: warnings stay readable. */
+/* [SHELF-SEL] Выделенная для сравнения глава. */
+.ai-chat-view .ai-lib-shelf-entry.is-selected {
+background: var(--nai-color-success-soft);
+border-left: 3px solid var(--nai-color-success);
+padding-left: calc(1em - 3px);
+}
+.ai-chat-view .ai-lib-shelf-entry-icon {
+font-size: 0.85em;
+color: var(--text-muted);
+min-width: 1em;
+text-align: center;
+flex-shrink: 0;
+margin-top: 0.1em;
+}
+.ai-chat-view .ai-lib-shelf-entry.is-current .ai-lib-shelf-entry-icon {
+color: var(--text-accent, var(--interactive-accent));
+}
+.ai-chat-view .ai-lib-shelf-entry.is-visited .ai-lib-shelf-entry-icon {
+color: var(--nai-color-success);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-selected .ai-lib-shelf-entry-icon {
+color: var(--nai-color-success);
+font-weight: bold;
+}
+.ai-chat-view .ai-lib-shelf-entry-heading {
+flex: 1;
+color: var(--text-normal);
+/* [FIX Audit-UI-3] Footnote-style: маленький шрифт + перенос слов.
+* Прежний вариант (white-space: nowrap + ellipsis) обрезал заголовки
+* и скрывал badge «N стр.». Промежуточный (word-break + normal font)
+* раздувал dropdown по вертикали. Теперь: 0.78em + line-height 1.2 —
+* компактно, но полный текст виден. */
+font-size: 0.78em;
+line-height: 1.2;
+/* [T22 / SHELF-VTEXT] Единственная правка против «одна буква на строчку»:
+   word-break: break-word ≡ overflow-wrap: anywhere, чьи точки переноса
+   учитываются в min-content → заголовок мог сжаться до 1 символа.
+   overflow-wrap: break-word переносит только сверхдлинные слова, пол
+   остаётся = самое длинное слово. Больше в этом правиле ничего не меняется. */
+overflow-wrap: break-word;
+white-space: normal;
+overflow: visible;
+text-overflow: clip;
+}
+
+/* [T23 / SHELF-TT] Надсекция (chapterTitle, Ф2b/T17) — в строке записи больше
+   НЕ показывается (запрос владельца): span выпадает из потока (position:
+   absolute) и превращается в hover-tooltip НАД строкой, у правого края —
+   рядом с бейджем «N стр.». Вид — в языке существующих тултипов плагина
+   (.ai-lib-icon-btn[data-tooltip]:hover::after): background-secondary +
+   бордер + тень, z-index 100, pointer-events: none.
+   Задержка показа 0.25s — не мигает при сканировании списка; скрытие
+   быстрое (0.1s). opacity (а не display/visibility) — текст остаётся
+   в accessibility-дереве. Обрезка невозможна: тултип растёт влево внутри
+   ширины записи, а над первой записью всегда есть book-name/top-title. */
+.ai-chat-view .ai-lib-shelf-entry-chapter-title {
+position: absolute;
+bottom: calc(100% + 3px);
+right: 0.5em;
+max-width: 75%;
+/* [T23] border-box: max-width = 75% ВМЕСТЕ с padding/border (по умолчанию
+   content-box давал 75% + 18px = ~80% записи). */
+box-sizing: border-box;
+font-size: 0.72em;
+line-height: 1.25;
+color: var(--text-normal);
+white-space: nowrap;
+overflow: hidden;
+text-overflow: ellipsis;
+background: var(--background-secondary);
+border: 1px solid var(--background-modifier-border);
+border-radius: var(--nai-r-medium, 4px);
+box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+padding: 2px 8px;
+pointer-events: none;
+z-index: 100;
+opacity: 0;
+transition: opacity 0.1s ease;
+}
+/* Показ: наведение на запись (или keyboard-фокус внутрь — future-proof). */
+.ai-chat-view .ai-lib-shelf-entry:hover .ai-lib-shelf-entry-chapter-title,
+.ai-chat-view .ai-lib-shelf-entry:focus-within .ai-lib-shelf-entry-chapter-title {
+opacity: 1;
+transition: opacity 0.12s ease 0.25s;
+}
+
+/* [T22] Body search — заголовок записи жирным: кликабельный heading должен
+   читаться как ссылка и отличаться от серой подписи chapter-title. */
+.ai-chat-view .ai-lib-shelf-entry.is-body-shelf .ai-lib-shelf-entry-heading {
+font-weight: 600;
+}
+.ai-chat-view .ai-lib-shelf-entry-preview {
+display: block;
+white-space: pre-wrap;
+font-size: 0.85em;
+line-height: 1.22;
+font-weight: 400;
+color: var(--text-normal);
+background: var(--background-secondary);
+background: color-mix(in srgb, var(--background-primary) 92%, var(--text-normal) 8%);
+border-radius: 0.3em;
+padding: 0.28em 0.45em;
+margin-top: 0.3em;
+}
+.ai-chat-view .ai-lib-shelf-entry-partial,
+.ai-chat-view .ai-lib-shelf-entry-no-trans-badge {
+display: inline-block;
+font-size: 0.85em;
+margin-left: 0.4em;
+padding: 0;
+border: 0;
+color: var(--text-muted);
+background: transparent;
+font-weight: 400;
+}
+.ai-chat-view .ai-lib-shelf-entry-body-badge,
+.ai-chat-view .ai-lib-shelf-entry-refs-badge {
+opacity: 0.6;
+}
+.ai-chat-view .ai-lib-shelf-entry-score {
+font-size: 0.75em;
+color: var(--text-faint, var(--text-muted));
+background: transparent;
+padding: 0.1em 0.4em;
+border-radius: 0.3em;
+font-variant-numeric: tabular-nums;
+}
+/* [SHELF-SEL-H] Индикатор количества страниц в главе. */
+.ai-chat-view .ai-lib-shelf-entry-pages {
+font-size: 0.75em;
+color: var(--text-muted);
+background: var(--background-modifier-form-field, transparent);
+padding: 0.1em 0.4em;
+border-radius: 0.3em;
+font-variant-numeric: tabular-nums;
+margin-left: 0.2em;
+}
+.ai-chat-view .ai-lib-shelf-entry.is-visited .ai-lib-shelf-entry-pages {
+color: var(--nai-color-success);
+}
+/* [NEW v6] Top matches секция — показывает top-N по релевантности. */
+.ai-chat-view .ai-lib-shelf-top-section {
+border-bottom: 1px solid var(--background-modifier-border);
+padding-bottom: 8px;
+margin-bottom: 8px;
+}
+.ai-chat-view .ai-lib-shelf-top-title {
+font-size: var(--font-ui-smaller);
+font-weight: 600;
+color: var(--text-accent);
+padding: 4px 8px;
+text-transform: uppercase;
+letter-spacing: 0.05em;
+}
+.ai-chat-view .ai-lib-shelf-entry.is-top-match {
+background: var(--background-modifier-hover);
+border-left: 3px solid var(--interactive-accent);
+padding-left: calc(0.4em - 3px);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-top-match .ai-lib-shelf-entry-heading {
+font-weight: 600;
+}
+/* [NEW v6] Подсветка matchedTerms в heading. */
+.ai-chat-view .ai-lib-shelf-entry-mark {
+background: var(--text-highlight-bg);
+color: var(--text-normal);
+border-radius: 2px;
+padding: 0 2px;
+font-weight: 600;
+}
+/* [SHELF-SEL] Кнопки управления выделением внизу dropdown. */
+.ai-chat-view .ai-lib-shelf-actions {
+display: flex;
+gap: 0.5em;
+padding-top: 0.4em;
+margin-top: 0.4em;
+border-top: 1px solid var(--background-modifier-border);
+}
+.ai-chat-view .ai-lib-shelf-action-btn {
+flex: 1;
+padding: 0.4em 0.6em;
+border: 1px solid var(--background-modifier-border);
+border-radius: 0.3em;
+background: var(--background-modifier-form-field, var(--background-primary));
+color: var(--text-normal);
+font-size: 0.85em;
+cursor: pointer;
+transition: background 0.1s, opacity 0.1s;
+}
+.ai-chat-view .ai-lib-shelf-action-btn:hover:not(.is-disabled) {
+background: var(--background-modifier-hover);
+}
+.ai-chat-view .ai-lib-shelf-action-btn.is-disabled {
+opacity: 0.5;
+cursor: not-allowed;
+}
+.ai-chat-view .ai-lib-shelf-action-btn:not(.is-disabled) {
+border-color: var(--interactive-accent);
+color: var(--text-on-accent, var(--text-normal));
+background: var(--interactive-accent);
+}
+.ai-chat-view .ai-lib-shelf-action-clear {
+flex: 0 0 auto;
+background: var(--background-modifier-form-field, var(--background-primary)) !important;
+color: var(--text-muted) !important;
+border-color: var(--background-modifier-border) !important;
+}
+.ai-chat-view .ai-lib-shelf-action-clear:hover {
+background: var(--background-modifier-hover) !important;
+}
+
+/* ════════ [v5] Slash Command Dropdown ════════ */
+.ai-chat-view .ai-slash-dropdown {
+position: absolute;
+bottom: 100%;
+left: 0;
+right: 0;
+max-height: 200px;
+overflow-y: auto;
+background: var(--background-primary);
+border: 1px solid var(--background-modifier-border);
+border-radius: 0.4em;
+box-shadow: 0 -2px 8px rgba(0,0,0,0.15);
+z-index: 100;
+margin-bottom: 0.3em;
+}
+.ai-chat-view .ai-slash-dropdown-title {
+padding: 0.3em 0.5em;
+font-size: 0.75em;
+color: var(--text-muted);
+border-bottom: 1px solid var(--background-modifier-border);
+}
+.ai-chat-view .ai-slash-item {
+padding: 0.3em 0.5em;
+cursor: pointer;
+font-size: 0.85em;
+display: flex;
+align-items: center;
+gap: 0.3em;
+}
+.ai-chat-view .ai-slash-item:hover,
+.ai-chat-view .ai-slash-item.is-highlighted {
+background: var(--background-modifier-hover);
+}
+.ai-chat-view .ai-slash-item-name {
+color: var(--text-normal);
+}
+
+/* [P3.0 INLINE] Старые стили .ai-lib-cursor-stale-notice и .ai-lib-reopen-btn
+удалены — renderStaleFooter заменён на renderStaleInline, который
+использует .ai-lib-stale / .ai-lib-stale-btn (см. выше в блоке
+[P3.0 INLINE] Library Footer). */
+
+/* [CLEANUP] .ai-lib-pill-force стили удалены — кнопка Force Library убрана (Phase 3). */
+
+/* ════════ [PDF-MINI-SEARCH] Shelf dropdown search ════════ */
+.ai-chat-view .ai-lib-shelf-search-input {
+width: 100%;
+padding: 0.4em 0.6em;
+margin: 0.4em 0;
+border: 1px solid var(--background-modifier-border);
+border-radius: 4px;
+background: var(--background-primary);
+color: var(--text-normal);
+font-size: 0.9em;
+}
+.ai-chat-view .ai-lib-shelf-search-input:focus {
+outline: none;
+border-color: var(--interactive-accent);
+box-shadow: 0 0 0 1px var(--interactive-accent);
+}
+.ai-chat-view .ai-lib-shelf-search-input::placeholder {
+color: var(--text-muted);
+}
+.ai-chat-view .ai-lib-shelf-search-empty {
+padding: 1em;
+text-align: center;
+color: var(--text-muted);
+font-style: italic;
+}
+.ai-chat-view .ai-lib-search-highlight {
+background: var(--text-highlight-bg, rgba(255, 213, 79, 0.4));
+color: var(--text-normal);
+border-radius: 2px;
+padding: 0 1px;
+}
+.ai-chat-view .ai-lib-shelf-entry.is-search-selected {
+background: var(--background-modifier-hover);
+outline: 2px solid var(--interactive-accent);
+outline-offset: -2px;
+}
+.ai-chat-view .ai-lib-shelf-list-container {
+max-height: 60vh;
+overflow-y: auto;
+}
+
+
+/* ============================================================================
+   ENRICH REVIEW MODAL — unified with library footer + settings design
+   Uses Obsidian theme variables (--text-*, --background-*, --interactive-*)
+   ============================================================================ */
+
+.enrich-review-modal .modal-content {
+    padding: 0;
+}
+
+.enrich-review-modal .enrich-header {
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary-alt);
+}
+
+.enrich-review-modal .enrich-title {
+    margin: 0 0 4px 0;
+    font-size: 1.15em;
+    font-weight: 600;
+    color: var(--text-normal);
+    line-height: 1.3;
+}
+
+.enrich-review-modal .enrich-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.enrich-review-modal .enrich-meta-sep {
+    color: var(--text-faint);
+}
+
+.enrich-review-modal .enrich-summary {
+    margin: 12px 20px 0;
+    padding: 8px 12px;
+    background: var(--background-secondary);
+    border-radius: 6px;
+    font-size: 0.9em;
+    color: var(--text-muted);
+    line-height: 1.5;
+}
+
+/* [P3.9 FIX] red-on-red fix: text → --text-normal, icon stays red, left border for warning cue */
+.enrich-review-modal .enrich-warn {
+    margin: 12px 20px 0;
+    padding: 8px 12px;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    background: var(--background-modifier-error, rgba(255, 100, 100, 0.08));
+    color: var(--text-normal);
+    border-left: 3px solid var(--text-error);
+    border-radius: 6px;
+    font-size: 0.85em;
+    line-height: 1.4;
+}
+
+.enrich-review-modal .enrich-warn-icon {
+    flex-shrink: 0;
+    color: var(--text-error);
+}
+
+.enrich-review-modal .enrich-section {
+    margin: 16px 20px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.enrich-review-modal .enrich-section-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--background-secondary);
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.12s;
+}
+
+.enrich-review-modal .enrich-section-header:hover {
+    background: var(--background-modifier-hover);
+}
+
+.enrich-review-modal .enrich-section-chevron {
+    font-size: 10px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    width: 12px;
+}
+
+.enrich-review-modal .enrich-section-title {
+    font-size: 0.95em;
+    font-weight: 600;
+    color: var(--text-normal);
+    flex: 1;
+}
+
+.enrich-review-modal .enrich-section-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: var(--background-modifier-border);
+    padding: 1px 8px;
+    border-radius: 999px;
+    min-width: 20px;
+    text-align: center;
+}
+
+.enrich-review-modal .enrich-section.is-collapsed .enrich-section-body {
+    display: none;
+}
+
+.enrich-review-modal .enrich-section-body {
+    padding: 8px 12px;
+}
+
+.enrich-review-modal .enrich-tag-group {
+    margin-bottom: 12px;
+}
+
+.enrich-review-modal .enrich-tag-group:last-child {
+    margin-bottom: 0;
+}
+
+.enrich-review-modal .enrich-tag-group-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.enrich-review-modal .enrich-tag-group-label {
+    font-size: 0.85em;
+    font-weight: 600;
+    color: var(--text-muted);
+    flex: 1;
+}
+
+.enrich-review-modal .enrich-tag-group-count {
+    font-size: 10px;
+    color: var(--text-faint);
+}
+
+.enrich-review-modal .enrich-tag-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    transition: background 0.1s;
+}
+
+.enrich-review-modal .enrich-tag-row:hover {
+    background: var(--background-modifier-hover);
+}
+
+.enrich-review-modal .enrich-tag-row.is-checked {
+    background: var(--background-modifier-hover);
+}
+
+.enrich-review-modal .enrich-tag-checkbox {
+    margin-top: 3px;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+
+.enrich-review-modal .enrich-tag-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.enrich-review-modal .enrich-tag-path {
+    font-family: var(--font-monospace, monospace);
+    font-size: 0.85em;
+    color: var(--text-normal);
+    word-break: break-all;
+}
+
+.enrich-review-modal .enrich-tag-conf {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: var(--background-modifier-border);
+    padding: 1px 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+}
+
+.enrich-review-modal .enrich-tag-nomenclature {
+    font-size: 10px;
+    color: var(--text-accent);
+    font-style: italic;
+    background: var(--background-modifier-hover);
+    padding: 1px 6px;
+    border-radius: 3px;
+}
+
+.enrich-review-modal .enrich-tag-rationale,
+.enrich-review-modal .enrich-tag-evidence {
+    flex-basis: 100%;
+    margin-top: 4px;
+    padding-left: 12px;
+    font-size: 0.8em;
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+
+.enrich-review-modal .enrich-tag-rationale em,
+.enrich-review-modal .enrich-tag-evidence em {
+    color: var(--text-faint);
+}
+
+.enrich-review-modal .enrich-empty {
+    margin: 16px 20px;
+    padding: 12px;
+    text-align: center;
+    color: var(--text-faint);
+    font-style: italic;
+    background: var(--background-secondary);
+    border-radius: 6px;
+}
+
+.enrich-review-modal .enrich-buttons {
+    display: flex;
+    gap: 8px;
+    padding: 16px 20px;
+    border-top: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary-alt);
+}
+
+.enrich-review-modal .enrich-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 8px 16px;
+    border-radius: 4px;
+    font-size: 0.9em;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-normal);
+    min-height: 32px;
+}
+
+.enrich-review-modal .enrich-btn:hover {
+    background: var(--background-modifier-hover);
+}
+
+.enrich-review-modal .enrich-btn:active {
+    transform: scale(0.98);
+}
+
+.enrich-review-modal .enrich-btn:disabled,
+.enrich-review-modal .enrich-btn.is-loading {
+    opacity: 0.6;
+    pointer-events: none;
+}
+
+.enrich-review-modal .enrich-btn-secondary {
+    background: var(--background-primary);
+}
+
+.enrich-review-modal .enrich-btn-cta {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    border-color: var(--interactive-accent);
+    font-weight: 600;
+}
+
+.enrich-review-modal .enrich-btn-cta:hover {
+    background: var(--interactive-accent-hover);
+}
+
+/* Properties rows use Obsidian Setting component — add subtle separator */
+.enrich-review-modal .enrich-section-body .setting-item {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.enrich-review-modal .enrich-section-body .setting-item:last-child {
+    border-bottom: none;
+}
+
+.enrich-review-modal .enrich-section-body .setting-item-name {
+    font-size: 0.9em;
+    color: var(--text-normal);
+}
+
+.enrich-review-modal .enrich-section-body .setting-item-description {
+    font-size: 0.8em;
+    color: var(--text-muted);
+}
+
+/* [v1.2 / Phase 14.3 / D17] Smaller icons in context menus.
+   Obsidian's default menu icons are 16px — visually bulky. 14px is more
+   compact and matches the plugin's overall compact aesthetic.
+   Scoped globally — affects all Obsidian Menu instances in the plugin. */
+.menu-item-icon svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* ════════ [PHASE-2-CHAPTER-MAP] Compact pills ════════ */
+/* Flat, gray, low pills. Toggle is same style, inline at end. */
+
+.ai-chat-view .ai-lib-chapter-map {
+margin: 2px 8px 4px;
+}
+
+.ai-chat-view .ai-lib-chapter-map-pills {
+display: flex;
+flex-wrap: wrap;
+align-items: center;
+gap: 3px;
+}
+
+.ai-chat-view .ai-lib-chapter-map-label {
+font-size: 8px;
+color: var(--text-faint);
+white-space: nowrap;
+margin-right: 1px;
+}
+
+.ai-chat-view .ai-lib-chapter-map-pill {
+display: inline-flex;
+align-items: center;
+gap: 2px;
+padding: 0 4px;
+font-size: 9px;
+font-weight: 400;
+line-height: 1;
+height: 15px;
+border-radius: 3px;
+border: none;
+background: transparent;
+color: var(--text-faint);
+cursor: pointer;
+transition: color 0.1s;
+white-space: nowrap;
+max-width: 110px;
+overflow: hidden;
+}
+.ai-chat-view .ai-lib-chapter-map-pill > span:first-child {
+overflow: hidden;
+text-overflow: ellipsis;
+}
+.ai-chat-view .ai-lib-chapter-map-pill .pg {
+font-size: 7px;
+opacity: 0.4;
+flex-shrink: 0;
+}
+.ai-chat-view .ai-lib-chapter-map-pill:hover {
+color: var(--text-normal);
+}
+.ai-chat-view .ai-lib-chapter-map-pill.is-current {
+color: var(--text-muted);
+}
+.ai-chat-view .ai-lib-chapter-map-toggle {
+max-width: none;
+}
+
+@media (max-width: 900px) {
+.ai-chat-view .ai-lib-chapter-map-pills {
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-wrap: nowrap;
+}
+.ai-chat-view .ai-lib-chapter-map-pills::-webkit-scrollbar {
+    display: none;
+}
+.ai-chat-view .ai-lib-chapter-map-pill {
+    flex-shrink: 0;
+}
+}
+
+/* [STICKY-MODE] Badge на кнопке «Новая тема» — показывает режим липкости */
+.ai-chat-view .ai-new-topic-btn {
+    position: relative;
+}
+
+.ai-chat-view .nai-stickiness-badge {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    font-size: 10px;
+    line-height: 1;
+    background: var(--background-modifier-success, #4caf50);
+    color: var(--text-on-accent, #fff);
+    border-radius: 50%;
+    width: 14px;
+    height: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 2;
+    border: 1px solid var(--background-primary, #fff);
+}
+
+/* [HYBRID-CONTEXT] Badge «Глава в истории» в footer */
+.ai-chat-view .nai-chapter-history-badge {
+    background: var(--background-modifier-success, #4caf50);
+    color: var(--text-on-accent, #fff);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    margin-left: 4px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+/* [v3 FIX] Единая высота для всех template textareas в Prompts tab.
+   Гарантирует, что standalone Card (librarySummaryPromptTemplate) имеет
+   ту же высоту, что и renderTemplate() textareas (summaryStructureNote и др.).
+   min-height = 180px (~10 rows × 18px line-height). */
+.nai-settings textarea {
+    min-height: 180px;
+    resize: vertical;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   [GRAMMAR] Слоёная проверка грамматики — CM6-декорации.
+
+   Классы вешает GrammarCm.ts (Decoration.mark):
+     .nai-grammar            — базовый класс (курсор-указатель + волна)
+     .nai-grammar-sp         — орфография/опечатка        (жёлтый)
+     .nai-grammar-gr         — грамматика/согласование     (красный)
+     .nai-grammar-pu         — пунктуация                  (синий)
+     .nai-grammar-st         — стиль/выбор слова           (фиолетовый)
+
+   Подчёркивание — decoration underline wavy, поэтому НЕ конфликтует с
+   нативным spellcheck (dotted) и не ломает выделение текста.
+   ════════════════════════════════════════════════════════════════════════ */
+
+.cm-editor .nai-grammar {
+    cursor: pointer;
+    text-decoration-style: wavy;
+    text-decoration-line: underline;
+    text-underline-offset: 3px;
+}
+
+.cm-editor .nai-grammar-sp { text-decoration-color: #d29922; }
+.cm-editor .nai-grammar-gr { text-decoration-color: #f85149; }
+.cm-editor .nai-grammar-pu { text-decoration-color: #58a6ff; }
+.cm-editor .nai-grammar-st { text-decoration-color: #bc8cff; }
+
+/* Hover-подсветка: сигнал «сюда можно кликнуть» */
+.cm-editor .nai-grammar:hover {
+    background-color: rgba(210, 153, 34, 0.15);
+    text-decoration-thickness: 2px;
+}
+
+/* Светлая тема — чуть темнее оттенки для читаемости */
+.theme-light .cm-editor .nai-grammar-sp { text-decoration-color: #b08800; }
+.theme-light .cm-editor .nai-grammar-gr { text-decoration-color: #d73a49; }
+.theme-light .cm-editor .nai-grammar-pu { text-decoration-color: #0366d6; }
+.theme-light .cm-editor .nai-grammar-st { text-decoration-color: #6f42c1; }
+.theme-light .cm-editor .nai-grammar:hover {
+    background-color: rgba(210, 153, 34, 0.18);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   [GRAMMAR v2] Режимы отображения B1 / C / E + вкладка настроек.
+
+   B1 (ghost)      : .nai-g-old — зачёркнутый оригинал; .nai-g — inline-виджет
+                     (ghost-замена + кнопки ✓ ✕ ↻ + чипсы вариантов).
+   C · sections    : .nai-rv — block-виджет ревью в конце секции;
+                     .nai-rv-clean — полоска «раздел чист».
+   C · right/bottom: .nai-gr-* — ItemView-панель (GrammarReviewView).
+   E (прогон)      : .cm-editor.nai-grammar-wiz — dimming; .nai-wiz-card —
+                     карточка прогона; .nai-wiz-ghost — превью текущей замены.
+   Настройки       : .nai-gw-* (wiring), .nai-g-link / .nai-grammar-tab-link
+                     (ссылки на вкладку «Промпты»), .nai-tpl-warn (протокол).
+   ════════════════════════════════════════════════════════════════════════ */
+
+/* ── E · dimming и текущая находка ─────────────────────────────────────── */
+.cm-editor.nai-grammar-wiz { position: relative; }
+.cm-editor.nai-grammar-wiz .nai-grammar { opacity: 0.32; }
+.cm-editor.nai-grammar-wiz .nai-grammar.nai-g-cur {
+    opacity: 1;
+    background-color: rgba(210, 153, 34, 0.18);
+    text-decoration-thickness: 2px;
+    outline: 1px solid rgba(210, 153, 34, 0.55);
+    border-radius: 2px;
+}
+.cm-editor .nai-grammar.nai-g-flash {
+    background-color: rgba(88, 166, 255, 0.25);
+    transition: background-color 0.3s ease;
+}
+
+/* ── B1 · ghost-режим ──────────────────────────────────────────────────── */
+.cm-editor .nai-g-old {
+    text-decoration: line-through;
+    text-decoration-thickness: 1.5px;
+    opacity: 0.75;
+    overflow-wrap: anywhere;
+}
+.cm-editor .nai-g-old-sp { text-decoration-color: #d29922; }
+.cm-editor .nai-g-old-gr { text-decoration-color: #f85149; }
+.cm-editor .nai-g-old-pu { text-decoration-color: #58a6ff; }
+.cm-editor .nai-g-old-st { text-decoration-color: #bc8cff; }
+
+.cm-editor .nai-g {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    margin-left: 3px;
+    vertical-align: baseline;
+    user-select: none;
+    max-width: min(480px, 92%);
+}
+.cm-editor .nai-g .nai-g-new {
+    color: var(--text-success, #3fb950);
+    font-weight: 600;
+    background: rgba(63, 185, 80, 0.10);
+    border-radius: 3px;
+    padding: 0 3px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    max-width: 100%;
+}
+.cm-editor .nai-g .nai-g-new.nai-g-del { opacity: 0.8; }
+.cm-editor .nai-g .nai-g-note {
+    color: var(--text-muted);
+    font-size: 0.75em;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.cm-editor .nai-g button, .cm-editor .nai-wiz-ghost button {
+    font-size: 11px;
+    line-height: 1.25;
+    padding: 2px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    cursor: pointer;
+    min-height: 21px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: left;
+}
+.cm-editor .nai-g button:hover { border-color: var(--interactive-accent); }
+.cm-editor .nai-g .nai-g-ok { color: var(--text-success, #3fb950); }
+.cm-editor .nai-g .nai-g-no { color: var(--text-faint); }
+.cm-editor .nai-g .nai-g-chip {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-style: italic;
+    max-width: 170px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    line-height: 1.25;
+    text-align: left;
+}
+.cm-editor .nai-g .nai-g-more.is-dim,
+.cm-editor .nai-rv .nai-rv-more.is-dim,
+.cm-editor .nai-wiz-card .nai-wiz-more.is-dim,
+.nai-gr-panel .nai-gr-more.is-dim {
+    opacity: 0.35;
+    cursor: default;
+}
+
+/* Тач: кнопки не меньше 28px */
+@media (pointer: coarse) {
+    .cm-editor .nai-g button { min-height: 28px; min-width: 28px; font-size: 13px; }
+    .nai-rv button, .nai-gr-panel button { min-height: 28px; }
+}
+
+/* ── E · ghost-превью текущей находки прогона ──────────────────────────── */
+.cm-editor .nai-wiz-ghost {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+    margin-left: 4px;
+    max-width: min(420px, 90%);
+    user-select: none;
+}
+
+/* ── E · карточка прогона ──────────────────────────────────────────────── */
+.cm-editor.nai-grammar-wiz .nai-wiz-card {
+    position: absolute;
+    right: 18px;
+    bottom: 18px;
+    z-index: 20;
+    width: min(460px, calc(100% - 36px));
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--nai-radius-md, 8px);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+    padding: 10px 12px;
+    user-select: none;
+}
+.nai-wiz-card .nai-wiz-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+.nai-wiz-card .nai-wiz-title { font-weight: 700; font-size: 13px; }
+.nai-wiz-card .nai-wiz-count {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: var(--nai-color-accent-soft, rgba(127, 127, 127, 0.15));
+    color: var(--nai-color-accent, var(--text-accent));
+}
+.nai-wiz-card .nai-wiz-sec {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+}
+.nai-wiz-card .nai-wiz-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 4px;
+    font-size: 13px;
+}
+.nai-wiz-card .nai-wiz-old {
+    text-decoration: line-through;
+    text-decoration-color: var(--text-error, #f85149);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.nai-wiz-card .nai-wiz-arrow { color: var(--text-muted); }
+.nai-wiz-card .nai-wiz-variant {
+    font-size: 11.5px;
+    line-height: 1.3;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    cursor: pointer;
+    max-width: min(300px, 100%);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: left;
+}
+.nai-wiz-card .nai-wiz-variant:hover { border-color: var(--interactive-accent); }
+.nai-wiz-card .nai-wiz-variant.is-del { color: var(--text-faint); font-style: italic; }
+.nai-wiz-card .nai-wiz-meta { font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
+.nai-wiz-card .nai-wiz-keys { font-size: 10px; color: var(--text-faint); margin-bottom: 8px; }
+.nai-wiz-card .nai-wiz-foot { display: flex; flex-wrap: wrap; gap: 6px; }
+.nai-wiz-card .nai-wiz-btn {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    cursor: pointer;
+}
+.nai-wiz-card .nai-wiz-btn:hover { border-color: var(--interactive-accent); }
+.nai-wiz-card .nai-wiz-btn.is-ok { color: var(--text-success, #3fb950); font-weight: 600; }
+.nai-wiz-card .nai-wiz-btn.is-stop { color: var(--text-error, #f85149); }
+
+/* ── C · блоки ревью по секциям ────────────────────────────────────────── */
+.cm-editor .nai-rv {
+    margin: 10px 2px 14px;
+    border: 1px solid var(--background-modifier-border);
+    border-left: 3px solid var(--nai-color-accent, var(--interactive-accent));
+    border-radius: 6px;
+    background: var(--background-secondary);
+    user-select: none;
+}
+.cm-editor .nai-rv-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    cursor: default;
+}
+.cm-editor .nai-rv-title { font-size: 12px; font-weight: 700; }
+.cm-editor .nai-rv-kinds { display: inline-flex; gap: 6px; flex: 1; }
+.cm-editor .nai-rv-kdot {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 0 6px;
+    border-radius: 8px;
+    color: var(--text-on-accent, #fff);
+}
+.cm-editor .nai-rv-kdot.nai-grammar-sp { background: #d29922; }
+.cm-editor .nai-rv-kdot.nai-grammar-gr { background: #f85149; }
+.cm-editor .nai-rv-kdot.nai-grammar-pu { background: #58a6ff; }
+.cm-editor .nai-rv-kdot.nai-grammar-st { background: #bc8cff; }
+.cm-editor .nai-rv-count {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: var(--background-modifier-border);
+}
+.cm-editor .nai-rv-fold {
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 6px;
+    border: none;
+    background: none;
+    cursor: pointer;
+    color: var(--text-muted);
+}
+.cm-editor .nai-rv-body {
+    padding: 6px 10px;
+    max-height: 302px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.cm-editor .nai-rv.is-collapsed .nai-rv-body,
+.cm-editor .nai-rv.is-collapsed .nai-rv-foot { display: none; }
+.cm-editor .nai-rv-item {
+    display: flex;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    font-size: 12.5px;
+}
+.cm-editor .nai-rv-item:hover { background: var(--background-modifier-hover); }
+.cm-editor .nai-rv-old {
+    text-decoration: line-through;
+    text-decoration-color: var(--text-error, #f85149);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.cm-editor .nai-rv-arrow { color: var(--text-muted); }
+.cm-editor .nai-rv-fix {
+    font-size: 11.5px;
+    line-height: 1.3;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    cursor: pointer;
+    max-width: min(280px, 100%);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: left;
+}
+.cm-editor .nai-rv-fix:hover { border-color: var(--interactive-accent); }
+.cm-editor .nai-rv-fix.is-del { color: var(--text-faint); font-style: italic; }
+.cm-editor .nai-rv button {
+    font-size: 11px;
+    line-height: 1.25;
+    padding: 3px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    cursor: pointer;
+    text-align: left;
+}
+.cm-editor .nai-rv .nai-rv-ok { color: var(--text-success, #3fb950); }
+.cm-editor .nai-rv .nai-rv-no { color: var(--text-faint); }
+.cm-editor .nai-rv-meta {
+    flex-basis: 100%;
+    font-size: 10.5px;
+    color: var(--text-faint);
+}
+.cm-editor .nai-rv-foot {
+    display: flex;
+    gap: 8px;
+    padding: 6px 10px;
+    border-top: 1px solid var(--background-modifier-border);
+}
+.cm-editor .nai-rv-all { color: var(--text-success, #3fb950); font-weight: 600; }
+.cm-editor .nai-rv-recheck { color: var(--text-muted); }
+.cm-editor .nai-rv-clean {
+    padding: 2px 10px;
+    font-size: 11px;
+    color: var(--text-success, #3fb950);
+    border-left-width: 3px;
+    opacity: 0.85;
+}
+
+/* ── C · панель ревью (ItemView) ───────────────────────────────────────── */
+.nai-gr-panel { padding: 10px 12px; }
+.nai-gr-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    flex-wrap: wrap;
+}
+.nai-gr-title { font-weight: 700; font-size: 14px; }
+.nai-gr-count {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: var(--background-modifier-border);
+}
+.nai-gr-btn {
+    font-size: 11.5px;
+    padding: 3px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    cursor: pointer;
+}
+.nai-gr-btn:hover { border-color: var(--interactive-accent); }
+.nai-gr-btn.is-cta { color: var(--text-success, #3fb950); font-weight: 600; }
+.nai-gr-filters { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 0; }
+.nai-gr-filter {
+    font-size: 11px;
+    padding: 2px 9px;
+    border-radius: 10px;
+    border: 1px solid var(--background-modifier-border);
+    background: none;
+    cursor: pointer;
+    color: var(--text-muted);
+}
+.nai-gr-filter.is-active { color: var(--text-normal); font-weight: 600; }
+.nai-gr-filter-sp.is-active { border-color: #d29922; color: #d29922; }
+.nai-gr-filter-gr.is-active { border-color: #f85149; color: #f85149; }
+.nai-gr-filter-pu.is-active { border-color: #58a6ff; color: #58a6ff; }
+.nai-gr-filter-st.is-active { border-color: #bc8cff; color: #bc8cff; }
+.nai-gr-filter.is-empty { opacity: 0.45; }
+.nai-gr-body { display: flex; flex-direction: column; gap: 12px; }
+.nai-gr-group-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+    flex-wrap: wrap;
+}
+.nai-gr-group-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+}
+.nai-gr-group-count {
+    font-size: 10px;
+    padding: 0 7px;
+    border-radius: 8px;
+    background: var(--background-modifier-border);
+}
+.nai-gr-cards { display: flex; flex-direction: column; gap: 6px; }
+.nai-gr-item {
+    padding: 6px 8px;
+    border: 1px solid var(--background-modifier-border);
+    border-left: 3px solid var(--text-muted);
+    border-radius: 5px;
+    cursor: pointer;
+}
+.nai-gr-item:hover { background: var(--background-modifier-hover); }
+.nai-gr-item-sp { border-left-color: #d29922; }
+.nai-gr-item-gr { border-left-color: #f85149; }
+.nai-gr-item-pu { border-left-color: #58a6ff; }
+.nai-gr-item-st { border-left-color: #bc8cff; }
+.nai-gr-item-top {
+    display: flex;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 12.5px;
+}
+.nai-gr-kdot {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 8px;
+    color: #fff;
+    text-transform: uppercase;
+}
+.nai-gr-kdot.nai-grammar-sp { background: #d29922; }
+.nai-gr-kdot.nai-grammar-gr { background: #f85149; }
+.nai-gr-kdot.nai-grammar-pu { background: #58a6ff; }
+.nai-gr-kdot.nai-grammar-st { background: #bc8cff; }
+.nai-gr-old {
+    text-decoration: line-through;
+    text-decoration-color: var(--text-error, #f85149);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.nai-gr-arrow { color: var(--text-muted); }
+.nai-gr-fix {
+    font-size: 11.5px;
+    line-height: 1.3;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    cursor: pointer;
+    max-width: min(280px, 100%);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: left;
+}
+.nai-gr-fix:hover { border-color: var(--interactive-accent); }
+.nai-gr-fix.is-del { color: var(--text-faint); font-style: italic; }
+.nai-gr-panel .nai-gr-ok { color: var(--text-success, #3fb950); }
+.nai-gr-panel .nai-gr-no { color: var(--text-faint); }
+.nai-gr-panel .nai-gr-more { color: var(--text-muted); }
+.nai-gr-panel button {
+    font-size: 11px;
+    line-height: 1.25;
+    padding: 3px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    cursor: pointer;
+    text-align: left;
+}
+.nai-gr-note { font-size: 11px; color: var(--text-muted); padding: 2px 0; }
+.nai-gr-ctx {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-style: italic;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.nai-gr-src { font-size: 10px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.4px; }
+
+/* ── Вкладка «Грамматика»: wiring-карточка и ссылки на промпты ─────────── */
+.nai-gw-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border: 1px solid var(--nai-color-border-soft, var(--background-modifier-border));
+    border-radius: 6px;
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+}
+.nai-gw-row:hover { background: var(--background-modifier-hover); }
+.nai-gw-left { flex: 1; min-width: 220px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.nai-gw-tag {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--background-modifier-border);
+    color: var(--text-muted);
+}
+.nai-gw-name { font-weight: 600; font-size: 13px; }
+.nai-gw-desc { font-size: 10.5px; color: var(--text-faint); flex-basis: 100%; }
+.nai-gw-actions { display: flex; gap: 6px; }
+.nai-g-link .setting-item-control { flex-wrap: wrap; }
+.nai-grammar-tab-link {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 0 2px;
+    margin-top: 4px;
+    border-top: 1px dashed var(--background-modifier-border);
+}
+
+/* ── Предупреждение протокола у шаблонов P15/P16 ──────────────────────── */
+.nai-tpl-warn {
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-warning, #e0a800);
+    padding: 6px 10px;
+    border: 1px solid var(--text-warning, #e0a800);
+    border-radius: 5px;
+    margin-bottom: 8px;
+    background: rgba(224, 168, 0, 0.06);
+}
+
+/* Светлая тема — панельные оттенки */
+.theme-light .nai-gr-item-sp { border-left-color: #b08800; }
+.theme-light .nai-gr-item-gr { border-left-color: #d73a49; }
+.theme-light .nai-gr-item-pu { border-left-color: #0366d6; }
+.theme-light .nai-gr-item-st { border-left-color: #6f42c1; }
+.theme-light .nai-rv { background: var(--background-primary); }
+
+/* ── [VAM] Статусная модалка доступа ──────────────────────────────────── */
+/* Небольшая модалка «доступ отозван / не открыт» (команда AI: статус).   */
+.nai-vam-status-modal {
+    max-width: 380px;
+    text-align: center;
+    padding: 22px 18px 16px;
+    user-select: none;
+}
+.nai-vam-status-modal .nai-vam-icon {
+    font-size: 26px;
+    line-height: 1;
+    margin-bottom: 10px;
+}
+.nai-vam-status-modal .nai-vam-text {
+    margin: 0 0 6px;
+    line-height: 1.55;
+    color: var(--text-normal);
+}
+.nai-vam-status-modal .nai-vam-reason {
+    margin: 0 0 12px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-faint);
+}
+.nai-vam-status-modal .nai-vam-btn {
+    margin-top: 8px;
+}
+
+/* ══ [Ф2 / Док. 5, III.3.4] Секции «Книги»/«Статьи» на полке ═════════════ */
+.ai-chat-view .ai-lib-shelf-kind-title {
+    font-weight: 700;
+    font-size: 0.85em;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    padding: 0.4em 0.3em 0.15em;
+    border-bottom: 1px solid var(--background-modifier-border, rgba(128, 128, 128, 0.3));
+    margin-bottom: 0.2em;
+}
+.ai-chat-view .ai-lib-shelf-article-section {
+    margin-top: 0.5em;
+}
+
+/* ══ [ВОЛНА 22 / ARTICLE-GROUP] Под-группировка «Статьи» по имени статьи ══
+   Зеркало книжной book-group/book-name (та же ритмика отступов/шрифта),
+   но визуально ОТДЕЛЕНА от книг: teal-текст + teal-кант слева + иконка 📰
+   (рендерит контроллер). Teal подобран читаемым в обеих темах:
+   teal-600 на светлой, teal-300 на тёмной.                         */
+.ai-chat-view .ai-lib-shelf-article-group {
+    margin-bottom: 0.5em;
+}
+.ai-chat-view .ai-lib-shelf-article-name {
+    font-weight: 600;
+    font-size: 0.8em;
+    color: #00897b;
+    padding: 0.2em 0.3em;
+    background: var(--background-secondary, transparent);
+    border-left: 3px solid #00897b;
+    border-radius: 0.3em;
+    margin-bottom: 0.15em;
+    /* Длинные имена статей: перенос + компактный шрифт (паритет book-name). */
+    word-break: break-word;
+    white-space: normal;
+    line-height: 1.2;
+}
+.theme-dark .ai-chat-view .ai-lib-shelf-article-name {
+    color: #4db6ac;
+    border-left-color: #4db6ac;
+}
+
+/* ══ [Ф4 / Док. 5, III.5.3] Метка domainPriority + [Ф3] parentCandidate ═══ */
+.ai-chat-view .ai-lib-shelf-entry.is-domain-priority {
+    border-left: 3px solid var(--text-accent, #7c4dff);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-parent-candidate {
+    border-left: 3px solid var(--text-success, #4caf50);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-domain-priority.is-parent-candidate {
+    border-left: 3px solid var(--text-accent, #7c4dff); /* домен доминирует */
+}
+
+/* ══ [Ф7 / Док. 5, III.8.5] Теги priority / anchorNote на полке ═════════ */
+.ai-chat-view .ai-lib-shelf-entry.is-priority {
+    border-left: 3px solid var(--text-warning, #e0a800);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-anchor-note {
+    border-left: 3px solid var(--interactive-accent, #507ab2);
+}
+
+/* ══ [HOTFIX-11] Фоновая подгрузка расширенного пасса ════════════════════ */
+/* Записи, подгруженные ПОСЛЕ старта ответа (extended-пасс как дополнительный
+   шанс при <N результатов на полке): пунктирный левый бордер + бейдж 🔎+.
+   Пунктир = «пришло фоном», сплошные бордеры заняты доменом/приоритетом.   */
+.ai-chat-view .ai-lib-shelf-entry.is-extended-pass {
+    border-left: 3px dashed var(--text-success, #4caf50);
+}
+.ai-chat-view .ai-lib-shelf-entry-extended-badge {
+    font-size: 0.75em;
+    color: var(--text-muted);
+    opacity: 0.6;
+    margin-right: 0.25em;
+    flex-shrink: 0;
+}
+/* Search-origin markers are secondary to the actual candidate and warnings. */
+.ai-chat-view .ai-lib-shelf-entry.is-domain-priority:not(.is-selected),
+.ai-chat-view .ai-lib-shelf-entry.is-parent-candidate:not(.is-selected),
+.ai-chat-view .ai-lib-shelf-entry.is-domain-priority.is-parent-candidate:not(.is-selected),
+.ai-chat-view .ai-lib-shelf-entry.is-priority:not(.is-selected),
+.ai-chat-view .ai-lib-shelf-entry.is-anchor-note:not(.is-selected),
+.ai-chat-view .ai-lib-shelf-entry.is-extended-pass:not(.is-selected),
+.ai-chat-view .ai-lib-shelf-entry.is-top-match:not(.is-selected) {
+    border-left-color: var(--background-modifier-border);
+}
+.ai-chat-view .ai-lib-shelf-entry.is-top-match:not(.is-selected):not(.is-current):not(:hover) {
+    background: transparent;
+}
+/* Бейдж «+N» на кнопке 📚 полки — сколько глав подгружено фоном. */
+.ai-chat-view .ai-lib-count.is-expansion {
+    background: var(--text-success, #4caf50);
+    color: var(--background-primary, #fff);
+}

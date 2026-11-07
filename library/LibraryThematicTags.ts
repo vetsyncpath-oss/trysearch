@@ -168,7 +168,7 @@ export function matchBookTags(
         for (const cls of mainClasses) {
             const tags = tagMapping[cls] ?? [];
             for (const tag of tags) {
-                classPreferred.add(tag.toLowerCase());
+                classPreferred.add(tag.trim().replace(/^#/, '').toLowerCase());
             }
         }
     }
@@ -177,14 +177,14 @@ export function matchBookTags(
     const domainPreferred = new Set<string>();
     if (domainTags && domainTags.length > 0) {
         for (const tag of domainTags) {
-            if (tag) domainPreferred.add(tag.toLowerCase());
+            if (tag) domainPreferred.add(tag.trim().replace(/^#/, '').toLowerCase());
         }
     }
 
     if (classPreferred.size === 0 && domainPreferred.size === 0) return empty;
 
     // Теги книги — в нижнем регистре (сравнение регистронезависимое).
-    const bookTagsLower = bookTags.map(t => t.toLowerCase());
+    const bookTagsLower = bookTags.map(t => t.trim().replace(/^#/, '').toLowerCase()).filter(Boolean);
     const matchedTags: string[] = [];
     const classMatchedTags: string[] = [];
     const domainMatchedTags: string[] = [];
@@ -405,15 +405,16 @@ export function resolveThematicBoostConfig(
  *
  * Кап (при thematicCapEnabled ON — [ВОЛНА 16 / R-4], прежде domainPriorityMode)
  * клэмпит итог сверху. Нюанс: domainEnabled
- * гейтит ТОЛЬКО чистый domain-матч ('domain' при выключенном флаге → ×1.0);
- * 'both' применяется независимо от domainEnabled; 'none' → ×1.0.
+ * выключает доменную составляющую: 'domain' → ×1.0, 'both' → classBoost;
+ * 'none' → ×1.0.
  */
 export function computeThematicBoostByKind(
     cfg: ThematicBoostConfig,
     matchKind: 'class' | 'domain' | 'both' | 'none',
 ): number {
+    if (!cfg.enabled) return 1.0;
     let boost =
-        matchKind === 'both' ? cfg.bothBoost
+        matchKind === 'both' ? (cfg.domainEnabled ? cfg.bothBoost : cfg.classBoost)
         : matchKind === 'domain' && cfg.domainEnabled ? cfg.domainBoost
         : matchKind === 'class' ? cfg.classBoost
         : 1.0;

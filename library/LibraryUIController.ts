@@ -1,3 +1,6 @@
+import { shelfPreview } from './ShelfPreview';
+import { shelfDisplayText } from './ShelfDisplay';
+import { prepareShelfNavigation } from './ShelfNavigation';
 // ============================================================================
 //  LibraryUIController.ts
 //
@@ -138,6 +141,20 @@ export class LibraryUIController {
         const sourceLine = footerEl.createDiv({ cls: 'ai-lib-source' });
         sourceLine.createSpan({ cls: 'ai-lib-source-icon', text: '📖' });
 
+        if (footer.cursor?.shelfOnly) {
+            sourceLine.createSpan({ cls: 'ai-lib-source-label', text: 'Нет проверенного ответа' });
+            const actionbar = footerEl.createDiv({ cls: 'ai-lib-actionbar' });
+            const group = actionbar.createDiv({ cls: 'ai-lib-group cat-source' });
+            const button = group.createEl('button', { cls: 'ai-lib-pill-btn is-standalone',
+                attr: { title: `Кандидаты для проверки: ${footer.shelfSize}. Соответствие запросу может быть неполным.` } });
+            button.createSpan({ cls: 'pill-emoji', text: '📚' });
+            button.createSpan({ cls: 'pill-label', text: 'Полка' });
+            button.onclick = (e: MouseEvent) => { e.stopPropagation(); this.toggleBooksDropdown(footerEl, footer, msgId); };
+            this.makeLabeledButton(group, 'search', '', 'Полный глубокий поиск по переводам PDF; может занять продолжительное время.',
+                () => this.view.handleForceDeepSearch(msgId));
+            return;
+        }
+
         // [Q1 FIX] Source link tooltip with chapter range.
         const chapterRangeText = (footer.chapterFrom && footer.chapterTo && footer.chapterFrom !== footer.chapterTo)
             ? ` (глава ${footer.chapterFrom}-${footer.chapterTo})`
@@ -151,13 +168,18 @@ export class LibraryUIController {
             },
             text: `${footer.bookName} · стр. ${footer.page}`,
         });
-        sourceLink.onclick = (e) => {
+        sourceLink.onclick = async (e) => {
             e.preventDefault();
             e.stopPropagation();
-            this.view.app.workspace.openLinkText(
-                footer.rawCite.replace(/^\[\[|\]\]$/g, ''),
-                this.view.lastActiveFile?.path || '',
-            );
+            try {
+                await this.view.app.workspace.openLinkText(
+                    footer.rawCite.replace(/^\[\[|\]\]$/g, ''),
+                    footer.outlinePath || this.view.lastActiveFile?.path || '',
+                );
+            } catch (error) {
+                console.warn('Unable to open library source:', error);
+                new Notice('Не удалось открыть источник — см. консоль');
+            }
         };
 
         // Path badge — soft-bg badge, not string suffix
@@ -720,7 +742,7 @@ export class LibraryUIController {
                 .setIcon('book-open')
                 .onClick(() => {
                     dropdown.remove();
-                    this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+                    this.switchShelfEntry(msgId, entry);
                 })
             );
         } else {
@@ -744,7 +766,8 @@ export class LibraryUIController {
                 .onClick(() => {
                     dropdown.remove();
                     // [D18] Instead of modal, switch to chapter then focus input
-                    this.view.handleLibrarySwitchWithQuery?.(msgId, index);
+                    const target = prepareShelfNavigation(this.view, msgId, entry);
+                    if (target >= 0) this.view.handleLibrarySwitchWithQuery?.(msgId, target);
                 })
             );
         } else {
@@ -774,7 +797,7 @@ export class LibraryUIController {
                 .setIcon(isArticleEntry ? 'file-text' : 'external-link')
                 .onClick(() => {
                     dropdown.remove();
-                    this.openShelfEntryDirect(entry);
+                    void this.openShelfEntryDirect(entry);
                 })
             );
         }
@@ -811,7 +834,8 @@ export class LibraryUIController {
                         if (dropdown) dropdown.remove();
                         if (dropdown) {
                             // Shelf entry context
-                            this.view.handleLibrarySwitchWithPrompt?.(msgId, index, prompt);
+                            const target = prepareShelfNavigation(this.view, msgId, entry);
+                            if (target >= 0) this.view.handleLibrarySwitchWithPrompt?.(msgId, target, prompt);
                         } else {
                             // Whole chapter context — use whole chapter version
                             this.view.handleLibraryWholeChapterWithPrompt?.(msgId, prompt);
@@ -837,7 +861,8 @@ export class LibraryUIController {
                     // Раньше: dropdown.remove() + toggleBooksDropdown(footerEl,…)
                     // после rerenderLastLibraryFooter — footerEl был уже
                     // откреплён, новый dropdown рождался в отсоединённом дереве.
-                    this.view.toggleShelfSelection(msgId, index);
+                    const target = prepareShelfNavigation(this.view, msgId, entry);
+                    if (target >= 0) this.view.toggleShelfSelection(msgId, target);
                 })
             );
         }
@@ -1106,6 +1131,7 @@ export class LibraryUIController {
             'cursor-version-mismatch': 'Отрывок может быть нерелевантным — устаревший cursor. Переформулируйте запрос.',
             'cursor-pdf-unavailable': 'Отрывок может быть нерелевантным — плагин перевода PDF не загружен. Активируйте плагин перевода или выберите другую главу на полке (📚).',
             'cursor-pdf-missing': 'Отрывок может быть нерелевантным — PDF не найден. Попробуйте «вся глава».',
+            'cursor-translation-page-empty': 'Файл перевода найден, но текст выбранной страницы не удалось извлечь. Попробуйте другую страницу или главу.',
             'cursor-translation-missing': 'Отрывок может быть нерелевантным — перевод не найден. Попробуйте другую главу.',
         };
         const text = messages[navStatus] ?? '⚠️ Ошибка навигации по курсору';
@@ -1262,7 +1288,7 @@ export class LibraryUIController {
         // с legacy-fallback для старых курсоров без id.
         const getShelf = (): ShelfEntry[] => {
             const live = this.view.lastLibraryFooter;
-            if (live?.shelf && live.shelf.length > 0) {
+            if (live?.shelf) {
                 const sameSession = !!(live.cursor?.cursorId
                     && footer.cursor?.cursorId
                     && live.cursor.cursorId === footer.cursor!.cursorId);
@@ -1316,22 +1342,45 @@ export class LibraryUIController {
             selectedIdx: -1,
             debounceTimer: null,
         };
+        // Keep the rendered snapshot separate from the mutable live array.
+        // It lets us preserve a keyboard selection when the live shelf changes.
+        let renderedShelf = shelf.slice();
 
         // Функция для рендеринга списка entries (с учётом фильтра).
         // [HOTFIX-14] Читает ЖИВУЮ полку (getShelf) — выделение (клон массива)
         // и фоновая подгрузка видны сразу, без переоткрытия dropdown'а.
         const renderList = () => {
             const shelf = getShelf();
-            // [FIX P3-26 / OVERHAUL] Синхронизация filteredIndices с ЖИВОЙ
-            // полкой при пустом поиске: замыкание searchState снимало срез
-            // при открытии dropdown — фоновая подгрузка (HOTFIX-11 push в
-            // cursor.shelf) была НЕВИДИМА до переоткрытия. При активном
-            // поисковом запросе НЕ трогаем (фильтрация по старому срезу —
-            // осознанное упрощение: пользователь пере-введёт запрос).
-            if (!searchState.query && searchState.filteredIndices.length < shelf.length) {
-                searchState.filteredIndices = shelf.map((_, i) => i);
+            const selected = renderedShelf[searchState.filteredIndices[searchState.selectedIdx]];
+            const queryLow = searchState.query.toLowerCase();
+            searchState.filteredIndices = shelf.map((entry, index) => ({
+                index,
+                score: !queryLow ? 1 : (entry.heading.toLowerCase().includes(queryLow)
+                    || shelfDisplayText(entry.heading).toLowerCase().includes(queryLow)) ? 2
+                    : entry.bookName.toLowerCase().includes(queryLow) ? 1 : 0,
+            })).filter(item => item.score > 0)
+                .sort((a, b) => b.score - a.score)
+                .map(item => item.index);
+            if (selected) {
+                // Identity includes the page: equal headings can occur twice in a book.
+                searchState.selectedIdx = searchState.filteredIndices.findIndex(index => {
+                    const entry = shelf[index];
+                    return entry === selected || (entry.outlinePath === selected.outlinePath
+                        && entry.heading === selected.heading && entry.page === selected.page
+                        && entry.pdfLinktext === selected.pdfLinktext);
+                });
+            } else {
+                searchState.selectedIdx = queryLow && searchState.filteredIndices.length ? 0 : -1;
             }
+            renderedShelf = shelf.slice();
             listContainer.empty();
+
+            const titleEl = header.querySelector('.ai-lib-shelf-dropdown-title');
+            if (titleEl) {
+                titleEl.setText(searchState.query
+                    ? `По этой теме найдено — ${searchState.filteredIndices.length} из ${shelf.length} (${footer.shelfVisitedCount} посещено)`
+                    : `По этой теме найдено — ${shelf.length} глав (${footer.shelfVisitedCount} посещено)`);
+            }
 
             // Если нет результатов — показываем empty state.
             if (searchState.filteredIndices.length === 0) {
@@ -1341,6 +1390,7 @@ export class LibraryUIController {
                         ? `Ничего не найдено по запросу «${searchState.query}»`
                         : 'Полка пуста',
                 });
+                updateActionsBar();
                 return;
             }
 
@@ -1478,16 +1528,6 @@ export class LibraryUIController {
                 }
             }
 
-            // [Stage 4.5 / Q7] Обновляем счётчик в header — «По этой теме найдено —».
-            const titleEl = header.querySelector('.ai-lib-shelf-dropdown-title');
-            if (titleEl) {
-                if (searchState.query) {
-                    titleEl.setText(`По этой теме найдено — ${searchState.filteredIndices.length} из ${shelf.length} (${footer.shelfVisitedCount} посещено)`);
-                } else {
-                    titleEl.setText(`По этой теме найдено — ${shelf.length} глав (${footer.shelfVisitedCount} посещено)`);
-                }
-            }
-
             // [HOTFIX-14 / SEL-KEEP-DROPDOWN] Панель действий синхронизируется
             // с каждым рендером списка: счётчик «Сравнить выбранные (N)» и
             // наличие кнопки «Очистить» отражают ТЕКУЩЕЕ выделение (живую
@@ -1498,32 +1538,7 @@ export class LibraryUIController {
         // [PDF-MINI-SEARCH] Debounced фильтрация.
         const performSearch = (query: string) => {
             searchState.query = query.trim();
-
-            if (!searchState.query) {
-                // Пустой запрос — показать все.
-                searchState.filteredIndices = shelf.map((_, i) => i);
-                searchState.selectedIdx = -1;
-                renderList();
-                return;
-            }
-
-            // Case-insensitive substring match по bookName + heading.
-            const queryLow = searchState.query.toLowerCase();
-            searchState.filteredIndices = shelf
-                .map((entry, index) => {
-                    const bookNameLow = entry.bookName.toLowerCase();
-                    const headingLow = entry.heading.toLowerCase();
-                    // Score для сортировки: совпадение в heading приоритетнее.
-                    let score = 0;
-                    if (headingLow.includes(queryLow)) score = 2;
-                    else if (bookNameLow.includes(queryLow)) score = 1;
-                    return { index, score };
-                })
-                .filter(({ score }) => score > 0)
-                .sort((a, b) => b.score - a.score)
-                .map(({ index }) => index);
-
-            searchState.selectedIdx = searchState.filteredIndices.length > 0 ? 0 : -1;
+            searchState.selectedIdx = -1;
             renderList();
 
             // Подсвечиваем выбранную entry.
@@ -1537,12 +1552,20 @@ export class LibraryUIController {
                 window.clearTimeout(searchState.debounceTimer);
             }
             searchState.debounceTimer = window.setTimeout(() => {
+                searchState.debounceTimer = null;
                 performSearch(searchInput.value);
             }, 150);
         });
 
         // [PDF-MINI-SEARCH] Keyboard navigation.
         searchInput.addEventListener('keydown', (e: KeyboardEvent) => {
+            // Never apply Enter/arrows to results from the previous query.
+            if (searchState.debounceTimer !== null &&
+                (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === 'Escape')) {
+                window.clearTimeout(searchState.debounceTimer);
+                searchState.debounceTimer = null;
+                if (e.key !== 'Escape') performSearch(searchInput.value);
+            }
             if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 if (searchState.filteredIndices.length === 0) return;
@@ -1562,10 +1585,10 @@ export class LibraryUIController {
                 e.preventDefault();
                 if (searchState.selectedIdx >= 0 && searchState.selectedIdx < searchState.filteredIndices.length) {
                     const selectedShelfIdx = searchState.filteredIndices[searchState.selectedIdx];
-                    const entry = shelf[selectedShelfIdx];
+                    const entry = getShelf()[selectedShelfIdx];
                     if (entry) {
                         // Имитируем клик по entry — вызываем тот же handler.
-                        this.view.handleLibrarySwitchToShelfIndex(msgId, selectedShelfIdx);
+                        this.switchShelfEntry(msgId, entry, footer.cursor);
                     }
                 }
             } else if (e.key === 'Escape') {
@@ -1719,20 +1742,20 @@ export class LibraryUIController {
         // [v1.1.1 / SHELF-PARENT-RESTORE] Восстановлена parental section (кратко —
         // только ближайший родитель, без полного breadcrumb). Это даёт контекст, в
         // какой секции находится глава, не раздувая tooltip.
+        const preview = shelfPreview(entry, footer.cursor?.searchRequirements ?? []);
+        const displayHeading = shelfDisplayText(entry.heading);
         const tooltipParts: string[] = [];
+        if (!entry.isWeakAlternative && entry.retrievalQuality?.status === 'partial') {
+            tooltipParts.push(`Частичное совпадение. Не подтверждены: ${entry.retrievalQuality.missing.join(', ')}`);
+        }
 
         // Parental section — ближайший родитель (headingChain[0]), 1 строка.
         // headingChain[length-1] = H1 (корневой, слишком общий) — не показываем.
         // Breadcrumb с ← убран — был избыточен.
-        const chain = entry.headingChain;
-        if (chain && chain.length > 0) {
-            const cleanParent = chain[0]
-                .replace(/\[\[[^\]]*\]\]/g, '')
-                .replace(/&offset=.*$/g, '')
-                .trim();
-            if (cleanParent) {
-                tooltipParts.push(`📁 ${cleanParent}`);
-            }
+        const parent = entry.headingChain?.[0] || entry.displayParentHeading || entry.chapterTitle;
+        const cleanParent = shelfDisplayText(parent || '');
+        if (cleanParent && cleanParent.toLowerCase() !== displayHeading.toLowerCase()) {
+            tooltipParts.push(`📁 ${cleanParent}`);
         }
 
         // Pages (1 line)
@@ -1740,20 +1763,13 @@ export class LibraryUIController {
             tooltipParts.push(`📄 Стр. ${entry.pageFrom}–${entry.pageTo} (${entry.pageCount} стр.)`);
         }
 
-        // [Волна 8 / SHELF-CONTEXT] Контекст найденного слова: ~10-20 слов
-        // вокруг первого совпадения (deep/body/obsidian-полки). Совпавшее
-        // слово помечено [скобками]; строки ≤78 симв. уже свёрнуты хелпером
-        // (нативный title-tooltip многострочен). Записи без выдержки
-        // (каскад/extended-pass, старые курсоры) — tooltip без изменений.
-        if (entry.matchExcerpt) {
-            tooltipParts.push(`🔍 Найдено в тексте: ${entry.matchExcerpt}`);
-        }
+        // Source preview is inline; tooltip keeps navigation and status only.
 
         // Status indicators (1 line)
         // [v1.2.1] Removed "★ топ-матч" from tooltip — user doesn't want it here.
         const statusParts: string[] = [];
         if (isBodyShelf) statusParts.push('🔎 body search');
-        if (hasNoTranslation) statusParts.push('⚠ нет перевода');
+        if (hasNoTranslation) statusParts.push('⚠ Нет перевода PDF');
         if (isExtendedPass) statusParts.push('🔎+ подгружено расширенным поиском');
         if (isReferences) statusParts.push('📚 страница литературы');
         if (statusParts.length > 0) tooltipParts.push(statusParts.join(' · '));
@@ -1775,15 +1791,6 @@ export class LibraryUIController {
             item.createSpan({
                 cls: 'ai-lib-shelf-entry-body-badge',
                 text: '🔎',
-            });
-        }
-
-        // [AUDIT UX-7] No-translation badge — ⚠ после иконки статуса.
-        // [Q16 FIX] No title on child — parent title covers everything.
-        if (hasNoTranslation) {
-            item.createSpan({
-                cls: 'ai-lib-shelf-entry-no-trans-badge',
-                text: '⚠',
             });
         }
 
@@ -1810,26 +1817,23 @@ export class LibraryUIController {
         // Heading с подсветкой matchedTerms (если есть) или searchQuery.
         const headingEl = item.createSpan({ cls: 'ai-lib-shelf-entry-heading' });
         if (entry.matchedTerms && Array.isArray(entry.matchedTerms) && entry.matchedTerms.length > 0) {
-            this.renderHighlightedHeading(headingEl, entry.heading, entry.matchedTerms);
+            this.renderHighlightedHeading(headingEl, displayHeading, entry.matchedTerms);
         } else if (searchQuery) {
             // [PDF-MINI-SEARCH] Highlight поискового запроса в heading.
-            this.renderSearchHighlight(headingEl, entry.heading, searchQuery);
+            this.renderSearchHighlight(headingEl, displayHeading, searchQuery);
         } else {
-            headingEl.setText(entry.heading);
+            headingEl.setText(displayHeading);
+        }
+        if (!entry.isWeakAlternative && !entry.needsSourceCheck && entry.retrievalQuality?.status === 'partial') {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Частичное совпадение' });
+        }
+        if (hasNoTranslation) {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-no-trans-badge', text: 'Нет перевода PDF' });
         }
 
-        // [Ф2b / Р4-2] Подзаголовок записи — объемлющая L-пилюля (только при
-        // deepSearchConcentrationMode; отличается от заголовка): «LEUKON» +
-        // серый «CHAPTER 117 · Гематология лагоморфов». Текст — через
-        // textContent (createSpan text), как у всех элементов полки —
-        // пользовательский ввод сюда не попадает, XSS-поверхность отсутствует.
-        // Стиль .ai-lib-shelf-entry-chapter-title — приглушённый серый мелкий
-        // (styles.css плагина; в срез аудора styles.css не входит).
-        if (entry.chapterTitle && entry.chapterTitle !== entry.heading) {
-            item.createSpan({
-                cls: 'ai-lib-shelf-entry-chapter-title',
-                text: entry.chapterTitle,
-            });
+        if (preview && preview.label === 'Фрагмент') {
+            const previewEl = headingEl.createSpan({ cls: 'ai-lib-shelf-entry-preview' });
+            this.renderHighlightedHeading(previewEl, preview.text, preview.matchedTerms);
         }
 
         // Score индикатор (опционально, для отладки релевантности).
@@ -1861,13 +1865,14 @@ export class LibraryUIController {
                 // Раньше: dropdown.remove() + toggleBooksDropdown(footerEl,…) с
                 // уже откреплённым после rerenderLastLibraryFooter элементом —
                 // dropdown «закрывался» на каждом выделении.
-                this.view.toggleShelfSelection(msgId, index);
+                const target = prepareShelfNavigation(this.view, msgId, entry, footer.cursor);
+                if (target >= 0) this.view.toggleShelfSelection(msgId, target);
                 return;
             }
             e.preventDefault();
             e.stopImmediatePropagation();
             dropdown.remove();
-            this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+            this.switchShelfEntry(msgId, entry, footer.cursor);
         };
 
         // [F4 FIX] Правый клик — context menu (вместо toggle selection).
@@ -1921,7 +1926,13 @@ export class LibraryUIController {
      *      открывается сама статья, «как книга на главе»: курсор — на
      *      заголовке совпавшего раздела (или начало заметки).
      */
-    private openShelfEntryDirect(entry: any): void {
+    private switchShelfEntry(msgId: string, entry: ShelfEntry, cursor?: LibraryCursor): void {
+        const index = prepareShelfNavigation(this.view, msgId, entry, cursor);
+        if (index < 0) { new Notice('Полка изменилась: откройте список глав заново.'); return; }
+        void this.view.handleLibrarySwitchToShelfIndex(msgId, index);
+    }
+
+    private async openShelfEntryDirect(entry: any): Promise<void> {
         try {
             if (!entry) return;
             const raw = String(entry.headingRaw || entry.heading || '');
@@ -1957,8 +1968,8 @@ export class LibraryUIController {
                     && heading.toLowerCase() !== articleName.toLowerCase();
                 link = isInternalSection ? `${notePath}#${heading}` : notePath;
                 const cleanLink = link.split('|')[0].trim();
-                const sourcePath = this.view.lastActiveFile?.path || '';
-                void this.view.app.workspace.openLinkText(cleanLink, sourcePath);
+                const sourcePath = entry.outlinePath || this.view.lastActiveFile?.path || '';
+                await this.view.app.workspace.openLinkText(cleanLink, sourcePath);
                 new Notice(`Открываю статью «${(articleName || heading).slice(0, 60)}»${isInternalSection ? ` — раздел «${heading.slice(0, 50)}»` : ''}…`, 3000);
                 return;
             }
@@ -1971,8 +1982,8 @@ export class LibraryUIController {
             // Убираем алиасную часть |… — openLinkText принимает её, но чистая
             // ссылка надёжнее для PDF-навигации.
             const cleanLink = link.split('|')[0].trim();
-            const sourcePath = this.view.lastActiveFile?.path || '';
-            void this.view.app.workspace.openLinkText(cleanLink, sourcePath);
+            const sourcePath = entry.outlinePath || this.view.lastActiveFile?.path || '';
+            await this.view.app.workspace.openLinkText(cleanLink, sourcePath);
             new Notice(`Открываю книгу на странице главы «${String(entry.heading || '').replace(/\[\[[^\]]*\]\]/g, '').slice(0, 60)}»…`, 3000);
         } catch (e) {
             console.warn('[HOTFIX-14] openShelfEntryDirect failed:', e);
@@ -2079,7 +2090,8 @@ export class LibraryUIController {
         return navStatus === 'cursor-version-mismatch'
             || navStatus === 'cursor-pdf-unavailable'
             || navStatus === 'cursor-pdf-missing'
-            || navStatus === 'cursor-translation-missing';
+            || navStatus === 'cursor-translation-missing'
+            || navStatus === 'cursor-translation-page-empty';
     }
 
     // [P3.0 INLINE] Старый renderStaleFooter удалён — заменён на renderStaleInline

@@ -17,6 +17,7 @@
 
 import { wbContainsStem } from '../TextUtils';
 import { getEffectiveDomainTags } from './LibraryThematicTags';
+import { librarySourceFiles } from './LibrarySearchScope';
 import type { LibraryRetriever } from './LibraryRetriever';
 
 export class LibraryDomainIndex {
@@ -34,14 +35,17 @@ export class LibraryDomainIndex {
     // почти всегда был холодным, прогон V2: 0 await в теле = заморозка
     // UI-потока). Сбрасывается вместе с кешем (invalidate* ниже).
     public domainFilesReverse = new Set<string>();
+    private domainCacheGeneration = 0;
 
     constructor(public readonly host: LibraryRetriever) {}
 
     invalidateDomainChaptersCache(): void {
+        this.domainCacheGeneration++;
         this.host.domainChaptersCache.clear();
         this.host.domainChaptersCacheBuilt = false;
-        // [N12 FIX] Обратный индекс сбрасывается вместе с кешем.
-        this.domainFilesReverse.clear();
+        // Keep the previous membership until the replacement snapshot commits.
+        // Metadata may refresh after the vault modify event; remembering old
+        // members ensures that later refresh invalidates an in-flight rebuild.
         // Зануляем и in-flight промис: если invalidate срабатывает во время
         // билда, последующие getDomainChapters иначе будут await'ить уже
         // инвалидированный промис, чьи результаты не имеют смысла.
@@ -50,15 +54,32 @@ export class LibraryDomainIndex {
 
     /** [N12 FIX] Файл релевантен домен-кешу (гейт инвалидации для main.ts). */
     public isDomainCacheRelevant(path: string): boolean {
-        return this.domainFilesReverse.has(path);
+        if (this.domainFilesReverse.has(path)) return true;
+        // A file can become a domain member after the last snapshot. Metadata
+        // change notifications arrive after Obsidian has refreshed its cache.
+        try {
+            const file = this.host.app.vault.getAbstractFileByPath(path);
+            const registry = this.host.aliasState?.domainRegistry;
+            if (!file || !registry) return false;
+            const tags = (this.host.readTagsByPath(path) ?? []).map(t => t.replace(/^#/, '').toLowerCase());
+            const basename = String((file as any).basename ?? '').toLowerCase();
+            const headings = this.host.app.metadataCache.getFileCache(file as any)?.headings ?? [];
+            const custom = (this.host.plugin as any)?.settings?.customDomainTagMapping;
+            for (const [domain, def] of registry.entries()) {
+                const domainTags = getEffectiveDomainTags(domain, registry, custom).map(t => t.replace(/^#/, '').toLowerCase());
+                if (tags.some(t => domainTags.includes(t))) return true;
+                for (const pattern of def.chapterPatterns) {
+                    const term = pattern.toLowerCase();
+                    if (wbContainsStem(basename, term) || headings.some(h => wbContainsStem(h.heading.toLowerCase(), term))) return true;
+                }
+            }
+        } catch { /* Unknown metadata is not a reason to break a vault event. */ }
+        return false;
     }
 
 
     async getDomainChapters(domain: string): Promise<string[]> {
-        if (this.host.domainChaptersCache.has(domain)) {
-            return this.host.domainChaptersCache.get(domain)!;
-        }
-        if (!this.host.domainChaptersCacheBuilt) {
+        while (!this.host.domainChaptersCacheBuilt) {
             // Параллельные вызовы делят один build (см. ensureDomainBuildPromise).
             const buildPromise = this.ensureDomainBuildPromise();
             try {
@@ -73,7 +94,6 @@ export class LibraryDomainIndex {
                     this.host._domainBuildPromise = null;
                 }
             }
-            this.host.domainChaptersCacheBuilt = true;
         }
         return this.host.domainChaptersCache.get(domain) ?? [];
     }
@@ -104,6 +124,7 @@ export class LibraryDomainIndex {
         // любого .md обнуляет кеш → счётчик растёт примерно с частотой
         // автосохранений; ПОСЛЕ — только по делу (переводы/члены домена).
         this.domainCacheRebuildCount++;
+        const generation = this.domainCacheGeneration;
         // Домены и их теги — из центрального domainRegistry (LibraryAliasDictionary).
         // getEffectiveDomainTags учитывает settings.customDomainTagMapping —
         // единый источник эффективных тегов, общий с thematic-бустом: смена
@@ -122,10 +143,11 @@ export class LibraryDomainIndex {
                 });
             }
         }
-        for (const domain of domainMetadata.keys()) {
-            this.host.domainChaptersCache.set(domain, []);
-        }
-        const allFiles = this.host.app.vault.getMarkdownFiles();
+        // Build privately. Readers must see either the old complete snapshot or
+        // the new one, never a partially populated map.
+        const nextCache = new Map<string, string[]>([...domainMetadata.keys()].map(domain => [domain, []]));
+        const nextReverse = new Set<string>();
+        const allFiles = librarySourceFiles(this.host);
         // [N12 FIX / ВОЛНА 6] Порциями по ~100 файлов с yieldToEventLoop:
         // тело имело модификатор async и НОЛЬ await (прогон V2; S4/L-36
         // «мёртвый защитный код») — обход getMarkdownFiles/тегов/стем-матчинга
@@ -137,12 +159,13 @@ export class LibraryDomainIndex {
             if (fi > 0 && fi % BATCH === 0) {
                 await new Promise<void>(r => setTimeout(r, 0));
             }
+            if (generation !== this.domainCacheGeneration) return;
             if (file.path.includes('.translations.md') || file.path.startsWith('Templates/')) continue;
             try {
                 const tags = this.host.readTagsByPath(file.path) ?? [];
                 const tagsLower = tags.map(t => t.toLowerCase());
                 const basename = file.basename?.toLowerCase() ?? '';
-                let anyMatch = false;
+                const matchedDomains = new Set<string>();
                 for (const [domain, meta] of domainMetadata.entries()) {
                     let matches = false;
                     for (const tag of tagsLower) {
@@ -166,50 +189,32 @@ export class LibraryDomainIndex {
                         }
                     }
                     if (matches) {
-                        const arr = this.host.domainChaptersCache.get(domain) ?? [];
-                        arr.push(file.path);
-                        this.host.domainChaptersCache.set(domain, arr);
-                        this.domainFilesReverse.add(file.path); // [N12 FIX] обратный индекс
-                        anyMatch = true;
+                        matchedDomains.add(domain);
                     }
                 }
-                // Файлы без тегов и без матчинга по имени: выводим домен по
-                // заголовкам (chapterPatterns, стем-матчинг).
-                if (!anyMatch) {
-                    try {
-                        const cache = this.host.app.metadataCache.getFileCache(file);
-                        const headings = cache?.headings ?? [];
-                        let matches = false;
-                        for (const h of headings) {
-                            const headingLow = h.heading.toLowerCase();
-                            for (const [domainKey, def] of domainMetadata.entries()) {
-                                // Матчинг по стему (не подстроке); patterns
-                                // уже в нижнем регистре с момента сборки.
-                                for (const pattern of def.patterns) {
-                                    if (wbContainsStem(headingLow, pattern)) {
-                                        const arr = this.host.domainChaptersCache.get(domainKey) ?? [];
-                                        if (!arr.includes(file.path)) {
-                                            arr.push(file.path);
-                                            this.host.domainChaptersCache.set(domainKey, arr);
-                                        }
-                                        matches = true;
-                                        break;
-                                    }
-                                }
-                                // [N17 FIX / ВОЛНА 6] НЕТ break на первом домене:
-                                // файл попадает во ВСЕ домены, чей паттерн сматчился
-                                // — симметрично тегам (раньше `if (matches) break`
-                                // привязывал к порядку domainRegistry — состав
-                                // доменов зависел от порядка, второй/третий домен
-                                // терялся; `!arr.includes` выше — защита от дублей).
-                            }
-                            if (matches) break;
+                // A tag for one domain does not suppress headings belonging to
+                // another; later headings can also introduce additional domains.
+                try {
+                    const headings = this.host.app.metadataCache.getFileCache(file)?.headings ?? [];
+                    for (const h of headings) {
+                        const headingLow = h.heading.toLowerCase();
+                        for (const [domain, meta] of domainMetadata) {
+                            if (!matchedDomains.has(domain) && [...meta.patterns].some(pattern => wbContainsStem(headingLow, pattern)))
+                                matchedDomains.add(domain);
                         }
-                        if (matches) this.domainFilesReverse.add(file.path); // [N12 FIX]
-                    } catch { /* пропустить файл */ }
-                }
+                        if (matchedDomains.size === domainMetadata.size) break;
+                    }
+                } catch { /* tags and basename may still identify the file */ }
+                for (const domain of matchedDomains) nextCache.get(domain)!.push(file.path);
+                if (matchedDomains.size) nextReverse.add(file.path);
             } catch { /* skip */ }
         }
+        if (generation !== this.domainCacheGeneration) return;
+        this.host.domainChaptersCache.clear();
+        for (const [domain, paths] of nextCache) this.host.domainChaptersCache.set(domain, paths);
+        this.domainFilesReverse.clear();
+        for (const path of nextReverse) this.domainFilesReverse.add(path);
+        this.host.domainChaptersCacheBuilt = true;
     }
 
 

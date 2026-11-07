@@ -1,7 +1,9 @@
+import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
+import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
-import { supportedResultCount } from './SearchEvidence';
+import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
@@ -33,10 +35,12 @@ import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdf
 import { TranslationIndex, BodyConfirmer } from './BodySearch';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, computeThematicBoostByKind } from './LibraryThematicTags';
+import { librarySourceFiles } from './LibrarySearchScope';
 import { buildParentRoundConcepts, isMainConcept, isLowConfidenceMainAnchor } from '../concepts/ConceptBuilder';
 import type { LibraryBundle, ShelfEntry, LibraryGatherOptions, Candidate, OutlineMatch } from './LibraryRetrieverTypes';
 import { extractSectionFromOutline, buildHeadingChain, extractHeadingsWithPages } from './LibraryOutlineIndex';
 import { countParentsInHeading, extendedPassVerificationScore, filterNewShelfEntries, shelfEntryKey, computeMatchedTerms, noteName } from './LibraryScoring';
+import { resultKey } from './ResultIdentity';
 import { finalizeShelfScores } from './LibraryShelfFinalizer';
 import type { QueryState, DeferredPassCtx } from './LibraryQueryState';
 import type { ScoredCandidateData } from './LibraryCandidateCollector';
@@ -101,13 +105,13 @@ const DEFERRED_PASS_IDLE_RETRY_CAP = 30;
 function mergeExtendedCandidates(primary: Candidate[], extra: Candidate[]): Candidate[] {
     if (!extra || extra.length === 0) return primary;
     if (!primary || primary.length === 0) return extra;
-    const seen = new Set<string>(primary.map(c => `${c.filePath}::${String(c.heading ?? '').toLowerCase()}`));
+    const seen = new Set<string>(primary.map(c => resultKey(c.filePath, String(c.heading ?? ''), c.headingRaw)));
     const out: Candidate[] = [...primary];
     for (const c of extra) {
-        const key = `${c.filePath}::${String(c.heading ?? '').toLowerCase()}`;
+        const key = resultKey(c.filePath, String(c.heading ?? ''), c.headingRaw);
         if (seen.has(key)) {
             // Дубликат: переносим page-hints, если у выжившего их нет.
-            const survivor = out.find(o => `${o.filePath}::${String(o.heading ?? '').toLowerCase()}` === key);
+            const survivor = out.find(o => resultKey(o.filePath, String(o.heading ?? ''), o.headingRaw) === key);
             if (survivor && !(survivor as any).mapRescuePages && Array.isArray((c as any).mapRescuePages)) {
                 (survivor as any).mapRescuePages = [...(c as any).mapRescuePages];
             }
@@ -152,10 +156,17 @@ export class LibraryExtendedPass {
             return null;
         }
 
-        const scopedBundle = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, {
+        // The body builder mutates the passed bundle. Keep a failed scoped
+        // attempt isolated so that it neither contaminates nor blocks the full
+        // fallback and cannot overwrite a pre-existing cursor.
+        const scopedInput: LibraryBundle = {
+            ...bundle, hits: [...bundle.hits], alternatives: bundle.alternatives?.slice(), cursor: undefined,
+        };
+        const previousHits = new Set(scopedInput.hits);
+        const scopedBundle = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, scopedInput, scoreTokens, qs, {
             scopeFiles: Array.from(scope.scopeTransPaths),
         }));
-        if (scopedBundle && scopedBundle.hits && scopedBundle.hits.length > 0) {
+        if (scopedBundle?.hits?.some(hit => !previousHits.has(hit))) {
             scopedBundle.searchPath = 'domain';
             return scopedBundle;
         }
@@ -222,14 +233,11 @@ export class LibraryExtendedPass {
         // empty scope → fallback to full vault search.
         // Fix: for each domain outline note, extract PDF linktext from headings,
         // find the corresponding translation file, and pass ITS path as scopeFile.
-        // [Ф4-б / dedupe — 2026-09-11] Сначала собираем УНИКАЛЬНЫЕ linktext'ы по
-        // ВСЕМ outline-заметкам (книга с 40 chapter-ссылками даёт 1 уникальный
-        // PDF, а не 40 вызовов resolvePdfFileCached+findTranslationFile).
-        // Значение Map — первый outlinePath, где встретился линк (sourcePath для
-        // корректного резолва относительных линков, как в исходном цикле).
-        // findTranslationFile дополнительно мемоизирован (P0-B) — двойная защита.
+        // A link is relative to its outline. Deduplicate link/source pairs first,
+        // then resolved PDF paths, rather than treating same-named links from
+        // different folders as one book.
         const scopeTransPaths = new Set<string>();
-        const uniqueLinktexts = new Map<string, string>();
+        const uniqueLinktexts = new Map<string, { pdfLinktext: string; outlinePath: string }>();
         const contentCache = new Map<string, string>();
         for (const outlinePath of allDomainChapters) {
             execution?.check();
@@ -251,19 +259,23 @@ export class LibraryExtendedPass {
                     if (execution?.needsYield()) await execution.yield();
 
                     const pdfLinktext = match[1].split('|')[0].split('#')[0].trim();
-                    if (pdfLinktext && !uniqueLinktexts.has(pdfLinktext)) {
-                        uniqueLinktexts.set(pdfLinktext, outlinePath);
+                    if (pdfLinktext) {
+                        const key = `${outlinePath}\u0000${pdfLinktext}`;
+                        if (!uniqueLinktexts.has(key)) uniqueLinktexts.set(key, { pdfLinktext, outlinePath });
                     }
                 }
             } catch { execution?.check(); /* skip */ }
         }
-        for (const [pdfLinktext, outlinePath] of uniqueLinktexts) {
+        const resolvedPdfs = new Set<string>();
+        for (const { pdfLinktext, outlinePath } of uniqueLinktexts.values()) {
             execution?.check();
             if (execution?.needsYield()) await execution.yield();
 
             try {
                 const pdfFile = this.host.resolvePdfFileCached(pdfLinktext, outlinePath);
                 if (pdfFile instanceof TFile) {
+                    if (resolvedPdfs.has(pdfFile.path)) continue;
+                    resolvedPdfs.add(pdfFile.path);
                     const transFile = await awaitSearch(execution, () => this.host.pdfHelper.findTranslationFile(pdfFile, execution));
                     if (transFile) {
                         scopeTransPaths.add(transFile.path);
@@ -322,7 +334,7 @@ export class LibraryExtendedPass {
         bundle: LibraryBundle,
         scoreTokens: string[],
         qs: QueryState, // [Э3.1] состояние запроса
-        o?: { restrictToFiles?: Set<string> },
+        o?: { restrictToFiles?: Set<string>; priorityFiles?: Set<string> },
     ): Promise<Candidate[] | null> {
         qs.execution?.check();
         // CE-Q9: Find main concept (isMain=true) with parents.
@@ -355,11 +367,16 @@ export class LibraryExtendedPass {
         // [Ф4 / E6 — Док. 5, III.5.5] restrictToFiles: domain-scoped под-пасс скан
         // заголовки ТОЛЬКО доменных книг (расширение области, не сужение: за ним
         // при пустом результате следует общий скан — вызывающий).
-        const allFiles = this.host.app.vault.getMarkdownFiles();
+        const allFiles = librarySourceFiles(this.host, qs.domains ?? []);
         const outlineFiles = allFiles.filter(f =>
             !f.path.endsWith('.translations.md') && !f.path.startsWith('Templates/')
+            && (!opts.forceBook || f.path === opts.forceBook)
             && (!o?.restrictToFiles || o.restrictToFiles.has(f.path))
         );
+        if (o?.priorityFiles?.size) {
+            const priorityFiles = o.priorityFiles;
+            outlineFiles.sort((a, b) => Number(priorityFiles.has(b.path)) - Number(priorityFiles.has(a.path)));
+        }
         if (o?.restrictToFiles) {
             DebugLogger.lib?.info?.('[Ф4/E6] executeChapterExplosion: domain-scoped скан', {
                 domainFiles: outlineFiles.length,
@@ -402,7 +419,13 @@ export class LibraryExtendedPass {
             candidatesFound: candidates.length,
         });
 
-        return this.verifyParentBodies(candidates, concepts, qs, opts, scoreTokens);
+        if (o?.priorityFiles?.size) {
+            for (const candidate of candidates) {
+                if (o.priorityFiles.has(candidate.filePath)) candidate.domainPriority = true;
+            }
+        }
+        const { parentConcepts } = buildParentRoundConcepts([mainConcept], this.host.aliasState, this.host.classifierCache);
+        return this.verifyParentBodies(candidates, concepts, qs, opts, scoreTokens, parentConcepts);
     }
 
 
@@ -438,7 +461,7 @@ export class LibraryExtendedPass {
             if (parentAliases.length >= 1) {
                 // Retrieval needs one parent; original body evidence is checked on output.
                 const threshold = 1;
-                for (const h of headingsWithPages) {
+                for (const [headingIdx, h] of headingsWithPages.entries()) {
                     qs.execution?.check();
                     if (qs.execution?.needsYield()) await qs.execution.yield();
 
@@ -450,7 +473,7 @@ export class LibraryExtendedPass {
                     if (parentCombinationCount >= threshold) {
                         const candidate = await awaitSearch(qs.execution, () => this.verifyAndBuildExplosionCandidate(
                             outlineFile, h, mainConceptTerms, 'explosion-combined',
-                            seen, parentCombinationCount, qs,
+                            seen, parentCombinationCount, qs, { headingChain: buildHeadingChain(headingsWithPages, headingIdx) },
                         ));
                         if (candidate) results.push(candidate);
                     }
@@ -499,7 +522,7 @@ export class LibraryExtendedPass {
                                     const chainCombinationCount = 2;
                                     const candidate = await awaitSearch(qs.execution, () => this.verifyAndBuildExplosionCandidate(
                                         outlineFile, h2, mainConceptTerms, 'explosion-parent-sub',
-                                        seen, chainCombinationCount, qs, { parentHeading: h1 },
+                                        seen, chainCombinationCount, qs, { parentHeading: h1, headingChain: buildHeadingChain(headingsWithPages, h2Idx) },
                                     ));
                                     if (candidate) results.push(candidate);
                                 }
@@ -529,11 +552,13 @@ export class LibraryExtendedPass {
         seen: Set<string>,
         parentCount: number,
         qs: QueryState, // [Э3.1] состояние запроса
-        parentInfo?: { parentHeading: { heading: string; page: number; level: number } },
+        parentInfo?: { parentHeading?: { heading: string; page: number; level: number }; headingChain?: string[] },
     ): Promise<Candidate | null> {
         qs.execution?.check();
         // CE-Q10: Dedup by (filePath, heading)
-        const dedupKey = `${outlineFile.path}::${heading.heading.toLowerCase()}`;
+        const headingRaw = heading.linktext
+            ? `${heading.heading} [[${heading.linktext}#page=${heading.page}]]` : heading.heading;
+        const dedupKey = resultKey(outlineFile.path, heading.heading, headingRaw);
         if (seen.has(dedupKey)) return null;
         seen.add(dedupKey);
 
@@ -575,8 +600,6 @@ export class LibraryExtendedPass {
         //   bodyMainPages   — на скольких страницах окна.
         // Флаг OFF → прежняя бинарная семантика (1-2 страницы, reject при 0).
         let bodyMatchCount = 0;
-        // [FIX P3-13 / OVERHAUL] Ошибка верификации ≠ «нет совпадений» (см. catch ниже).
-        let verificationError = false;
         let bodyMainPages = 0;
         let bodyMainPresent = false;
         try {
@@ -652,28 +675,11 @@ export class LibraryExtendedPass {
                 heading: heading.heading.slice(0, 50),
                 error: e instanceof Error ? e.message : String(e),
             });
-            // Body verification failed — accept candidate based on heading match only.
-            // [FIX P3-13 / OVERHAUL] Комментарий больше не ложь: флаг
-            // verificationError отличает «проверили — совпадений нет» от
-            // «проверка НЕ СОСТОЯЛАСЬ (ошибка)». OFF-ветка ниже прежде
-            // бинарно отвергала и вторых тоже — докблок обещал принятие по
-            // heading-матчу.
-            verificationError = true;
+            // Sampling failed; the common verifier still decides admission.
             bodyMatchCount = 0;
         }
-
-        if (!unified) {
-            // Базовая семантика (флаг OFF): бинарный reject при 0 совпадений.
-            // [FIX P3-13] При ошибке верификации — принять по heading-матчу
-            // (формула без body-бонуса: 50+30p), как заявляет докблок catch.
-            if (bodyMatchCount === 0 && !verificationError) {
-                DebugLogger.lib?.debug?.('chapter explosion: candidate rejected (no body match)', {
-                    heading: heading.heading.slice(0, 50),
-                    file: outlineFile.basename,
-                });
-                return null;
-            }
-        }
+        // A two-page sample cannot disprove a match elsewhere in the chapter.
+        // Both modes defer admission to the common original-body verifier.
         // [Ф3] Флаг ON: кандидат БЕЗ body-подтверждения НЕ отбрасывается —
         // ранжируется ниже (B4: слабые parent-кандидаты не вытесняют body-находки,
         // но и не возглавляют полку). Метка unverified — на полке (Ф5-интеграция).
@@ -722,7 +728,7 @@ export class LibraryExtendedPass {
             file: outlineFile.basename,
             page: heading.page,
             matchKind,
-            parentHeading: parentInfo?.parentHeading.heading.slice(0, 40),
+            parentHeading: parentInfo?.parentHeading?.heading.slice(0, 40),
             score,
             bodyMatchCount,
             // [Ф3] компоненты ранжирующей верификации:
@@ -736,7 +742,8 @@ export class LibraryExtendedPass {
             filePath: outlineFile.path,
             noteName: outlineFile.basename,
             heading: heading.heading,
-            headingRaw: heading.heading,
+            headingRaw,
+            headingChain: parentInfo?.headingChain,
             sectionText,
             bookPrior: 0,
             chapterEvidence: score,
@@ -788,10 +795,9 @@ export class LibraryExtendedPass {
      *      + стемминг токенов), headingBoost, diversity/concentration,
      *      orderBonus (evidenceCtx), thematic class/domain/both, coverageFilter,
      *      kind — как родному запросу;
-     *   4. Фильтр СОЧЕТАНИЯ: N=1 → 1; N=2 → ОБА; N≥3 → ≥2 РАЗНЫХ родителей
-     *      в заголовке ИЛИ цепочке заголовков (словарь или headingchain —
-     *      countParentConceptsInText); выжившие получают parentCandidate=true
-     *      (bypass L0 + метка на полке, как у экс-explosion).
+     *   4. Проверка сочетания в заголовках и страницах главы: единственный
+     *      родитель, два разных родителя, один anatomy или многословный parent.
+     *      После этого обязательны доказательства исходного запроса в тексте.
      *
      * Пример: «карцинома гепатоидной железы» (parents: [опухоль, гепатоидная
      * железа]) → концепты [опухоль (nosology), гепатоидная железа (anatomy)]
@@ -822,26 +828,8 @@ export class LibraryExtendedPass {
             return null;
         }
 
-        // [W3 / PARENT-SPECIFICITY — OVERHAUL v3] Гейт специфичности: раунд с
-        // ЕДИНСТВЕННЫМ generic/subsubject-родителем («морфология» у катагена)
-        // открывает ворота ЛЮБЫМ главам с этим словом (live-кейс: 88
-        // генерик-глав патморфологии). Порог N=1 не фильтрует вовсе — такой
-        // раунд не запускаем, цепочка идёт в topics-pass (B2 — исходные термы)
-        // и body-fallback (словарные термы в теле). Специфичные
-        // одиночные родители (anatomy «гепатоидная железа», nosology «опухоль»)
-        // остаются — их классы достаточно дискриминативны.
-        if (parentConcepts.length === 1) {
-            const onlyClass = parentConcepts[0].class;
-            if (onlyClass === 'generic' || onlyClass === 'subsubject') {
-                debug?.info?.('[Ф3/HF13] раунд родителей: единственный родитель generic/subsubject — пропуск (гейт специфичности)', {
-                    parent: parentNames[0],
-                    parentClass: onlyClass,
-                    hint: 'цепочка продолжится topics-pass/body',
-                });
-                qs.trace?.pass('parentsRoundSkippedGeneric');
-                return null;
-            }
-        }
+        // A single dictionary parent can open a route, regardless of class;
+        // parent eligibility never replaces original-query body verification.
 
         // 2. Полный цикл поиска концептов (PASS 1 + PASS 2 anatomy + re-rank).
         const api = this.host.libraryApi();
@@ -884,6 +872,9 @@ export class LibraryExtendedPass {
                 qs, // [Э3.1] состояние запроса (deferred: ctx.qs исходного)
                 trace, // [Э0.4 / U-8] трейс раунда параметром (в фоне — null, фантомов нет)
             ));
+            if (multi.searchTimedOut) originalQs.searchIncomplete ??= { reason: 'provider-timeout', total: 1, remaining: 1 };
+            else if (multi.searchFailed || multi.searchPartialFailure)
+                originalQs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
             if (multi.shouldReturn) {
                 // [FIX M2.9 / OVERHAUL] Дохлая развилка реализована честно:
                 // shouldReturn = «поискового пути нет, caller завершает»
@@ -897,6 +888,7 @@ export class LibraryExtendedPass {
             results = multi.results ?? [];
         } catch (e) {
             qs.execution?.check();
+            originalQs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
             debug?.warn?.('[Ф3/HF13] раунд родителей: поиск упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -915,7 +907,7 @@ export class LibraryExtendedPass {
         // владельца (CascadeSearch/CandidateCollector).
         // [Ф1] Здесь же — пауза «ждать простоя»: если пользователь начал новый
         // ход, проход ждёт (deferred-режим; см. deferredRoundBoundaryYield).
-        await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
+        await awaitSearch(qs.execution, () => opts.backgroundParentPass ? this.deferredRoundBoundaryYield(qs) : yieldToEventLoop());
 
         // 3. Полный скоринг кандидатов — все бусты основного конвейера.
         //    noteTags=[] (якорь не участвует), wBook=1.0 (нейтрально —
@@ -943,36 +935,25 @@ export class LibraryExtendedPass {
         // [ВОЛНА 9 / DEEP-YIELD / Ф1] Второй слот рендера (после collectCandidates
         // с bodyCheck-пирамидой — чтение/парсинг .translations.md) + пауза
         // «ждать простоя» для deferred-режима (как у первого слота выше).
-        await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
+        await awaitSearch(qs.execution, () => opts.backgroundParentPass ? this.deferredRoundBoundaryYield(qs) : yieldToEventLoop());
 
-        // Any parent may open a body-verification route. Parent count is diagnostic,
-        // never a substitute for the original query's body evidence.
-        const kept: Candidate[] = [];
-        for (const c of candidates) {
-            qs.execution?.check();
-            if (qs.execution?.needsYield()) await qs.execution.yield();
-
-            const sc = c as Candidate & ScoredCandidateData;
-            const fields = [cleanHeadingForScoring(c.heading ?? ''),
-                ...(sc.headingChain ?? []).map(ch => cleanHeadingForScoring(ch))];
-            const matchedParents = parentConcepts.filter(parent =>
-                fields.some(text => checkConceptsCoverage(text, [parent]).matchedConcepts > 0)).length;
-            if (matchedParents < 1) continue;
-            c.parentCandidate = true;
-            (c as any)._parentRoundMatched = matchedParents;
-            kept.push(c);
-        }
-        trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: kept.length });
-        return this.verifyParentBodies(kept, concepts, originalQs, opts, scoreTokens);
+        // A heading-only gate would discard combinations that appear in the
+        // chapter itself. Verify candidate pages once for both the parent
+        // combination and the mandatory original-query evidence.
+        const verified = await this.verifyParentBodies(candidates, concepts, originalQs, opts, scoreTokens, parentConcepts);
+        trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: verified?.length ?? 0 });
+        return verified;
     }
 
 
     /** Parents retrieve candidates; only original-query body evidence admits them. */
     private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState,
         opts: LibraryGatherOptions = {}, scoreTokens: string[] = [],
+        parentConcepts?: Concept[],
     ): Promise<Candidate[] | null> {
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
-            () => this.deferredRoundBoundaryYield(qs), opts, scoreTokens);
+            background => background ? this.deferredRoundBoundaryYield(qs)
+                : qs.execution ? qs.execution.yield() : Promise.resolve(), opts, scoreTokens, parentConcepts);
     }
 
     public async runExtendedPass(
@@ -1038,8 +1019,8 @@ export class LibraryExtendedPass {
         // [HOTFIX-13 / PARENTS-AS-CONCEPTS] Флаг ON → родители main-концептов
         // становятся ПОЛНОЦЕННЫМИ концептами нового раунда: полный цикл поиска
         // (multi-pass + Phase 2 re-rank + все бусты + coverageFilter) с
-        // фильтром СОЧЕТАНИЯ (N=1 → 1; N=2 → ОБА; N≥3 → ≥2 разных) в
-        // заголовке/цепочке. Прежний заголовочный скан (executeChapterExplosion
+        // проверкой сочетаний и обязательных исходных концептов в главе.
+        // Прежний заголовочный скан (executeChapterExplosion
         // с формулой 50+30p+15b) остаётся каналом отката (флаг OFF).
         // [ВОЛНА 10 / DOMAIN-R2] explosion-канал раунда 2 (skipParentsRound,
         // волна 9) удалён: раунд 2 теперь — доменный проход по ОРИГИНАЛЬНЫМ
@@ -1067,17 +1048,12 @@ export class LibraryExtendedPass {
             return null;
         }
 
-        // [Ф4 / III.5.5 — E6] Domain-scoped под-пасс ПЕРВЫМ: скан заголовков
-        // ТОЛЬКО доменных книг по parents (кейс «акантоциты» — гематология).
-        // Это РАСШИРЕНИЕ области поиска, не сужение: при пустом результате
-        // ниже следует общий скан по всем книгам. Кандидаты E6 получают тег
-        // domainPriority (bypass L0 в Ф5 + метка на полке).
-        let candidates: Candidate[] | null = null;
-        let e6Used = false;
+        // Domain membership controls ordering and the shelf label, never the
+        // set of outlines searched. One verifier also preserves continuation.
+        const domainOutlinePaths = new Set<string>();
         const domains = this.host.intake.queryDomains(qs, concepts);
         if (qs.se.domainPriorityMode === true && domains.length > 0) {
             try {
-                const domainOutlinePaths = new Set<string>();
                 for (const d of domains) {
                     qs.execution?.check();
                     if (qs.execution?.needsYield()) await qs.execution.yield();
@@ -1091,24 +1067,6 @@ export class LibraryExtendedPass {
                         }
                     } catch { qs.execution?.check(); /* skip domain */ }
                 }
-                if (domainOutlinePaths.size > 0) {
-                    DebugLogger.lib?.info?.('[Ф4/E6] расширенный пасс: domain-scoped под-пасс первым', {
-                        domains, domainOutlineNotes: domainOutlinePaths.size,
-                    });
-                    const domainCandidates = await awaitSearch(qs.execution, () => this.executeChapterExplosion(
-                        concepts, opts, bundle, scoreTokens, qs, { restrictToFiles: domainOutlinePaths },
-                    ));
-                    if (domainCandidates && domainCandidates.length > 0) {
-                        for (const c of domainCandidates) {
-                            qs.execution?.check();
-                            if (qs.execution?.needsYield()) await qs.execution.yield();
-                            c.domainPriority = true;
-                        }
-                        candidates = domainCandidates;
-                        e6Used = true;
-                        trace?.funnel({ explosionCandidates: domainCandidates.length }); // [PHASE 0 / G0]
-                    }
-                }
             } catch (e) {
                 qs.execution?.check();
                 DebugLogger.lib?.debug?.('[Ф4/E6] domain-scoped под-пасс error (non-fatal)', {
@@ -1116,12 +1074,14 @@ export class LibraryExtendedPass {
                 });
             }
         }
-
-        // Общий под-пасс: скан заголовков ВСЕХ .md (только если E6 не дал кандидатов).
-        if (!e6Used) {
-            candidates = await awaitSearch(qs.execution, () => this.executeChapterExplosion(concepts, opts, bundle, scoreTokens, qs));
-            trace?.funnel({ explosionCandidates: candidates?.length ?? 0 }); // [PHASE 0 / G0]
+        const candidates = await awaitSearch(qs.execution, () => this.executeChapterExplosion(
+            concepts, opts, bundle, scoreTokens, qs,
+            domainOutlinePaths.size ? { priorityFiles: domainOutlinePaths } : undefined,
+        ));
+        for (const candidate of candidates ?? []) {
+            if (domainOutlinePaths.has(candidate.filePath)) candidate.domainPriority = true;
         }
+        trace?.funnel({ explosionCandidates: candidates?.length ?? 0 });
 
         if (!candidates || candidates.length === 0) return null;
         // [Ф3 / III.4.8] thematicBoost для кандидатов расширенного пасса —
@@ -1287,7 +1247,8 @@ export class LibraryExtendedPass {
             && concepts.length >= 1
             && qs.se.topicsPass !== false && (qs as any).topicsPassTried !== true) {
             (qs as any).topicsPassTried = true; // анти-двойной-запуск (как extendedPassTried)
-            const topicCandidates = await awaitSearch(qs.execution, () => this.executeTopicsPass(concepts, qs));
+            const foundTopics = await awaitSearch(qs.execution, () => this.executeTopicsPass(concepts, qs));
+            const topicCandidates = opts.forceBook ? foundTopics?.filter(c => c.filePath === opts.forceBook) : foundTopics;
             qs.trace?.pass('topicsPass');
             qs.trace?.funnel({ topicsPassCandidates: topicCandidates?.length ?? 0 });
             // Порог достаточности: unifiedExtendedPass=ON → extendedPassMinCandidates
@@ -1389,7 +1350,7 @@ export class LibraryExtendedPass {
             // parentless-mains), но topics-главы не теряем: конверсия в записи
             // полки (тот же паттерн, что у фоновой подгрузки) + дедуп + бейджи.
             try {
-                const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false);
+                const newEntries = this.buildDeferredShelfEntries(topicsMerge, scoreTokens, bodyBundle.cursor.shelf, false, searchRequirements(concepts, qs), qs.roleTelemetry?.tokens.map(t => t.token).join(' '));
                 if (newEntries.length > 0) {
                     try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries)); } catch { qs.execution?.check(); /* non-fatal */ }
                     bodyBundle.cursor.shelf.push(...newEntries);
@@ -1596,6 +1557,7 @@ export class LibraryExtendedPass {
         // ── Резолв outline-глав + группировка по главам ──
         interface ChapterAgg {
             outline: OutlineMatch;
+            transPath: string;
             bestType: PassKeyType;
             pages: Set<number>;
         }
@@ -1608,7 +1570,9 @@ export class LibraryExtendedPass {
             try {
                 const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveOutlineChapterForPdfPage(hit.pdfPath, hit.page));
                 if (!outline) continue;
-                const dedupKey = `${outline.outlinePath}::${outline.heading.toLowerCase()}`;
+                const raw = outline.headingRaw || (outline.headingPage
+                    ? `[[${hit.pdfPath}#page=${outline.headingPage}]]` : undefined);
+                const dedupKey = resultKey(outline.outlinePath, outline.heading, raw);
                 const existing = chapters.get(dedupKey);
                 if (existing) {
                     existing.pages.add(hit.page);
@@ -1616,6 +1580,7 @@ export class LibraryExtendedPass {
                 } else {
                     chapters.set(dedupKey, {
                         outline,
+                        transPath: hit.transPath,
                         bestType: hit.keyType,
                         pages: new Set([hit.page]),
                     });
@@ -1637,7 +1602,27 @@ export class LibraryExtendedPass {
             if (qs.execution?.needsYield()) await qs.execution.yield();
 
             if (out.length >= TOPICS_PASS_MAX_CANDIDATES) break;
-            const raw = KEY_BASE[agg.bestType] + Math.min(16, (agg.pages.size - 1) * 4);
+            const proposed = [...agg.pages].sort((a, b) => a - b);
+            const required = qs.plan?.R_hard.map(p => p.idx)
+                ?? concepts.map((c, i) => isMainConcept(c) ? i : -1).filter(i => i >= 0);
+            let pages: number[] = [];
+            try {
+                const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
+                    agg.transPath, concepts, proposed[0], proposed[proposed.length - 1], qs.execution));
+                pages = confirmedTopicPages(agg.outline.heading, proposed, required, evidence);
+            } catch (error) {
+                qs.execution?.check();
+                debug?.debug?.('topics-pass: page verification unavailable', {
+                    heading: agg.outline.heading, error: String(error),
+                });
+            }
+            if (!pages.length) {
+                debug?.debug?.('topics-pass: rejected unconfirmed map candidate', {
+                    heading: agg.outline.heading, proposed, required,
+                });
+                continue;
+            }
+            const raw = KEY_BASE[agg.bestType] + Math.min(16, (pages.length - 1) * 4);
             const candidate = {
                 filePath: agg.outline.outlinePath,
                 noteName: agg.outline.bookName,
@@ -1648,14 +1633,15 @@ export class LibraryExtendedPass {
                 chapterEvidence: raw,
                 score: raw,
                 matchKind: 'heading', // строка карты = структурный заголовок секции
-                conceptCoverage: 0.5,
-                matchedConceptCount: 1,
-                headingMatchedConcepts: 1,
+                queryEvidence: 'topic',
+                conceptCoverage: required.length / Math.max(1, concepts.length),
+                matchedConceptCount: required.length,
+                headingMatchedConcepts: 0,
                 headingDiversityBonus: 1.0,
                 coveragePenalty: 1.0,
             } as Candidate;
             // [W2 page-focus] Страница хита — стартовая для deep (курсор).
-            (candidate as any).mapRescuePages = [...agg.pages].sort((a, b) => a - b);
+            (candidate as any).mapRescuePages = pages;
             // [FIX v3.2 / RARE-SUBJECT] Лучший тип ключа главы → main-coverage
             // гейт победы (topicsPassCoversMain в runQueryFallbackChain и в
             // фоновой второй ступени): key-3-only кандидаты не «выигрывают»
@@ -1758,6 +1744,28 @@ export class LibraryExtendedPass {
     }
 
 
+    private async resolveForcedBookTranslations(
+        outlinePath: string,
+        execution?: import('./SearchExecution').SearchExecution,
+    ): Promise<string[]> {
+        execution?.check();
+        if (/\.translations\.md$/i.test(outlinePath)) return [outlinePath];
+        try {
+            const outline = this.host.app.vault.getAbstractFileByPath(outlinePath);
+            if (!(outline instanceof TFile)) return [];
+            const content = await awaitSearch(execution, () => this.host.app.vault.cachedRead(outline));
+            const paths = new Set<string>();
+            for (const match of content.matchAll(/\[\[([^\]#|]+\.pdf)(?:[^\]]*)\]\]/gi)) {
+                execution?.check();
+                const pdf = this.host.resolvePdfFileCached(match[1].trim(), outlinePath);
+                if (!(pdf instanceof TFile)) continue;
+                const translation = await awaitSearch(execution, () => this.host.pdfHelper.findTranslationFile(pdf, execution));
+                if (translation) paths.add(translation.path);
+            }
+            return [...paths];
+        } catch { execution?.check(); return []; }
+    }
+
     private async tryDomainThenBodyFallback(
         concepts: Concept[],
         opts: LibraryGatherOptions,
@@ -1782,6 +1790,19 @@ export class LibraryExtendedPass {
             return null;
         }
 
+        if (opts.forceBook && !opts.forceLibraryMode) {
+            const paths = await awaitSearch(qs.execution, () => this.resolveForcedBookTranslations(opts.forceBook!, qs.execution));
+            if (!paths.length) return null;
+            const scoped = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(
+                concepts, opts, bundle, scoreTokens, qs, { scopeFiles: paths },
+            ));
+            if (scoped) {
+                scoped.searchPath = 'body';
+                if (scoped.cursor) scoped.cursor.searchPath = 'body';
+            }
+            return scoped;
+        }
+
         // [Ф4 / domainPriorityMode — Док. 5, III.5.4 + I.4] ДОМЕН = ПРИОРИТЕТ,
         // НЕ ФИЛЬТР. Прежний порядок (domain-hard-scope → полный обход) заменён:
         //   - domainFastPath=ON (D1, default OFF — качество > скорости): domain-скоуп
@@ -1794,37 +1815,54 @@ export class LibraryExtendedPass {
         // Анти-двойной-счёт (III.5.6): fast-path и буст НЕ суммируются — буст
         // применяется только при полном обходе.
         const domains = this.host.intake.queryDomains(qs, concepts); // [Ф4] S0-снапшот домена
+        const isDirect = (candidate: LibraryBundle | null): boolean => {
+            if (!candidate) return false;
+            const requirements = searchRequirements(concepts, qs);
+            const previous = new Set(bundle.hits);
+            const hits = candidate.hits.filter(hit => !previous.has(hit)).map(hit => ({ ...hit }));
+            if (!requirements.length) return hits.length > 0;
+            // Run precisely the final gate on isolated hit objects: this also
+            // applies its outline-only, verified Markdown and comparison rules.
+            // Never let the probe mutate the candidate or the caller's cursor.
+            const checked = validateSearchBundle({
+                ...candidate, hits, cursor: undefined,
+                comparisonParticipants: candidate.comparisonParticipants ?? candidate.cursor?.comparisonParticipants,
+            }, concepts, qs);
+            return (!checked.comparisonParticipants || !checked.additionalNotFound)
+                && checked.hits.some(hit => hit.retrievalQuality?.status === 'direct');
+        };
+        let partialDomain: LibraryBundle | null = null;
         if (qs.se.domainPriorityMode === true) {
             if (qs.se.domainFastPath === true && !opts.forceBodySearch
                 && domains.length > 0 && !opts.forceLibraryMode) {
                 debug?.info?.('[Ф4] tryDomainThenBodyFallback: domainFastPath — domain-scoped быстрый путь', { domains });
                 qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0]
-                const domainBundle = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
-                if (domainBundle) return domainBundle; // буст НЕ применяется (скоуп уже отобрал)
+                partialDomain = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
+                if (isDirect(partialDomain)) return partialDomain; // буст НЕ применяется (скоуп уже отобрал)
             }
             debug?.info?.('[Ф4] tryDomainThenBodyFallback: ПОЛНЫЙ обход с domain-бустом (без исключений)', {
                 domains, fastPath: qs.se.domainFastPath === true,
             });
             qs.trace?.pass('fullBodySearch'); // [PHASE 0 / G0] счётчик пассов
-            return await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, { domainBoost: true }));
+            const full = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs, { domainBoost: true }));
+            return full?.hits?.length ? full : partialDomain;
         }
 
-        // Domain-scoped body search FIRST (if concepts have domain) — базовая
-        // семантика (флаг OFF): домен = жёсткий скоуп.
-        // [DS-1 FIX] Removed !opts.forceBodySearch — domain exploding now works
-        // for Force Deep Search too.
-        if (domains.length > 0 && !opts.forceLibraryMode) {
+        // Domain scope is an explicit fast-path choice independent of whether
+        // domain scoring is enabled. With fast-path off, search all files.
+        if (qs.se.domainFastPath === true && domains.length > 0 && !opts.forceLibraryMode && !opts.forceBodySearch) {
             debug?.info?.('tryDomainThenBodyFallback: trying domain-scoped body search', { domains });
             qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0] счётчик пассов (домен определён и запрошен скоуп — до Ф4 это hard-scope)
-            const domainBundle = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
-            if (domainBundle) return domainBundle;
+            partialDomain = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
+            if (isDirect(partialDomain)) return partialDomain;
         }
         // Full body search as last resort
         debug?.info?.('tryDomainThenBodyFallback: trying full body search', {
             domainsTried: domains.length,
         });
         qs.trace?.pass('fullBodySearch'); // [PHASE 0 / G0] счётчик пассов
-        return await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs));
+        const full = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(concepts, opts, bundle, scoreTokens, qs));
+        return full?.hits?.length ? full : partialDomain;
     }
 
 
@@ -1840,10 +1878,85 @@ export class LibraryExtendedPass {
      * Запуск БЕЗ await: мутация полки происходит после возврата gather,
      * подписчики (ChatView) получают expansionReady по cursorId.
      */
+    /** Continue a verified body result without changing the delivered answer. */
+    public maybeLaunchDeferredBodySearch(qs: QueryState, bundle: LibraryBundle | null): void {
+        const task = qs.deferredBodySearch;
+        const cursor = bundle?.cursor;
+        if (!task || !bundle || !cursor || !Array.isArray(cursor.shelf) || qs.execution?.signal.aborted) return;
+        qs.deferredBodySearch = undefined;
+        const schedule = (attempt: number): void => {
+            scheduleSearchTask(qs.execution, () => {
+                if (bundle.cursor !== cursor) return;
+                if (this.llmBusy() && attempt < DEFERRED_PASS_IDLE_RETRY_CAP) {
+                    schedule(attempt + 1);
+                    return;
+                }
+                void this.runDeferredBodySearch(qs, bundle, cursor, task).catch(error => {
+                    if (!isSearchCancelled(error)) {
+                        bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                        DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
+                    }
+                });
+            }, attempt ? DEFERRED_PASS_IDLE_RETRY_MS : DEFERRED_PASS_START_DELAY_MS);
+        };
+        schedule(0);
+    }
+
+    private async runDeferredBodySearch(qs: QueryState, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
+        task: () => AsyncIterable<ShelfEntry[]>): Promise<void> {
+        for await (const entries of task()) {
+            qs.execution?.check();
+            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return;
+            // A later page can provide stronger evidence for a chapter already
+            // on the shelf. Update that row in place, preserving navigation.
+            const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            const improvements = entries.flatMap(entry => {
+                const old = existing.get(shelfEntryKey(entry));
+                return old && compareEvidencePriority(old, entry) > 0 ? [{ old, entry }] : [];
+            });
+            const updated = improvements.length;
+            const pending = this.mergeDomainShelfEntries(entries, cursor.shelf);
+            if (!pending.length && !updated) continue;
+            try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(pending)); }
+            catch { qs.execution?.check(); }
+            qs.execution?.check();
+            if (bundle.cursor !== cursor) return;
+            for (const { old, entry } of improvements) {
+                if (!cursor.shelf.includes(old) || compareEvidencePriority(old, entry) <= 0) continue;
+                const navigation = { visited: old.visited, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
+                Object.assign(old, entry, navigation);
+            }
+            const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
+            const selected = cursor.shelf[cursor.currentIndex];
+            cursor.shelf.push(...added);
+            // Scale linear and indexed lanes against their GLOBAL maxima,
+            // rather than against whichever other books shared a batch.
+            const bodyRows = cursor.shelf.filter(entry => entry.scoreOrigin === 'body' && Number.isFinite(entry.bodyRawScore ?? entry.rawScore));
+            const laneMax = (linear: boolean) => Math.max(0, ...bodyRows.filter(e => (e.isLinear === true) === linear)
+                .map(e => e.bodyRawScore ?? e.rawScore ?? 0));
+            const linearMax = laneMax(true), indexedMax = laneMax(false);
+            const linearScale = linearMax > 0 && indexedMax > 0 && linearMax > indexedMax * 0.99
+                ? indexedMax * 0.99 / linearMax : 1;
+            for (const row of bodyRows) row.rawScore = (row.bodyRawScore ?? row.rawScore ?? 0) * (row.isLinear ? linearScale : 1);
+            finalizeShelfScores(bodyRows, 'body');
+            // Preserve the selected entry and the already delivered hit.
+            cursor.shelf.sort((a, b) => compareEvidencePriority(a, b)
+                || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+            if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
+            this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
+            DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
+            for (const cb of this.host.expansionReadyCallbacks) {
+                qs.execution?.check();
+                if (bundle.cursor !== cursor) return;
+                try { cb(cursor, added.length); } catch { qs.execution?.check(); }
+            }
+        }
+    }
+
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
         if (qs.execution?.signal.aborted || qs.deferredPassScheduled) return;
         const continuation = qs.parentBodyContinuation;
-        const ctx = qs.deferredCtx ?? (continuation ? {
+        const ctx: DeferredPassCtx | null = qs.deferredCtx ?? (continuation ? {
             concepts: continuation.concepts, opts: continuation.opts, scoreTokens: continuation.scoreTokens,
             minHits: qs.se.extendedPassMinCandidates ?? 5, qs,
         } : null);
@@ -1862,9 +1975,11 @@ export class LibraryExtendedPass {
             DebugLogger.lib?.debug?.('[Ф3/HF11] фоновый проход не запускается: нет курсора/полки');
             return;
         }
-        if (!continuation && supportedResultCount(shelf) >= ctx.minHits) {
+        const sourceCount = ctx.minSources ? supportedSourceCount(shelf) : null;
+        const diversitySatisfied = !ctx.minSources || sourceCount === null || sourceCount >= ctx.minSources;
+        if (!continuation && supportedResultCount(shelf) >= ctx.minHits && diversitySatisfied) {
             DebugLogger.lib?.info?.('[Ф3/HF11] фоновый проход не нужен: полка достаточна', {
-                shelfCount: shelf.length, minHits: ctx.minHits,
+                shelfCount: shelf.length, minHits: ctx.minHits, supportedSources: sourceCount, minSources: ctx.minSources,
             });
             return;
         }
@@ -1878,6 +1993,7 @@ export class LibraryExtendedPass {
             parentContinuation: !!continuation,
             shelfCount: shelf.length,
             minHits: ctx.minHits,
+            supportedSources: sourceCount, minSources: ctx.minSources,
             cursorId: cursor.cursorId,
         });
         // [ВОЛНА 9 / DEEP-YIELD] Отложенный кооперативный старт вместо
@@ -2134,6 +2250,10 @@ export class LibraryExtendedPass {
         const t0 = Date.now();
         const cursor = bundle.cursor;
         const cursorId = cursor?.cursorId;
+        // Parent proof objects may be mutated in-place while the asynchronous
+        // continuation runs. Preserve what the shelf displayed before awaiting.
+        const parentLevelBefore = new Map((cursor?.shelf ?? []).map(entry => [entry,
+            entry.originalBodyEvidence?.current?.() === false ? -1 : entry.originalBodyEvidence?.parentProximity?.level ?? -1]));
         this.host._activeExpansionCursorId = cursorId;
         try {
             // [Ф3/HF11] Ядро без трейса; trace=null — фоновый проход не
@@ -2149,10 +2269,22 @@ export class LibraryExtendedPass {
             let candidates = continuation
                 ? await awaitSearch(qs.execution, continuation.resume)
                 : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
-                ctx.concepts, ctx.opts, bundle, ctx.scoreTokens,
+                ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
                 null, ctx.qs,
             ));
+            // A parent queue can now finish work that was incomplete when
+            // the answer was returned. Update only its own status and only
+            // while the original cursor is still current.
+            let parentStatusChanged = false;
+            if (continuation && bundle.cursor === cursor) {
+                const previous = bundle.searchIncomplete;
+                const current = continuation.getIncomplete ? continuation.getIncomplete() : qs.searchIncomplete;
+                if (previous?.reason === 'parent-incomplete' || (!previous && current?.reason === 'parent-incomplete')) {
+                    bundle.searchIncomplete = current;
+                    parentStatusChanged = JSON.stringify(previous) !== JSON.stringify(current);
+                }
+            }
             // [REGRESSION-FIX v3.1 / TOPICS-SHORT-CIRCUIT] Раунд родителей
             // пуст (нет словарных parents — «острая задержка мочи»-класс) →
             // ВТОРАЯ дешёвая ступень фоновой подгрузки: topics-pass (O(1)
@@ -2174,7 +2306,8 @@ export class LibraryExtendedPass {
                     // гардов (topicsPassTried) выполняются на ctx.qs ВЫШЕ —
                     // копия их не теряет. executeTopicsPass qs не пишет.
                     const bgQs: QueryState = { ...ctx.qs, trace: null };
-                    const topicCandidates = await awaitSearch(qs.execution, () => this.executeTopicsPass(ctx.concepts, bgQs));
+                    const foundTopics = await awaitSearch(qs.execution, () => this.executeTopicsPass(ctx.concepts, bgQs));
+                    const topicCandidates = ctx.opts.forceBook ? foundTopics?.filter(c => c.filePath === ctx.opts.forceBook) : foundTopics;
                     // [FIX v3.2 / RARE-SUBJECT] Тот же main-coverage гейт, что и
                     // в синхронной цепочке: key-3-only главы («Дозировка»/
                     // «Терапия»-секции чужих препаратов) не подгружаются в полку
@@ -2203,8 +2336,16 @@ export class LibraryExtendedPass {
                     });
                 }
             }
+            if (ctx.opts.forceBook && candidates) candidates = candidates.filter(c => c.filePath === ctx.opts.forceBook);
             if (!candidates || candidates.length === 0) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: расширений не найдено', { durationMs: Date.now() - t0 });
+                if (parentStatusChanged && cursor && bundle.cursor === cursor) {
+                    this.host._lastExpansion = { cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
+                    for (const cb of this.host.expansionReadyCallbacks) {
+                        qs.execution?.check();
+                        try { cb(cursor, 0); } catch { qs.execution?.check(); }
+                    }
+                }
                 return 0;
             }
             if (!cursor || !Array.isArray(cursor.shelf)) {
@@ -2228,27 +2369,68 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf);
-            if (newEntries.length === 0) {
-                debug?.info?.('[Ф3/HF11] фоновый проход: все кандидаты уже на полке (дедуп)', {
-                    candidates: candidates.length, durationMs: Date.now() - t0,
-                });
-                return 0;
-            }
+            const requirements = searchRequirements(ctx.concepts, ctx.qs);
+            const query = ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, requirements, query);
             // [HOTFIX-9/FIX-1] Бейджи «без перевода» для новых записей — тот же
             // fast-path, что и для родной полки (extractPdfWikilink из заголовка).
-            try {
+            if (newEntries.length) try {
                 await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
             if (bundle.cursor !== cursor) return 0;
             newEntries = newEntries.filter(e => !e.parentCandidate ||
-                (e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() !== false));
-            if (!newEntries.length) return 0;
+                (e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() === true));
+            // A resumed parent route may strengthen evidence for a chapter that
+            // is already displayed. Refresh that entry in place without moving
+            // the cursor or adding another row. Do this only after the last
+            // await and re-check the proof guard immediately before mutation.
+            const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            let updated = 0;
+            for (const candidate of candidates) {
+                qs.execution?.check();
+                const entry = existing.get(shelfEntryKey({ outlinePath: candidate.filePath, heading: candidate.heading, headingRaw: candidate.headingRaw }));
+                const proof = candidate.originalBodyEvidence;
+                if (!entry || !proof || proof.status !== 'confirmed' || proof.current?.() !== true) continue;
+                const previous = entry.originalBodyEvidence;
+                // The continuation can mutate the exact proof object already
+                // referenced by the shelf. Compare with its last displayed
+                // quality snapshot, not that now-mutated proof object.
+                const oldProximity = entry.retrievalQuality?.proximity
+                    ?? (previous !== proof ? previous?.proximity : undefined);
+                const oldLevel = previous?.current?.() === false ? -1 : oldProximity?.level ?? -1;
+                const newLevel = proof.proximity?.level ?? -1;
+                const improved = newLevel > oldLevel || (newLevel === oldLevel && newLevel >= 0
+                    && (proof.proximity?.span ?? Infinity) < (oldProximity?.span ?? Infinity));
+                const parentImproved = (proof.parentProximity?.level ?? -1) > (parentLevelBefore.get(entry) ?? -1);
+                if (!improved && !parentImproved) continue;
+                const support = proof.pages.map(p => p.snippet).join('\n\n');
+                const quality = assessRetrieval(candidate.heading, support, requirements, query, {
+                    pages: proof.pages.map(p => ({ page: p.page, text: p.snippet })),
+                    chapter: { from: proof.from, to: proof.to, verified: true },
+                });
+                if (proof.current?.() !== true) continue;
+                entry.originalBodyEvidence = proof;
+                if (qualityRank(quality) >= qualityRank(entry.retrievalQuality)) entry.retrievalQuality = quality;
+                entry.matchExcerpt = quality.evidence || support || undefined;
+                entry.mapRescuePages = proof.pages.map(p => p.page);
+                entry.queryEvidence = candidate.queryEvidence;
+                updated++;
+            }
+            if (!newEntries.length && !updated && !parentStatusChanged) return 0;
             cursor.shelf.push(...newEntries);
+            // Reorder only the parent rows; keep other rows stable and preserve
+            // the selected entry by identity when its position changes.
+            const currentEntry = cursor.currentIndex >= 0 ? cursor.shelf[cursor.currentIndex] : undefined;
+            const parentPositions = cursor.shelf.flatMap((entry, index) => entry.parentCandidate ? [index] : []);
+            const parentRows = parentPositions.map(index => cursor.shelf[index]);
+            parentRows.sort((a, b) => compareEvidencePriority(a, b));
+            parentPositions.forEach((position, index) => { cursor.shelf[position] = parentRows[index]; });
+            if (currentEntry) cursor.currentIndex = cursor.shelf.indexOf(currentEntry);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11] фоновый проход: главы ПОДГРУЖЕНЫ в полку', {
                 added: newEntries.length,
+                updated,
                 shelfCount: cursor.shelf.length,
                 topAdded: newEntries.slice(0, 5).map(e => ({
                     heading: e.heading.slice(0, 50), book: e.bookName.slice(0, 30), score: Math.round(e.score),
@@ -2260,6 +2442,7 @@ export class LibraryExtendedPass {
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
                 if (qs.execution?.needsYield()) await qs.execution.yield();
+                if (bundle.cursor !== cursor) return newEntries.length;
 
                 try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
             }
@@ -2336,6 +2519,10 @@ export class LibraryExtendedPass {
             // уступали только макрозадачу — ожидания простоя LLM не было.
             await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(ctx.qs));
             const scope = await awaitSearch(qs.execution, () => this.resolveDomainScope(domains, qs.execution));
+            if (scope && ctx.opts.forceBook) {
+                const allowed = new Set(await this.resolveForcedBookTranslations(ctx.opts.forceBook, qs.execution));
+                scope.scopeTransPaths = new Set([...scope.scopeTransPaths].filter(path => allowed.has(path)));
+            }
             await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(ctx.qs));
             if (!scope || scope.scopeTransPaths.size === 0) {
                 debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменный скоуп пуст — расширять нечем', {
@@ -2382,6 +2569,7 @@ export class LibraryExtendedPass {
                 await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
+            if (bundle.cursor !== cursor) return 0;
             cursor.shelf.push(...newEntries);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
             debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
@@ -2459,17 +2647,29 @@ export class LibraryExtendedPass {
         // метку — tooltip «🔎+ подгружено расширенным поиском (фоном)» лгал
         // о происхождении синхронно добавленных глав.
         background: boolean = true,
+        requirements: SearchRequirement[] = [],
+        query: string = '',
     ): ShelfEntry[] {
         const existingKeys = new Set<string>(existingShelf.map(shelfEntryKey));
         // [HOTFIX-11] Ключ дедупа кандидата — по filePath (outline-заметка) как
         // outlinePath записи полки (Candidate не несёт поля outlinePath).
-        const incoming = candidates.map(c => ({ outlinePath: c.filePath, heading: c.heading }));
+        const incoming = candidates.map(c => ({ outlinePath: c.filePath, heading: c.heading, headingRaw: c.headingRaw }));
         const keep = filterNewShelfEntries(existingKeys, incoming);
         const out: ShelfEntry[] = [];
         const headingsByFile = new Map<string, Array<{ level: number; heading: string }>>();
         for (const idx of keep) {
             const c = candidates[idx];
-            let chain: string[] = [];
+            if (requirements.length) {
+                const proofCurrent = c.parentCandidate ? c.originalBodyEvidence?.current?.() === true : c.originalBodyEvidence?.current?.() !== false;
+                const support = proofCurrent
+                    ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
+                c.retrievalQuality = assessRetrieval(c.heading, `${c.sectionText ?? ''}\n\n${support}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && proofCurrent ? {
+                    pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
+                } : undefined);
+                if (c.retrievalQuality.status !== 'direct' && !isShelfAlternative(c.retrievalQuality, requirements)) continue;
+            }
+            let chain: string[] = c.headingChain ?? [];
             try {
                 if (c.filePath && !headingsByFile.has(c.filePath)) {
                     const file = this.host.app.vault.getAbstractFileByPath(c.filePath);
@@ -2481,9 +2681,11 @@ export class LibraryExtendedPass {
                     }
                 }
                 const fileHeadings = headingsByFile.get(c.filePath) ?? [];
-                if (fileHeadings.length > 0 && c.heading) {
-                    const headingIdx = fileHeadings.findIndex(h =>
-                        h.heading === c.heading || h.heading.toLowerCase() === c.heading.toLowerCase());
+                if (!chain.length && fileHeadings.length > 0 && c.heading) {
+                    const raw = c.headingRaw.replace(/^\s*#{1,6}\s*/, '').trim().toLowerCase();
+                    const exact = fileHeadings.map((h, i) => ({ h, i })).filter(({ h }) => h.heading.toLowerCase() === raw);
+                    const labels = fileHeadings.map((h, i) => ({ h, i })).filter(({ h }) => h.heading.toLowerCase() === c.heading.toLowerCase());
+                    const headingIdx = exact.length === 1 ? exact[0].i : labels.length === 1 ? labels[0].i : -1;
                     if (headingIdx >= 0) chain = this.host.chapterMap.buildHeadingChain(fileHeadings, headingIdx);
                 }
             } catch { /* chain — необязательный бонус для tooltip */ }
@@ -2505,6 +2707,8 @@ export class LibraryExtendedPass {
                 kind: c.kind,
                 originalBodyEvidence: c.originalBodyEvidence,
                 queryEvidence: c.queryEvidence,
+                retrievalQuality: c.retrievalQuality,
+                matchExcerpt: c.retrievalQuality?.evidence || c.sectionText || undefined,
                 parentCandidate: c.parentCandidate === true ? true : undefined,
                 domainPriority: c.domainPriority === true ? true : undefined,
                 // [REGRESSION-FIX v3.1 / D4] Page-hints map-хитов (B1/topics-pass)

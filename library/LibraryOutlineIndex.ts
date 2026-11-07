@@ -256,17 +256,19 @@ export async function extractHeadingsWithPages(
     headings: Array<{ level: number; heading: string; position: { start: { offset: number }; end: { offset: number } } }>,
     content: string,
     filePath: string,
-): Promise<Array<{ level: number; heading: string; page: number | null }>> {
-    const result: Array<{ level: number; heading: string; page: number | null }> = [];
+): Promise<Array<{ level: number; heading: string; page: number | null; linktext: string | null }>> {
+    const result: Array<{ level: number; heading: string; page: number | null; linktext: string | null }> = [];
     const lines = content.split(/\r?\n/);
 
     for (const h of headings) {
         const raw = content.slice(h.position.start.offset, h.position.end.offset);
         let page: number | null = null;
+        let linktext: string | null = null;
 
         const direct = extractPdfWikilink(raw);
         if (direct) {
             page = direct.page;
+            linktext = direct.linktext;
         } else {
             // Проверяем 3 строки после heading
             const prefix = content.slice(0, h.position.start.offset);
@@ -276,12 +278,12 @@ export async function extractHeadingsWithPages(
                 if (/^#{1,6}\s/.test(nl)) break;
                 if (!nl.trim()) continue;
                 const sub = extractPdfWikilink(nl);
-                if (sub) { page = sub.page; break; }
+                if (sub) { page = sub.page; linktext = sub.linktext; break; }
                 // Пустые строки пропускаем и сканируем всё окно — не прерываемся
                 // на первой непустой строке без wikilink.
             }
         }
-        result.push({ level: h.level, heading: h.heading, page });
+        result.push({ level: h.level, heading: h.heading, page, linktext });
     }
     return result;
 }
@@ -337,23 +339,28 @@ export async function ensurePdfToOutlineIndexBuilt(
             if (!inIndex) {
                 try {
                     const cache = app.metadataCache.getFileCache(file);
-                    const hasPdfLink = !!cache?.links?.some(l => /\.pdf/i.test(l.link));
+                    const hasPdfLink = !!cache?.links?.some(l => /\.pdf/i.test(l.link))
+                        || !!cache?.embeds?.some(l => /\.pdf/i.test(l.link));
                     if (!hasPdfLink) return; // посторонняя заметка — игнор
                 } catch { return; }
             }
             outlineDirty.add(file.path);
+            // Invalidate immediately, not when the debounce timer fires: a
+            // concurrent build must never publish an old index in this window.
+            outlineInvalidateGen++;
+            state.pdfToOutlineIndexBuilt = false;
             state.outlineParseCache.delete(file.path);
             // [KS-1 / P0-e] Сброс уровня A (pdfPath → outline-кандидаты):
             // до инвалидации мемо продолжал бы отдать кандидатов удалённого/
             // изменённого outline. Уровень B (outlineParseCache) уже сброшен
             // строкой выше; уровень C (per-page) — чистая функция.
-            invalidateOutlineCandidatesMemo();
+            invalidateOutlineCandidatesMemo(state);
             if (outlineDirtyTimer !== null) window.clearTimeout(outlineDirtyTimer);
             outlineDirtyTimer = window.setTimeout(() => {
                 outlineDirtyTimer = null;
                 if (outlineDirty.size === 0) return;
-                outlineInvalidateGen++;               // новая инвалидация
-                state.pdfToOutlineIndexBuilt = false;    // следующий ensure — перестройка
+                // Already invalidated synchronously above; this timer only
+                // coalesces telemetry for a burst of modifications.
                 DebugLogger.lib?.debug?.('outlineIndex: debounced invalidation', {
                     dirtyFiles: outlineDirty.size,
                 });
@@ -379,7 +386,7 @@ export async function ensurePdfToOutlineIndexBuilt(
                     if (!(file instanceof TFile) || !file.path.endsWith('.md')) return;
                     state.outlineParseCache.delete(file.path);
                     // [KS-1] Уровень A тоже — файл мог быть чьим-то outline-кандидатом.
-                    invalidateOutlineCandidatesMemo();
+                    invalidateOutlineCandidatesMemo(state);
                     // Удаление файла из индекса — всегда релевантно (если он там был).
                     if (state.pdfToOutlineFileIndex
                         && [...state.pdfToOutlineFileIndex.values()].some(arr => arr.includes(file.path))) {
@@ -431,8 +438,8 @@ export async function ensurePdfToOutlineIndexBuilt(
 
         // Способ 1: metadataCache.links (быстро)
         const cache = app.metadataCache.getFileCache(f);
-        if (cache?.links) {
-            for (const link of cache.links) {
+        if (cache?.links || cache?.embeds) {
+            for (const link of [...(cache.links ?? []), ...(cache.embeds ?? [])]) {
                 if (!/\.pdf#page=\d+/i.test(link.link)) continue;
                 // NFC-нормализация basename (кириллические пути)
                 const pdfBasename = normalizePdfPath(link.link.split('#')[0].split('/').pop());
@@ -482,9 +489,10 @@ export async function ensurePdfToOutlineIndexBuilt(
         typeof (state as any)._outlineInvalidateGen === 'function'
             ? ((state as any)._outlineInvalidateGen() as number) : __outlineBuildStartGen;
     if (__outlineBuildEndGen !== __outlineBuildStartGen) {
-        state.pdfToOutlineFileIndex = index; // снапшот оставляем (лучше, чем ничего)
-        // built НЕ ставим — следующий ensure перестроит с учётом правки.
-        DebugLogger.lib?.debug?.('outlineIndex: build raced with invalidation — index left stale for rebuild', {});
+        // The old snapshot may refer to deleted/renamed files. Do not publish
+        // it or return it to the current caller as if it were fresh.
+        DebugLogger.lib?.debug?.('outlineIndex: build raced with invalidation — discarding stale index', {});
+        return null;
     } else {
         state.pdfToOutlineFileIndex = index;
         state.pdfToOutlineIndexBuilt = true;
@@ -510,7 +518,7 @@ export async function ensurePdfToOutlineIndexBuilt(
 /**
  * Распарсить outline-файл (кеш по mtime).
  *
- * Возвращает headings с page/linktext (linktext — lowercase) в порядке
+ * Возвращает headings с page/linktext (linktext — original case) в порядке
  * документа. Для каждого heading ищет PDF-wikilink: в самой строке heading
  * или в окне до 3 строк ниже (пустые строки пропускаются, сканируется всё
  * окно — в отличие от chapterPageRange, который останавливается на первой
@@ -527,6 +535,7 @@ export async function parseOutlineFile(
     if (!(file instanceof TFile)) return null;
 
     const mtime = file.stat.mtime;
+    const generation = outlineMemo(state).generation;
     const cached = state.outlineParseCache.get(outlinePath);
     if (cached && cached.mtime === mtime) return cached.headings;
 
@@ -535,6 +544,8 @@ export async function parseOutlineFile(
     if (!headings || headings.length === 0) return null;
 
     const content = await app.vault.cachedRead(file);
+    if (generation !== outlineMemo(state).generation || file.stat.mtime !== mtime
+        || app.vault.getAbstractFileByPath(outlinePath) !== file) return null;
     const lines = content.split(/\r?\n/);
 
     // [Ф2a / Low-fix гигиена outline] Невидимые пробелы (EN-SPACE U+2002,
@@ -557,7 +568,7 @@ export async function parseOutlineFile(
                 level: h.level,
                 heading: normalizeOutlineSpacing(h.heading),
                 page: direct.page,
-                linktext: normalizeOutlineSpacing(direct.linktext.toLowerCase()),
+                linktext: normalizeOutlineSpacing(direct.linktext),
             });
             continue;
         }
@@ -575,7 +586,7 @@ export async function parseOutlineFile(
                     level: h.level,
                     heading: normalizeOutlineSpacing(h.heading),
                     page: sub.page,
-                    linktext: normalizeOutlineSpacing(sub.linktext.toLowerCase()),
+                    linktext: normalizeOutlineSpacing(sub.linktext),
                 });
                 found = true;
                 break;
@@ -608,27 +619,59 @@ export async function parseOutlineFile(
 // и index-miss ветка resolveOutlineChapterDirect зовут его с теми же
 // аргументами — без мемо самый дорогой путь (searchLibrary + N×cachedRead)
 // дублировался бы.
-const _outlineLibSearchMemo = new Map<string, { v: any; ts: number }>();
-function memoKey(pdfPath: string, page: number): string {
-    return `${pdfPath}::${page}`;
+// Memoization belongs to the index state/vault, not to a process-wide PDF path.
+// A generation invalidates both levels and prevents older in-flight reads from
+// repopulating either cache after a modify/delete event.
+interface OutlineMemo {
+    generation: number;
+    pages: Map<string, { v: OutlineMatch; ts: number }>;
+    candidates: Map<string, string[]>;
+    inflight: Map<string, Promise<string[]>>;
+}
+const outlineMemos = new WeakMap<OutlineIndexState, OutlineMemo>();
+function outlineMemo(state: OutlineIndexState): OutlineMemo {
+    let memo = outlineMemos.get(state);
+    if (!memo) {
+        memo = { generation: 0, pages: new Map(), candidates: new Map(), inflight: new Map() };
+        outlineMemos.set(state, memo);
+    }
+    return memo;
+}
+function memoKey(pdfPath: string, page: number): string { return `${pdfPath}::${page}`; }
+function invalidateOutlineCandidatesMemo(state: OutlineIndexState): void {
+    const memo = outlineMemo(state);
+    memo.generation++;
+    memo.pages.clear();
+    memo.candidates.clear();
+    memo.inflight.clear();
 }
 
-// ── [KS-1 / Спринт 1 §4 / P0-e] Кеш уровня A: pdfPath → outline-кандидаты ──
-// Проблема (концентрационный режим, широкий запрос × 100 книг): до 3000
-// постраничных outline-резолвов; мемо (pdfPath::page) на 16 ключей давал
-// ~0% попаданий (3000 уникальных пар), каждый мисс — внешний searchLibrary +
-// N×cachedRead → 15–150 с на запрос (B8: сам резолв 4,1 мкс/вызов — вся цена
-// в обвязке). Фикс: кандидаты outline-файлов резолвятся ОДИН РАЗ НА КНИГУ
-// (уровень A, бессрочно до vault-инвалидации), разбор оглавления — уровень B
-// (outlineParseCache, mtime — уже существует), постраничный резолв — уровень C
-// (resolveConcentrationChapter, pure). Ожидание: 3000 внешних вызовов → ≤100
-// (hit-rate ≥ 97%, приёмка §4-б); 15–150 с → ~0,5–5 с (эффект ~30×).
-const _outlineCandidatesByPdf = new Map<string, string[]>();
-const _outlineCandidatesInflight = new Map<string, Promise<string[]>>();
-
-/** [KS-1] Сброс уровня A — по vault-событию инвалидации outline-файлов. */
-function invalidateOutlineCandidatesMemo(): void {
-    _outlineCandidatesByPdf.clear();
+/** Resolve the heading's link in the context of its own outline, then compare
+ * the actual vault paths. Basename-only inputs cannot distinguish duplicate
+ * files unless Obsidian can resolve them, so use them only as a last resort. */
+function headingTargetsPdf(app: App, outlinePath: string, linktext: string | null, pdfPath: string): boolean {
+    if (!linktext || !pdfPath) return false;
+    const clean = (s: string) => s.replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0].split('#')[0].trim();
+    const link = clean(linktext), target = clean(pdfPath);
+    const normalize = (s: string) => normalizePdfPath(s.replace(/^\.\//, ''));
+    const resolver = app.metadataCache?.getFirstLinkpathDest;
+    const resolve = (s: string) => {
+        try { return typeof resolver === 'function' ? resolver.call(app.metadataCache, s, outlinePath) : null; }
+        catch { return null; }
+    };
+    const linkedFile = resolve(link);
+    let targetFile: any = null;
+    try { targetFile = app.vault.getAbstractFileByPath(target); } catch { /* unresolved */ }
+    // For a bare name both sides use Obsidian's same source-relative resolution.
+    if (!targetFile && !target.includes('/')) targetFile = resolve(target);
+    if (linkedFile?.path && targetFile?.path) return normalize(linkedFile.path) === normalize(targetFile.path);
+    if (linkedFile?.path && target.includes('/')) return normalize(linkedFile.path) === normalize(target);
+    if (target.includes('/')) {
+        if (normalize(link) === normalize(target)) return true;
+        const dir = outlinePath.includes('/') ? outlinePath.slice(0, outlinePath.lastIndexOf('/') + 1) : '';
+        return normalize(dir + link) === normalize(target);
+    }
+    return normalize(link.split('/').pop() ?? '') === normalize(target);
 }
 
 /**
@@ -644,21 +687,26 @@ async function findOutlineCandidatesForPdf(
     state: OutlineIndexState,
     pdfPath: string,
 ): Promise<string[]> {
-    const memoHit = _outlineCandidatesByPdf.get(pdfPath);
+    if (!api) return [];
+    const memo = outlineMemo(state);
+    const memoHit = memo.candidates.get(pdfPath);
     if (memoHit) return memoHit;
-    const inflight = _outlineCandidatesInflight.get(pdfPath);
+    const inflight = memo.inflight.get(pdfPath);
     if (inflight) return inflight;
-
+    const generation = memo.generation;
     const p = (async () => {
         const candidates = await findOutlineCandidatesForPdfInner(app, api, state, pdfPath);
-        _outlineCandidatesByPdf.set(pdfPath, candidates);
+        if (memo.generation !== generation) return findOutlineCandidatesForPdf(app, api, state, pdfPath);
+        // Empty results include temporary API/cache failure; do not turn an
+        // unknown result into a permanent negative for the rest of the session.
+        if (candidates.length) memo.candidates.set(pdfPath, candidates);
         return candidates;
     })();
-    _outlineCandidatesInflight.set(pdfPath, p);
+    memo.inflight.set(pdfPath, p);
     try {
         return await p;
     } finally {
-        _outlineCandidatesInflight.delete(pdfPath);
+        if (memo.inflight.get(pdfPath) === p) memo.inflight.delete(pdfPath);
     }
 }
 
@@ -800,17 +848,22 @@ export async function findOutlineViaLibrarySearch(
     pdfPath: string,
     page: number,
 ): Promise<OutlineMatch | null> {
-    // Мемо (TTL 30s, до 16 ключей): повторный вызов с теми же (pdfPath, page)
-    // получает результат из кеша вместо повтора searchLibrary+N×cachedRead.
+    if (!api) return null;
+    const memo = outlineMemo(state);
+    const generation = memo.generation;
     const k = memoKey(pdfPath, page);
-    const hit = _outlineLibSearchMemo.get(k);
-    if (hit && Date.now() - hit.ts < 30_000) return hit.v as OutlineMatch | null;
+    const hit = memo.pages.get(k);
+    if (hit && Date.now() - hit.ts < 30_000) return hit.v;
     const v = await findOutlineViaLibrarySearchInner(app, api, state, pdfPath, page);
-    if (_outlineLibSearchMemo.size >= 16) {
-        const first = _outlineLibSearchMemo.keys().next().value as string | undefined;
-        if (first !== undefined) _outlineLibSearchMemo.delete(first);
+    if (memo.generation !== generation) return findOutlineViaLibrarySearch(app, api, state, pdfPath, page);
+    // Null also covers errors, unavailable metadata and index readiness.
+    if (v) {
+        if (memo.pages.size >= 16) {
+            const first = memo.pages.keys().next().value;
+            if (first !== undefined) memo.pages.delete(first);
+        }
+        memo.pages.set(k, { v, ts: Date.now() });
     }
-    _outlineLibSearchMemo.set(k, { v, ts: Date.now() });
     return v;
 }
 
@@ -864,7 +917,7 @@ export async function resolveOutlineFromPaths(
         const file = app.vault.getAbstractFileByPath(outlinePath);
         const bookName = file instanceof TFile ? file.basename : outlinePath;
 
-        const withPages = headings.filter(h => h.page != null && h.linktext);
+        const withPages = headings.filter(h => h.page != null && headingTargetsPdf(app, outlinePath, h.linktext, pdfPath));
         if (withPages.length === 0) {
             // debug, не warn — это нормально для non-outline .md файлов
             DebugLogger.lib?.debug?.(`resolveOutlineChapterDirect: no headings with pdf wikilinks in "${outlinePath.split('/').pop()}" (total: ${headings.length})`);
@@ -904,18 +957,14 @@ export async function resolveOutlineFromPaths(
         // объемлющий уровень < L; нет и его — прежний ближайший-любой
         // (легаси-фолбэк для книг без секционной структуры, L == null).
         let matchIdx = resultIdx;
-        const bookLevel = computeChapterLevel(headings);
+        const bookLevel = computeChapterLevel(withPages);
         if (bookLevel != null) {
-            let chapterIdx = -1;
-            let enclosingIdx = -1;
+            // A more recent enclosing heading closes any previous L chapter.
+            // In its preamble do not reach back across that boundary.
             for (let i = withPages.length - 1; i >= 0; i--) {
                 if ((withPages[i].page as number) > page) continue;
-                if (withPages[i].level === bookLevel && chapterIdx < 0) chapterIdx = i;
-                if (withPages[i].level < bookLevel && enclosingIdx < 0) enclosingIdx = i;
-                if (chapterIdx >= 0) break; // L-заголовок найден — объемлющий не нужен
+                if (withPages[i].level <= bookLevel) { matchIdx = i; break; }
             }
-            if (chapterIdx >= 0) matchIdx = chapterIdx;
-            else if (enclosingIdx >= 0) matchIdx = enclosingIdx;
         }
 
         const match = withPages[matchIdx];
@@ -924,27 +973,25 @@ export async function resolveOutlineFromPaths(
         // Вычислить chapterTo: ближайший heading с level <= L ниже match
         let chapterTo: number | null = null;
         const fromPage = match.page!;
-        for (let j = headings.indexOf(match) + 1; j < headings.length; j++) {
-            if (headings[j].level > L) continue;
-            if (headings[j].page == null) continue;
+        for (let j = withPages.indexOf(match) + 1; j < withPages.length; j++) {
+            if (withPages[j].level > L) continue;
+            if (withPages[j].page == null) continue;
             // Heading на той же странице — пропускаем: иначе to = from - 1 < from
             // (невалидный диапазон).
-            if (headings[j].page === fromPage) continue;
+            if (withPages[j].page === fromPage) continue;
             // Wikilinks, указывающие назад, — пропускаем.
-            if (headings[j].page! < fromPage) continue;
+            if (withPages[j].page! < fromPage) continue;
             // chapterTo = страница следующего heading (включаем её): следующий
             // heading часто начинается в СЕРЕДИНЕ страницы — верхняя часть
             // страницы принадлежит текущей главе.
-            chapterTo = headings[j].page!;
+            chapterTo = withPages[j].page!;
             break;
         }
-        // Fallback при null/invalid: fromPage + 30. [TASK 16 / F6 — AUDIT M-2]
-        // Окно не выходит за последнюю известную страницу книги (раньше
-        // «from+30» мог выступать за конец книги — ложные окна map-rescue).
-        const lastKnownPage = withPages[withPages.length - 1].page as number;
-        if (chapterTo == null || chapterTo < fromPage) {
-            chapterTo = Math.max(fromPage, Math.min(fromPage + 30, lastKnownPage));
-        }
+        // The last heading is NOT the last page of the book. With no next
+        // heading, return only the observed interval through the requested
+        // page; do not fabricate a future end or claim a verified boundary.
+        const chapterEndKnown = chapterTo != null && chapterTo >= fromPage;
+        if (!chapterEndKnown) chapterTo = Math.max(fromPage, page);
 
         // Валидация диапазона: без неё бинарный поиск вернул бы «последнюю»
         // главу чужого outline (тот же PDF-линк, другой диапазон — например,
@@ -960,11 +1007,13 @@ export async function resolveOutlineFromPaths(
             continue;
         }
 
-        const result: OutlineMatch = {
-            outlinePath,
+        const result: OutlineMatch & { chapterEndKnown: boolean } = {
+            chapterEndKnown, outlinePath,
             bookName,
             heading: match.heading,
-            headingRaw: match.heading,
+            headingRaw: extractPdfWikilink(match.heading) ? match.heading
+                : `${match.heading} [[${match.linktext}#page=${match.page}]]`,
+            displayParentHeading: buildHeadingChain(headings, headings.indexOf(match))[0],
             chapterFrom: match.page!,
             chapterTo,
             headingPage: match.page!,
@@ -1252,10 +1301,11 @@ export async function resolveConcentrationChapterForPdfPage(
         // [Ф2a / Р4-2] L книги — на лету из outline-кеша (computeChapterLevel
         // pure, O(4·H); свежесть по mtime outline — см. отклонение от спеки
         // §2 в BodySearchCache-шапке v6).
-        const L = computeChapterLevel(headings);
+        const matchingHeadings = headings.filter(h => h.page != null && headingTargetsPdf(app, outlinePath, h.linktext, pdfPath));
+        const L = computeChapterLevel(matchingHeadings);
         if (L == null) continue; // без секционной структуры — псевдо-глава
 
-        const section = resolveConcentrationChapter(headings, page, L);
+        const section = resolveConcentrationChapter(matchingHeadings, page, L);
         if (!section) continue; // якорь до первого L-заголовка — псевдо-глава
 
         const file = app.vault.getAbstractFileByPath(outlinePath);
@@ -1265,7 +1315,8 @@ export async function resolveConcentrationChapterForPdfPage(
             outlinePath,
             bookName,
             heading: section.resolvedTopic, // заголовок записи (Р4-2)
-            headingRaw: section.resolvedTopic,
+            headingRaw: `[[${pdfPath}#page=${section.from}]] ${section.resolvedTopic}`,
+            displayParentHeading: buildHeadingChain(headings, headings.indexOf(matchingHeadings[section.resolvedHeadingIndex]))[0],
             chapterFrom: section.from,
             chapterTo: section.to,
             evidenceTo: section.evidenceTo,

@@ -30,6 +30,7 @@
 //  co-occurrence candidates; exact phrase verification remains a separate stage.
 // ============================================================================
 
+import { detectIntentConcepts } from '../concepts/IntentResolver';
 import { foldYo } from '../TextUtils';
 import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 import type { Concept } from '../concepts/ConceptBuilder';
@@ -81,6 +82,13 @@ export interface SearchPlan {
     phase1SearchTerms: string[];
 }
 
+/** Short tokens participate only when the dictionary explicitly marks an acronym. */
+export function isSearchableConceptTerm(concept: { abbreviations?: readonly string[] }, term: string): boolean {
+    const value = foldYo(String(term ?? '').trim().toLowerCase());
+    if (value.length >= 3) return true;
+    return value.length >= 2 && (concept.abbreviations ?? []).some(a => foldYo(a.trim().toLowerCase()) === value);
+}
+
 /** Stable semantic identity; plans do not depend on object identity. */
 export function searchConceptId(concept: Concept): string {
     return JSON.stringify([
@@ -91,7 +99,7 @@ export function searchConceptId(concept: Concept): string {
 }
 
 export function planMatchesConcepts(plan: SearchPlan, concepts: readonly Concept[]): boolean {
-    return plan.R.length === concepts.filter(c => c.terms.some(t => t.length >= 3)).length
+    return plan.R.length === concepts.filter(c => c.terms.some(t => isSearchableConceptTerm(c, t))).length
         && plan.R.every(p => concepts[p.idx] && p.id === searchConceptId(concepts[p.idx]));
 }
 
@@ -123,12 +131,18 @@ export function buildSearchPlan(
     const corpusPages = dfCorpus?.corpusPages ?? 0;
 
     // R = концепты с термами ≥ 3 символов (§10.2).
+    const hasSubject = concepts.some(c => (c.isMain === true || c.class === 'procedure')
+        && !SOFT_CLASSES.has(String(c.class)) && !detectIntentConcepts(c.source).length);
+    // An explicit main subject makes detected intent a ranking preference, not
+    // a second disease. Reuse the intent resolver, including dictionary-misclassified words.
+    const isIntent = (c: Concept) => c.isMain !== true &&
+        (c.class === 'subsubject' || c.isImplicit === true || detectIntentConcepts(c.source).length > 0);
     const R: PlannedConcept[] = [];
     for (let i = 0; i < concepts.length; i++) {
         const c = concepts[i];
-        if (!c.terms.some(t => t.length >= 3)) continue;
+        if (!c.terms.some(t => isSearchableConceptTerm(c, t))) continue;
         const { r, unindexed } = conceptR(c, dfCorpus);
-        const soft = SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD;
+        const soft = (hasSubject && isIntent(c)) || (SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD);
         R.push({ concept: c, id: searchConceptId(c), idx: i, r, unindexed, soft });
     }
 
@@ -186,8 +200,14 @@ export function buildSearchPlan(
 
     // A flat term list is an OR query. Additional concepts remain in R/R_hard
     // for verification; their aliases must not independently broaden retrieval.
-    const seed = driver ?? anchorHint ?? R[0] ?? null;
-    const terms = new Set((seed?.concept.terms ?? []).filter(t => t.length >= 3).map(t => t.toLowerCase()));
+    // Body/index verification may be rare-first, but a title provider must start
+    // from the topic. Otherwise adding an indexed modifier changes the entire
+    // retrieved pool (and loses chapters whose translation contains that modifier).
+    const topic = R.find(p => p.concept.isMain === true && !p.soft && p.concept.class !== 'species')
+        ?? R.find(p => p.concept.class === 'procedure' && !p.soft);
+    const seed = topic ?? driver ?? anchorHint ?? R[0] ?? null;
+    const terms = new Set((seed ? [seed.concept.source, ...seed.concept.terms, ...(seed.concept.synonyms ?? [])]
+        .filter(t => isSearchableConceptTerm(seed.concept, t)) : []).map(t => t.toLowerCase()));
 
     return {
         R,

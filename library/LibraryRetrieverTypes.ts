@@ -38,9 +38,23 @@ export interface ConceptLike {
 }
 
 export interface LibraryHit {
+    /** The text is the outline note itself, not a PDF translation. */
+    outlineNoteFallback?: boolean;
+    /** Real note section that supported this hit during validation. */
+    outlineEvidenceHeading?: string;
+    /** Heading ancestry was derived from this exact local Markdown section. */
+    markdownSectionVerified?: boolean;
+    /** Participants independently supported by this source in a comparison. */
+    comparisonParticipants?: string[];
+    proximityContext?: import('./SearchProximity').ProximityContext;
+    headingChain?: string[];
+    retrievalScore?: number;
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     noteName: string;
     filePath: string;
     heading: string;
+    /** Original chapter heading/link, preserved as a stable source identity. */
+    headingRaw?: string;
     text: string;
     source: 'pdf' | 'section';
     pdfName?: string;
@@ -56,6 +70,15 @@ export interface LibraryHit {
 }
 
 export interface LibraryBundle {
+    /** At least one body-search pass left part of its scope unchecked. */
+    searchIncomplete?: { reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete'; total: number; remaining: number };
+    /** The two original participants; the instruction is added only at formatting time. */
+    comparisonParticipants?: [string, string];
+    qualityDiagnostics?: {
+        requirements: import('./RetrievalQuality').SearchRequirement[];
+        rejected: Array<{ key: string; heading: string } & import('./RetrievalQuality').RetrievalQuality>;
+        distinctHits: number; switchable: number; target: number; relevance: 'unjudged';
+    };
     note: TFile | null;
     hits: LibraryHit[];
     source: 'library' | 'none';
@@ -74,6 +97,7 @@ export interface LibraryBundle {
         // [CUR-3] Новые статусы для ошибок навигации:
         | 'cursor-pdf-unavailable'     // плагин перевода не загружен
         | 'cursor-pdf-missing'          // PDF не найден в vault (rename/delete)
+        | 'cursor-translation-page-empty' // файл есть, текст страницы не извлечён
         | 'cursor-translation-missing'  // .translations.md отсутствует
         | 'start-of-chapter';           // [CUR-12] зарезервировано для будущего
     /**
@@ -117,6 +141,12 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    /** Candidate shelf is available but no source has been opened yet. */
+    shelfOnly?: boolean;
+    comparisonParticipants?: [string, string];
+    searchRequirements?: import('./RetrievalQuality').SearchRequirement[];
+    originalQuery?: string;
+    resolvedHitShelf?: boolean;
     /** [PHASE 5-В / Д4] Стабильный id сессии (переживает shallow-копии). */
     cursorId?: string;
     outlinePath: string;
@@ -306,6 +336,14 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    /** A fallback candidate shown only to fill a small shelf. */
+    isWeakAlternative?: boolean;
+    /** Candidate was not yet checked against the actual source. */
+    needsSourceCheck?: boolean;
+    markdownSectionVerified?: boolean;
+    /** Participants that this particular comparison source must support. */
+    comparisonParticipants?: string[];
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     chapterEvidence?: import('./ChapterSearch').ChapterEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
@@ -320,6 +358,8 @@ export interface ShelfEntry {
      * Empty array for flat outlines (no hierarchy).
      */
     headingChain?: string[];
+    /** Closest outline ancestor for display only; does not affect relevance. */
+    displayParentHeading?: string;
     score: number;
     pdfLinktext?: string;
     page?: number;
@@ -423,6 +463,12 @@ export interface ShelfEntry {
      * старых курсоров — версия не поднимается (опциональное поле).
      */
     isLinear?: boolean;
+    /** Body score before lane scaling; comparable across background batches. */
+    bodyRawScore?: number;
+    /** Class/domain tag multiplier applied to this body result. */
+    thematicBoost?: number;
+    /** Configured priority-tag multiplier applied to a body result. */
+    priorityTagBoost?: number;
     /**
      * [HOTFIX-11] Глава подгружена ФОНОВЫМ расширенным пассом (после старта
      * ответа). true только у записей, добавленных через deferred-подгрузку;
@@ -503,15 +549,21 @@ export interface AltSource {
 }
 
 export interface LibraryGatherOptions {
+    /** Maximum time to wait for one external outline search; default 30 seconds. */
+    providerTimeoutMs?: number;
     /** Abort the current request; cancellation rejects with AbortError. */
     signal?: AbortSignal;
     /** Calls in the same channel supersede each other. Independent callers use different keys. */
     cancellationKey?: string;
     /** @internal Shared lifecycle propagated to round/helper calls. */
     execution?: import('./SearchExecution').SearchExecution;
+    /** @internal True only while the parent queue actually runs in background. */
+    backgroundParentPass?: boolean;
     maxHits?: number;
     resolvePdf?: boolean;
     extraTerms?: string[];
+    /** Validated, query-local alias hypotheses for uncovered requirements. */
+    rescueAliases?: Record<string, string[]>;
     anchorFile?: TFile | null;
     wBook?: number;
     forceBook?: string;
@@ -668,6 +720,10 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    indexPageHints?: { translationPath: string; from: number; to: number; pages: number[] };
+    resolvedPageProof?: { pdfPath: string; translationPath: string; page: number; text: string; current: () => boolean };
+    headingChain?: string[];
+    retrievalQuality?: import('./RetrievalQuality').RetrievalQuality;
     originalBodyEvidence?: import('./OriginalBodyEvidence').OriginalBodyEvidence;
     queryEvidence?: import('./SearchEvidence').QueryEvidence;
     filePath: string;
@@ -761,8 +817,12 @@ export interface OutlineMatch {
     bookName: string;
     heading: string;
     headingRaw: string;
+    /** Closest enclosing outline heading, used only by the shelf tooltip. */
+    displayParentHeading?: string;
     chapterFrom: number;
     chapterTo: number;
+    /** False means chapterTo is only the latest observed page, not a proven end. */
+    chapterEndKnown?: boolean;
     /** Стартовая страница heading-ссылки (для выбора ближайшего при нескольких) */
     headingPage: number;
 }

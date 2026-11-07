@@ -139,10 +139,9 @@ export interface SearchEngineSettings {
      * ПОЛНЫЕ концепты (словарные алиасы/синонимы/класс/домен) и прогоняет их
      * через ПОЛНЫЙ цикл поиска (searchByTerms → evidence/headingBoost →
      * diversity/concentration/orderBonus → thematic-бусты → coverageFilter),
-     * затем фильтрует по СОЧЕТАНИЮ: N=1 → родитель найден; N=2 → ОБА; N≥3 →
-     * ≥2 разных родителей в заголовке или цепочке заголовков (словарь или
-     * headingchain). Пример: «карцинома гепатоидной железы» → концепты
-     * [опухоль, гепатоидная железа] → главы с сочетанием обоих.
+     * затем проверяет сочетание родителей в заголовках и тексте главы:
+     * единственный родитель, два разных, один anatomy или многословный ключ.
+     * Допуск также требует подтверждения исходного запроса в тексте.
      *
      * OFF: прежняя семантика executeChapterExplosion (заголовочный скан с
      * собственной формулой 50+30p+15b) — канал отката дословно.
@@ -265,14 +264,9 @@ export interface SearchEngineSettings {
 
     // ── [ВОЛНА 7] Solo-исключение многословных родителей (раунд родителей) ──
 
-    /** [ВОЛНА 7] Тумблер solo-исключения фильтра сочетания раунда родителей
-     * (V.4: дефолт OFF — канал отката; паттерн rescueEnabled волны 6).
-     * ВКЛ: кандидат с ЕДИНСТВЕННЫМ сматченным родителем, чей КЛЮЧ состоит
-     * из >=2 слов, проходит при исходном концепте этого родителя «внутри
-     * главы» (heading/chain или тело окна глава±1 по BodySearchCache;
-     * fail-closed; кап 3 на раунд). Действует только при
-     * parentsAsConcepts=ON. ВЫКЛ: фильтр сочетания байт-в-байт прежний
-     * («N=2 → ОБА»). */
+    /** Устаревший ключ настроек: сохранён для совместимости с data.json.
+     * Допуск одного многословного родителя является общим правилом и не
+     * зависит от этого значения; исходные концепты проверяются всегда. */
     multiWordParentSoloPass: boolean;
 
     // ── [ВОЛНА 18 / RELATIONS] Отношения запроса ──
@@ -646,7 +640,7 @@ export function normalizeSearchEngineSettings(raw: unknown): SearchEngineSetting
     // оригинальным концептам) — владельцу не нужно переключать тумблер заново.
     // Не-boolean и false — alias не срабатывает (дефолт OFF); unknown-ключ
     // по-прежнему не копируется в результат (контракт normalize).
-    if (input.deferredExplosionRound2 === true) {
+    if (typeof input.deferredDomainRound2 !== 'boolean' && input.deferredExplosionRound2 === true) {
         result.deferredDomainRound2 = true;
     }
 
@@ -678,6 +672,16 @@ export function normalizeSearchEngineSettings(raw: unknown): SearchEngineSetting
     // сохранён — не-строка/иная строка не копируется).
     if (input.bodyReferencesPolicy === 'exclude' || input.bodyReferencesPolicy === 'badge') {
         result.bodyReferencesPolicy = input.bodyReferencesPolicy;
+    }
+    if (input.bodyLinearWarmup === 'off' || input.bodyLinearWarmup === 'idle') {
+        result.bodyLinearWarmup = input.bodyLinearWarmup;
+    }
+    if (input.inChapterClassWeights && typeof input.inChapterClassWeights === 'object'
+        && !Array.isArray(input.inChapterClassWeights)) {
+        const entries = Object.entries(input.inChapterClassWeights as Record<string, unknown>)
+            .filter(([key, value]) => /^[a-z][a-z0-9_]*$/i.test(key)
+                && typeof value === 'number' && Number.isFinite(value) && value >= 0);
+        if (entries.length) result.inChapterClassWeights = Object.fromEntries(entries) as Record<string, number>;
     }
 
     return result;

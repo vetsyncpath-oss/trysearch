@@ -1,4 +1,5 @@
 import { searchAliasCount } from '../TextUtils';
+import { resultKey } from './ResultIdentity';
 // ============================================================================
 //  LibraryScoring.ts — [STAGE 2.4 OVERHAULED]
 //
@@ -325,7 +326,7 @@ export function readTags(app: App, file: TFile): string[] {
         else if (typeof raw === 'string') tags.push(raw);
     }
     for (const t of (cache.tags || [])) tags.push(t.tag.replace(/^#/, ''));
-    return [...new Set(tags.map(t => t.toLowerCase()))];
+    return [...new Set(tags.map(t => t.trim().replace(/^#/, '').toLowerCase()).filter(Boolean))];
 }
 
 /**
@@ -1237,7 +1238,10 @@ export function computeSpeciesMismatchPenalty(
     if (querySpecies.size === 0) return neutral;
 
     // Уровень 1 — заголовок главы (прежняя семантика HOTFIX 5.1).
-    const headingSpecies = extractSpeciesMentioned(headingText ?? '');
+    // A PDF filename inside a wikilink is not chapter text. In particular,
+    // the `pdf-` prefix can also hide the first species from word-boundary
+    // matching and turn a canine-and-feline book into a false cat-only hit.
+    const headingSpecies = extractSpeciesMentioned(stripPdfWikilinks(headingText ?? ''));
     if (headingSpecies.size >= 2) return { ...neutral, headingSpecies: [...headingSpecies] };
     if (headingSpecies.size === 1) {
         for (const s of headingSpecies) {
@@ -1762,12 +1766,12 @@ export function resolveExtendedPassTrigger(o: {
  */
 export function filterNewShelfEntries(
     existingKeys: ReadonlySet<string>,
-    incoming: ReadonlyArray<{ outlinePath: string; heading: string }>,
+    incoming: ReadonlyArray<{ outlinePath: string; heading: string; headingRaw?: string }>,
 ): number[] {
     const seen = new Set<string>();
     const out: number[] = [];
     for (let i = 0; i < incoming.length; i++) {
-        const key = `${incoming[i].outlinePath}::${incoming[i].heading.toLowerCase()}`;
+        const key = shelfEntryKey(incoming[i]);
         if (existingKeys.has(key) || seen.has(key)) continue;
         seen.add(key);
         out.push(i);
@@ -1776,8 +1780,8 @@ export function filterNewShelfEntries(
 }
 
 /** [HOTFIX-11] Ключ дедупа полки (outlinePath + lowercase heading). */
-export function shelfEntryKey(entry: { outlinePath: string; heading: string }): string {
-    return `${entry.outlinePath}::${entry.heading.toLowerCase()}`;
+export function shelfEntryKey(entry: { outlinePath: string; heading: string; headingRaw?: string }): string {
+    return resultKey(entry.outlinePath, entry.heading, entry.headingRaw);
 }
 
 /**
@@ -1801,14 +1805,14 @@ export function shelfEntryKey(entry: { outlinePath: string; heading: string }): 
  * клонируются (перенос mapRescuePages мутирует выжившего — тот же паттерн,
  * что у mergeExtendedCandidates).
  */
-export function dedupCandidatesByShelfKey<T extends { filePath: string; heading: string; score: number }>(
+export function dedupCandidatesByShelfKey<T extends { filePath: string; heading: string; headingRaw?: string; score: number }>(
     candidates: readonly T[],
 ): T[] {
     if (!candidates || candidates.length <= 1) return [...(candidates as T[])];
     const out: T[] = [];
     const keyToIndex = new Map<string, number>();
     for (const c of candidates) {
-        const key = `${c.filePath}::${String(c.heading ?? '').toLowerCase()}`;
+        const key = resultKey(c.filePath, String(c.heading ?? ''), c.headingRaw);
         const idx = keyToIndex.get(key);
         if (idx === undefined) {
             keyToIndex.set(key, out.length);

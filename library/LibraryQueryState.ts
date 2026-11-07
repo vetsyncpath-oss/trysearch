@@ -36,6 +36,19 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import type { SearchExecution } from './SearchExecution';
 
 export interface QueryState {
+    /** Per-request linear page results. Shared with rescue, never shared across requests. */
+    bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
+    /** Supplemental linear search, continued after a verified foreground hit. */
+    deferredBodySearch?: () => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
+    bodyLinearDeferred?: boolean;
+    /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
+    forceBook?: string;
+    searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
+    maxDeliveredHits?: number;
+    rescueAliases?: Record<string, string[]>;
+    supplementalBundle?: import('./LibraryRetrieverTypes').LibraryBundle;
+    /** Already ranked sources for cheap shelf refill; never added to answer text. */
+    shelfCandidates?: import('./LibraryRetrieverTypes').Candidate[];
     /** Shared original/parent/deferred lifecycle; omitted by legacy direct callers. */
     execution?: SearchExecution;
     /** [Ф1 / V.6] Снапшот searchEngine на старте запроса. */
@@ -109,6 +122,7 @@ export interface QueryState {
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
         resume: () => Promise<Candidate[] | null>;
+        getIncomplete?: () => import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
         concepts: Concept[];
         opts: LibraryGatherOptions;
         scoreTokens: string[];
@@ -131,5 +145,7 @@ export interface DeferredPassCtx {
     opts: LibraryGatherOptions;
     scoreTokens: string[];
     minHits: number;
+    /** Optional diversity target for background expansion, independent of shelf size. */
+    minSources?: number;
     qs: QueryState;
 }

@@ -101,6 +101,8 @@ export interface ConcentrationChapter {
     resolvedTopic: string;
     /** Уровень пилюли, давшей resolvedTopic (диагностика). */
     resolvedLevel: number;
+    /** Identity in the original heading list, including repeated titles. */
+    resolvedHeadingIndex: number;
 }
 
 // ============================================================================
@@ -248,23 +250,13 @@ export function resolveConcentrationChapter(
         .sort((a, b) => (a.page as number) - (b.page as number));
     if (withPages.length === 0) return null;
 
-    // L-секция: последний заголовок уровня ровно L до якоря.
+    // The closest heading at level <= L owns the anchor. A new enclosing
+    // section closes the previous chapter, including its own preamble.
     let sectionIdx = -1;
     for (let i = withPages.length - 1; i >= 0; i--) {
         const h = withPages[i];
         if ((h.page as number) > anchorPage) continue;
-        if (h.level === lvl) { sectionIdx = i; break; }
-    }
-    // Деградация: до якоря нет L-заголовка — объемлющий более крупный
-    // (уровень < L). Осознанное расширение буквы спеки («объемлющая пилюля
-    // уровня L» недостижима, если L-заголовков до якоря нет вовсе) — закрывает
-    // преамбулы частей; chapterFrom/To честно объемлют якорь.
-    if (sectionIdx < 0) {
-        for (let i = withPages.length - 1; i >= 0; i--) {
-            const h = withPages[i];
-            if ((h.page as number) > anchorPage) continue;
-            if (h.level < lvl) { sectionIdx = i; break; }
-        }
+        if (h.level <= lvl) { sectionIdx = i; break; }
     }
     if (sectionIdx < 0) return null; // псевдо-глава (§4-4)
 
@@ -286,9 +278,10 @@ export function resolveConcentrationChapter(
         break;
     }
     const evidenceTo = to == null ? undefined : to - 1;
-    const lastKnownPage = withPages[withPages.length - 1].page as number;
-    if (to == null || to < from) to = Math.max(from, Math.min(from + 30, lastKnownPage));
-    if (to < anchorPage) to = anchorPage; // якорь всегда внутри (страховка)
+    // No next heading means the actual end is unknown. Restrict the visible
+    // interval to the observed anchor; evidenceTo remains undefined.
+    if (to == null || to < from) to = Math.max(from, anchorPage);
+    if (to < anchorPage) return null;
 
     const chapterTitle = String(section.heading ?? '').trim() || `Стр. ${from}`;
 
@@ -297,6 +290,7 @@ export function resolveConcentrationChapter(
     for (let i = withPages.length - 1; i >= 0; i--) {
         const h = withPages[i];
         if ((h.page as number) > anchorPage) continue;
+        if (i < sectionIdx) break;
         if (h.level >= lvl && h.level <= lvl + 2) { resolvedIdx = i; break; }
     }
     // Пилюль окна нет (fallback-секция крупнее) — заголовок секции.
@@ -310,5 +304,6 @@ export function resolveConcentrationChapter(
         chapterTitle,
         resolvedTopic,
         resolvedLevel: resolved.level,
+        resolvedHeadingIndex: headings.indexOf(resolved),
     };
 }

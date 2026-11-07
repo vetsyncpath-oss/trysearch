@@ -82,15 +82,29 @@ export class LibraryChapterSummary {
         const maxTotalChars = opts.maxTotalChars ?? 200000;
         const contentCache = new Map<string, string>();
 
-        if (!this.host.ensurePdfHelper()) return bundle;
-
         let totalChars = 0;
         const shelf = cursor.shelf.map(s => ({ ...s }));
+        const pdfReady = this.host.ensurePdfHelper();
+        const appendNote = async (entry: ShelfEntry, link: { linktext: string; page: number; raw: string } | null) => {
+            const remaining = Math.max(0, maxTotalChars - totalChars);
+            if (!remaining) return;
+            const before = bundle.hits.length;
+            await this.host.bodyContour.appendOutlineNoteFallback(bundle, entry, link, Math.min(maxCharsPerPage, remaining));
+            for (const hit of bundle.hits.slice(before)) {
+                hit.text = hit.text.slice(0, Math.max(0, maxTotalChars - totalChars));
+                totalChars += hit.text.length;
+            }
+        };
 
         for (const idx of indices) {
             if (idx < 0 || idx >= shelf.length) continue;
             const entry = shelf[idx];
             if (totalChars >= maxTotalChars) break;
+
+            if (!pdfReady) {
+                await appendNote(entry, null);
+                continue;
+            }
 
             // [ВОЛНА 12 / COMPARE-BODY] Запись body-канала (transFilePath — поле
             // волны 11): глава по СОБСТВЕННЫМ данным записи. Прежний путь выводил
@@ -99,9 +113,14 @@ export class LibraryChapterSummary {
             // матчатся, priority 4 (linktext) ведёт в ПЕРВУЮ главу PDF. Отказ —
             // per-entry outline-note fallback (A-2/A-3/A-4), цикл продолжается.
             if (entry.transFilePath) {
+                const before = bundle.hits.length;
                 const res = await this.gatherBodyChapterForCompare(
-                    bundle, entry, { totalChars, maxCharsPerPage, maxTotalChars },
+                    bundle, entry, { totalChars, maxCharsPerPage: Math.min(maxCharsPerPage, maxTotalChars - totalChars), maxTotalChars },
                 );
+                for (const hit of bundle.hits.slice(before)) {
+                    hit.text = hit.text.slice(0, Math.max(0, maxTotalChars - totalChars));
+                    totalChars += hit.text.length;
+                }
                 if (res) {
                     if (res.hit) {
                         bundle.hits.push(res.hit);
@@ -125,7 +144,11 @@ export class LibraryChapterSummary {
                     entry.rawCite = link.raw;
                 }
             }
-            if (!link) continue;
+            if (!link) {
+                entry.hasTranslation = false;
+                await appendNote(entry, null);
+                continue;
+            }
 
             // resolvePdfFile (4 стратегии) вместо getFirstLinkpathDest:
             // basename-овые pdfLinktext («Book.pdf» без пути) не резолвятся
@@ -135,14 +158,14 @@ export class LibraryChapterSummary {
             if (!(pdfFile instanceof TFile)) {
                 // PDF не найден — outline-note fallback.
                 entry.hasTranslation = false;
-                await this.host.bodyContour.appendOutlineNoteFallback(bundle, entry, link, maxCharsPerPage);
+                await appendNote(entry, link);
                 continue;
             }
             const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
             if (!transFile) {
                 // Нет transFile — outline-note fallback.
                 entry.hasTranslation = false;
-                await this.host.bodyContour.appendOutlineNoteFallback(bundle, entry, link, maxCharsPerPage);
+                await appendNote(entry, link);
                 continue;
             }
             entry.hasTranslation = true;
@@ -170,14 +193,14 @@ export class LibraryChapterSummary {
             entry.pageTo = to;
             entry.pageCount = chapterPages.length;
 
-            if (chapterPages.length === 0) continue;
+            if (chapterPages.length === 0) { await appendNote(entry, link); continue; }
 
             // heading проходит через headingForExtraction: fake-заголовки
             // «Body match (стр. N)» отбрасываются (→ undefined).
             const pageTextMap = await this.host.pdfHelper.getTranslationForPages(
                 transFile, chapterPages, pdfFile, this.host.headingForExtraction(entry.heading),
             );
-            if (pageTextMap.size === 0) continue;
+            if (pageTextMap.size === 0) { await appendNote(entry, link); continue; }
 
             const parts: string[] = [];
             let chapterChars = 0;
@@ -189,7 +212,7 @@ export class LibraryChapterSummary {
                 chapterChars += clipped.length;
                 if (totalChars + chapterChars > maxTotalChars) break;
             }
-            if (parts.length === 0) continue;
+            if (parts.length === 0) { await appendNote(entry, link); continue; }
 
             const chapterText = parts.join('\n\n');
             if (totalChars + chapterText.length > maxTotalChars) {
@@ -214,6 +237,16 @@ export class LibraryChapterSummary {
             totalChars += chapterText.length;
         }
 
+        // A manually selected weak candidate may be read for comparison,
+        // but its mere presence on the shelf does not verify its relevance.
+        for (const hit of bundle.hits) {
+            const entry = shelf.find(e => e.outlinePath === hit.filePath && e.heading === hit.heading);
+            if (entry?.isWeakAlternative) hit.retrievalQuality = {
+                status: 'unverified', matched: [], weak: [],
+                missing: cursor.searchRequirements?.map(r => r.source) ?? [],
+                topicAligned: false, reason: 'candidate-not-verified', evidence: '',
+            };
+        }
         if (bundle.hits.length > 0) bundle.source = 'library';
         bundle.cursor = { ...cursor, shelf };
         return bundle;
@@ -233,9 +266,8 @@ export class LibraryChapterSummary {
      * порог remaining < 500 — без хита со stop=true.
      *
      * Отказы (A-2 transFile не найден / A-3 ошибка чтения / A-4 все страницы
-     * пусты) — per-entry: appendOutlineNoteFallback для ЭТОЙ записи (хит
-     * fallback-а бюджет не двигает — паритет с ветками PDF/transFile
-     * ниже по циклу), возврат null, compare продолжается.
+     * пусты) — per-entry: appendOutlineNoteFallback для ЭТОЙ записи,
+     * возврат null; вызывающий учитывает добавленный текст в общем бюджете.
      */
     private async gatherBodyChapterForCompare(
         bundle: LibraryBundle,
@@ -389,6 +421,16 @@ export class LibraryChapterSummary {
         const effectiveCursor: LibraryCursor = recomputed
             ? { ...cursor, ...recomputed }
             : cursor;
+        const fallbackToNote = async (): Promise<LibraryBundle> => {
+            const entry = effectiveCursor.shelf?.[effectiveCursor.currentIndex] ?? {
+                outlinePath: effectiveCursor.outlinePath, bookName: effectiveCursor.bookName,
+                heading: effectiveCursor.heading, score: 0,
+            };
+            const maxChars = Math.min(opts.pageMaxChars ?? 50000, opts.maxChapterChars ?? 200000);
+            await this.host.bodyContour.appendOutlineNoteFallback(bundle, entry, null, maxChars);
+            if (bundle.hits.length) bundle.cursor = { ...effectiveCursor, rawCite: `[[${entry.outlinePath}]]` };
+            return bundle;
+        };
         if (recomputed) {
             debug.info('gatherChapterSummary: recomputed chapter range', {
                 oldPages: cursor.availablePages.length,
@@ -406,12 +448,12 @@ export class LibraryChapterSummary {
         const resolveResult = await this.summaryResolveResources(
             effectiveCursor, opts, recomputed === null,
         );
-        if (!resolveResult) return bundle;
+        if (!resolveResult) return fallbackToNote();
         const { pdfFile, transFile, pages } = resolveResult;
 
         // Подшаг 2: загрузка текстов (первая/последняя — с semantic, средние — без).
         const pageTextMap = await this.summaryLoadPages(effectiveCursor, pages, transFile, pdfFile);
-        if (pageTextMap.size === 0) return bundle;
+        if (pageTextMap.size === 0) return fallbackToNote();
 
         // Заполнить кеш текста глав (populateChapterCache): последующие
         // курсорные операции не перечитывают translation-файл для тех же
@@ -682,6 +724,12 @@ export class LibraryChapterSummary {
 
 
     asGroundingText(bundle: LibraryBundle, maxChars = this.host.DEFAULT_MAX_CHARS): string {
+        if (bundle?.cursor?.shelfOnly && !bundle.hits.length && bundle.cursor.shelf.length) {
+            const message = '[Подтверждённый фрагмент для ответа не загружен. На полке доступны кандидаты для ручной проверки.]';
+            const limit = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : message.length;
+            (bundle as any).__groundingTruncated = message.length > limit;
+            return message.slice(0, limit);
+        }
         if (!bundle || bundle.source === 'none' || bundle.hits.length === 0) return '';
 
         // [FIX P1-4 / OVERHAUL] Лимит — ДЕЙСТВИТЕЛЬНО жёсткий, для ВСЕХ бандлов.
@@ -699,15 +747,28 @@ export class LibraryChapterSummary {
 
         const parts: string[] = [];
         if (bundle.note) parts.push(`[Тема: «${bundle.note.basename}» — главы из литературы]`);
+        if (bundle.searchIncomplete) {
+            parts.push(bundle.searchIncomplete.reason === 'provider-timeout'
+                ? '[Поиск по оглавлениям не ответил вовремя; найденные источники могут быть неполными.]'
+                : bundle.searchIncomplete.reason === 'provider-error'
+                ? '[Поиск по оглавлениям завершился с ошибкой; найденные источники могут быть неполными.]'
+                : bundle.searchIncomplete.reason === 'parent-incomplete'
+                ? '[Часть глав, найденных через родительские понятия, не удалось полностью проверить; отсутствие других результатов не подтверждено.]'
+                : '[При поиске по переводам проверены не все доступные файлы; отсутствие других результатов не подтверждено.]');
+        }
+        if (bundle.comparisonParticipants?.length === 2) {
+            const [a, b] = bundle.comparisonParticipants;
+            parts.push(bundle.additionalNotFound
+                ? `[Запрос сравнивает «${a}» и «${b}»; один из участников не подтверждён найденными источниками.]`
+                : `[Запрос сравнивает «${a}» и «${b}» — используйте оба приведённых источника для сравнения.]`);
+        }
 
         for (const h of bundle.hits) {
-            // Унифицированный citation: для pdf-хитов — формат
-            // makeCiteWithAlias («[[pdf-basename#page=N|стр. N]]», тот же, что
-            // LLM видит в «Источниках для цитирования»); для section-хитов —
-            // note-name.
+            // Cite the source actually read: a Markdown note must not be
+            // attributed to the PDF whose translation was unavailable.
             const cite = h.source === 'pdf' && h.pdfName
                 ? this.host.makeCiteWithAlias(h.pdfName, h.pdfPage ?? 0)
-                : this.host.noteName(h.filePath);
+                : h.rawCite || `[[${h.filePath}]]`;
             const tableTag = h.text && h.text.includes('[Строка ') ? ' (таблица)' : '';
             // Очистить heading от wikilink: в wikilink «p.767» — номер страницы
             // КНИГИ, а в cite/тексте «стр. 799» — PDF-страница; LLM видел оба
@@ -720,7 +781,19 @@ export class LibraryChapterSummary {
             // Формат строки: «▸ Heading — [[cite]]:» — cite уже содержит
             // «стр. N», номер страницы не дублируется; tableTag — суффикс
             // heading'а.
-            parts.push(`▸ ${cleanHeading}${tableTag} — ${cite}:\n${h.text}`);
+            const q = h.retrievalQuality;
+            const partial = q?.reason === 'species-conflict' ? 'Слабый источник: указан другой вид; не используйте его как подтверждение запроса.\n'
+                : q?.reason === 'opposite-direction' ? 'Слабый источник: направление показателя противоречит запросу.\n'
+                : q?.status === 'partial' ? `Частично соответствующий источник. Не подтверждены условия: ${q.missing.join(', ')}.\n`
+                : q?.status === 'incidental' ? 'Слабый источник: тема упомянута косвенно, её соответствие не подтверждено.\n'
+                : q?.status === 'unverified' ? 'Слабый источник: соответствие запросу не подтверждено; проверьте содержание самостоятельно.\n' : '';
+            const missingAspects = h.retrievalQuality?.aspectMissing ?? [];
+            const aspects = missingAspects.length
+                ? `Запрошенные аспекты не подтверждены в проверенном фрагменте: ${missingAspects.join(', ')}.\n` : '';
+            const noteContext = h.outlineNoteFallback
+                ? `[Заметка без перевода PDF — используется содержимое outline-заметки. Разделы заметки могут описывать разные темы${h.outlineEvidenceHeading ? `; подтверждённый раздел: «${h.outlineEvidenceHeading}»` : ''}.]\n`
+                : '';
+            parts.push(`${partial}${aspects}▸ ${cleanHeading}${tableTag} — ${cite}:\n${noteContext}${h.text}`);
         }
 
         // Cross-book references: другие книги полки (не текущая) с match по
@@ -746,6 +819,7 @@ export class LibraryChapterSummary {
 
         if (bundle.cursor) {
             const c = bundle.cursor;
+            const noteOnly = bundle.hits.every(h => h.outlineNoteFallback === true);
             const idx = c.availablePages.indexOf(c.currentPage);
             const remainingInChapter = idx >= 0 ? c.availablePages.length - idx - 1 : 0;
             // Safeguard первой страницы: overlay не выровнен с границами глав —
@@ -753,7 +827,7 @@ export class LibraryChapterSummary {
             // может принять его за контекст главы и цитировать нерелевантный
             // материал. Только при currentPage === chapterFrom; средние/
             // последние страницы не помечаются.
-            if (c.currentPage === c.chapterFrom) {
+            if (!noteOnly && c.currentPage === c.chapterFrom) {
                 parts.push(
                     '[Внимание: первая страница главы может содержать хвост предыдущей главы. ' +
                     'Игнорируй контент не относящийся к теме запроса.]'
@@ -764,7 +838,9 @@ export class LibraryChapterSummary {
                 .replace(/\[\[[^\]]*\]\]/g, '')
                 .replace(/\s+/g, ' ')
                 .trim();
-            if (c.kind === 'article') {
+            if (noteOnly) {
+                parts.push(`[Источник: outline-заметка «${c.outlinePath}». Доступно глав-кандидатов: ${c.shelf.length}.]`);
+            } else if (c.kind === 'article') {
                 const chunkInfo = c.articleChunkIndex !== undefined
                     ? ` (часть ${c.articleChunkIndex + 1})` : '';
                 parts.push(

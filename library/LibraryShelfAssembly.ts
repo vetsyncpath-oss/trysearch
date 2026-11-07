@@ -1,3 +1,4 @@
+import { assessRetrieval, evidenceHeading, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle, compareEvidencePriority } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -27,7 +28,8 @@ import { findTranslationPluginFast } from '../PluginDiscovery';
 import { DebugLogger } from '../DebugLogger';
 import { extractPdfWikilink } from '../TextUtils';
 import type { LibraryHit, LibraryBundle, ShelfEntry, LibraryGatherOptions, Candidate, ChapterRange, NextChapterCheckResult } from './LibraryRetrieverTypes';
-import { candidateOrderComparator } from './LibraryScoring';
+import type { Concept } from '../concepts/ConceptBuilder';
+import { candidateOrderComparator, extractSpeciesMentioned } from './LibraryScoring';
 
 import { resolveChapterRelevantPages as resolveChapterRelevantPagesHelper, chapterPageRange as chapterPageRangeHelper, checkNextChapterStart as checkNextChapterStartHelper } from './LibraryPdfResolution';
 import type { QueryState } from './LibraryQueryState';
@@ -45,47 +47,24 @@ export class LibraryShelfAssembly {
         maxHits: number,
         qs: QueryState, // состояние запроса (preferKind, настройки)
     ): { selected: Candidate[]; unselected: Candidate[] } {
-        const byBook = new Map<string, Candidate[]>();
-        for (const c of candidates) {
-            if (opts.forceBook && c.filePath !== opts.forceBook) continue;
-            const key = c.filePath;
-            if (!byBook.has(key)) byBook.set(key, []);
-            byBook.get(key)!.push(c);
+        const ordered = candidates.filter(c => !opts.forceBook || c.filePath === opts.forceBook)
+            .slice().sort((a, b) => compareEvidencePriority(a, b)
+                || candidateOrderComparator(a, b));
+        const selected: Candidate[] = [], seen = new Set<string>();
+        const perBook = new Map<string, number>();
+        // Prefer source diversity, but retain distinct relevant chapters of the
+        // same book when other books do not provide enough useful alternatives.
+        for (const limit of [2, maxHits]) for (const c of ordered) {
+            if (selected.length >= maxHits) break;
+            const key = resultKey(c.filePath, c.heading, c.headingRaw);
+            if (seen.has(key) || (perBook.get(c.filePath) ?? 0) >= limit) continue;
+            seen.add(key); selected.push(c); perBook.set(c.filePath, (perBook.get(c.filePath) ?? 0) + 1);
         }
-
-        const topPerBook: Candidate[] = [];
-        for (const [, group] of byBook) {
-            // Канонический компаратор с тай-брейками (score → matchedConceptCount
-            // → алфавит) — детерминированный порядок внутри группы.
-            group.sort(candidateOrderComparator);
-            topPerBook.push(group[0]);
-        }
-        topPerBook.sort(candidateOrderComparator);
-        // Порядок пулов к ИИ: главы книг первыми (default), затем article-pool;
-        // kind-intent «статья» (qs.preferKind, считается при разборе запроса)
-        // разворачивает. Stable partition — порядок внутри пулов (по score)
-        // сохранён. Флаг kindDispatchOrder OFF → без перестановки.
-        if (qs.se.kindDispatchOrder === true) {
-            const preferArticle = qs.preferKind === 'article';
-            const hasMixed = topPerBook.some(c => c.kind === 'article') && topPerBook.some(c => c.kind !== 'article');
-            if (hasMixed) {
-                const books = topPerBook.filter(c => c.kind !== 'article');
-                const articles = topPerBook.filter(c => c.kind === 'article');
-                const reordered = preferArticle ? [...articles, ...books] : [...books, ...articles];
-                for (let i = 0; i < topPerBook.length; i++) topPerBook[i] = reordered[i];
-                DebugLogger.lib?.info?.('[Ф6] book-first: порядок пулов к ИИ', {
-                    books: books.length, articles: articles.length,
-                    order: preferArticle ? 'article-first (intent)' : 'book-first (default)',
-                });
-            }
-        }
-
-        const selected = topPerBook.slice(0, maxHits);
-        const unselected = topPerBook.slice(maxHits);
-
+        const unselected = ordered.filter(c => !seen.has(resultKey(c.filePath, c.heading, c.headingRaw)));
         DebugLogger.lib.debug('phase 2 done', {
-            booksCount: byBook.size, selectedCount: selected.length,
-            selected: selected.map(c => ({ book: c.noteName, heading: c.heading.slice(0, 50), score: c.score.toFixed(2) })),
+            selectedCount: selected.length,
+            selected: selected.map(c => ({ book: c.noteName, heading: c.heading, score: c.score,
+                retrievalQuality: c.retrievalQuality })),
         });
 
         return { selected, unselected };
@@ -103,13 +82,32 @@ export class LibraryShelfAssembly {
         resolvePdf: boolean,
         scoreTokens: string[],
         bundle: LibraryBundle,
+        concepts: Concept[] = [],
+        qs?: QueryState,
     ): Promise<void> {
         const contentCache = new Map<string, string>();
 
-        for (const c of selected) {
+        const targetHits = selected.length;
+        const deliveredBooks = new Set<string>();
+        const deliveredNotes = new Set<string>();
+        const requirements = qs ? searchRequirements(concepts, qs) : [];
+        const rejected = new Set<Candidate>();
+        const partialHits: LibraryHit[] = [];
+        const requestedSpecies = new Set(concepts.filter(c => c.class === 'species')
+            .flatMap(c => [...extractSpeciesMentioned(c.terms.join(' '))]));
+        // Bounded refill; one delivered fragment per book remains the default.
+        for (const c of [...selected, ...unselected].slice(0, targetHits + 12)) {
+            if (bundle.hits.length >= targetHits) break;
+            if (deliveredBooks.has(resultKey(c.filePath, c.heading, c.headingRaw))) continue;
             let hit: LibraryHit | null = null;
 
-            if (resolvePdf) {
+            const proof = c.resolvedPageProof;
+            if (resolvePdf && proof?.current?.() === true) {
+                hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
+                    text: proof.text, source: 'pdf', pdfName: proof.pdfPath, pdfPage: proof.page,
+                    rawCite: this.host.makeCiteWithAlias(proof.pdfPath, proof.page) };
+            }
+            if (resolvePdf && !hit) {
                 const link = await this.host.extractPdfLink(c.filePath, c.heading, c.headingRaw, contentCache);
                 if (link) {
                     const chap = await this.resolveChapterRelevantPages(c.filePath, link, scoreTokens, contentCache);
@@ -125,6 +123,17 @@ export class LibraryShelfAssembly {
                         }
                     }
                 }
+            }
+
+            if (!hit && this.host.bodyContour?.appendOutlineNoteFallback) {
+                if (deliveredNotes.has(c.filePath)) continue;
+                const noteBundle: LibraryBundle = { note: null, source: 'none', hits: [] };
+                const limit = this.host.plugin?.settings?.libraryPageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS ?? 50000;
+                await this.host.bodyContour.appendOutlineNoteFallback(noteBundle, {
+                    outlinePath: c.filePath, bookName: c.noteName, heading: c.heading,
+                    headingRaw: c.headingRaw, score: c.score,
+                }, null, limit);
+                hit = noteBundle.hits[0] ?? null;
             }
 
             if (!hit && c.sectionText) {
@@ -147,12 +156,67 @@ export class LibraryShelfAssembly {
                 }
             }
 
-            if (hit) bundle.hits.push(hit);
+            if (hit && requestedSpecies.size > 0) {
+                const actual = extractSpeciesMentioned(hit.text);
+                // No inferred exclusion for text with no species, or a mixed text
+                // mentioning the requested species. Only explicit disjoint evidence.
+                if (actual.size > 0 && ![...actual].some(s => requestedSpecies.has(s))) {
+                    DebugLogger.lib?.info?.('resolved hit rejected', {
+                        heading: c.heading, filePath: c.filePath, reason: 'species-conflict',
+                        requested: [...requestedSpecies], actual: [...actual],
+                    });
+                    rejected.add(c);
+                    continue;
+                }
+            }
+            if (hit) {
+                hit.retrievalScore = c.score; hit.headingChain = c.headingChain; hit.headingRaw = c.headingRaw;
+                const proof = c.originalBodyEvidence;
+                if (proof?.status === 'confirmed' && (c.parentCandidate ? proof.current?.() === true : proof.current?.() !== false)) hit.proximityContext = {
+                    pages: proof.pages.map(p => ({page: p.page, text: p.snippet})),
+                    chapter: {from: proof.from, to: proof.to, verified: true},
+                };
+            }
+            if (hit && requirements.length) {
+                if (hit.outlineNoteFallback) {
+                    // Use the same per-section note validation as the final
+                    // gate; unrelated headings must not establish relevance.
+                    validateSearchBundle({ note: null, source: 'library', hits: [hit] }, concepts, qs ?? {}, { allowPartialHit: true });
+                } else {
+                    hit.retrievalQuality = assessRetrieval(evidenceHeading(hit.heading, hit.headingChain, hit.source === 'section' && hit.markdownSectionVerified === true), hit.text, requirements,
+                        qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+                        hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                }
+                if (isShelfAlternative(hit.retrievalQuality, requirements)) {
+                    partialHits.push(hit);
+                    continue; // keep searching for a full match before using partial text
+                }
+                if (!hit.retrievalQuality || hit.retrievalQuality.status !== 'direct') {
+                    DebugLogger.lib.info('resolved hit rejected', { heading: c.heading, filePath: c.filePath,
+                        reason: hit.retrievalQuality?.reason, retrievalQuality: hit.retrievalQuality });
+                    rejected.add(c); continue;
+                }
+            }
+            if (hit) {
+                bundle.hits.push(hit);
+                deliveredBooks.add(resultKey(c.filePath, c.heading, c.headingRaw));
+                if (hit.outlineNoteFallback) deliveredNotes.add(c.filePath);
+            }
+            else DebugLogger.lib.info('resolved hit unavailable', { heading: c.heading, filePath: c.filePath, reason: 'empty-extraction' });
         }
 
-        for (const c of unselected.slice(0, 5)) {
+        if (!bundle.hits.length && partialHits.length) {
+            partialHits.sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
+                || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0));
+            bundle.hits.push(partialHits[0]);
+            deliveredBooks.add(resultKey(partialHits[0].filePath, partialHits[0].heading, partialHits[0].headingRaw));
+        }
+
+        for (const c of unselected.filter(c => !deliveredBooks.has(resultKey(c.filePath, c.heading, c.headingRaw)) && !rejected.has(c)).slice(0, 5)) {
             const cite = c.headingRaw || c.heading;
-            const why = c.chapterEvidence > 0 ? `совпало токенов: ${c.chapterEvidence}`
+            const why = c.retrievalQuality && c.retrievalQuality.status !== 'direct'
+                ? `Частичное совпадение: не подтверждены ${c.retrievalQuality.missing.join(', ') || c.retrievalQuality.reason}`
+                : c.chapterEvidence > 0 ? `совпало токенов: ${c.chapterEvidence}`
                 : (c.bookPrior > 0 ? `тег-оверлап ${Math.round(c.bookPrior * 100)}%` : 'кандидат');
             bundle.alternatives!.push({ book: c.noteName || this.host.noteName(c.filePath), cite, why });
         }
@@ -317,20 +381,22 @@ export class LibraryShelfAssembly {
         // pdfHelper.findTranslationFile — у него slow path).
         const plugin = this.getTranslationPluginFast();
         if (!plugin?.pdfToMdMap) {
-            // Translation plugin не загружен — оставляем hasTranslation undefined.
-            // UI не покажет no-translation badges, но не зависнет.
+            // Missing map means unknown, not a cached negative badge.
+            for (const entry of shelf) entry.hasTranslation = entry.transFilePath
+                && this.host.app.vault.getAbstractFileByPath(entry.transFilePath) instanceof TFile ? true : undefined;
             return;
         }
 
         const debug = DebugLogger.lib;
         const t0 = Date.now();
         let resolvedCount = 0;
-        let withoutTranslationCount = 0;
+        let unknownTranslationCount = 0;
 
         for (const entry of shelf) {
             try {
-                // Если уже имеет pageCount > 0 — точно есть перевод
-                if (entry.pageCount != null && entry.pageCount > 0) {
+                // Counts and old badges are not proof that a file still exists.
+                entry.hasTranslation = undefined;
+                if (entry.transFilePath && this.host.app.vault.getAbstractFileByPath(entry.transFilePath) instanceof TFile) {
                     entry.hasTranslation = true;
                     resolvedCount++;
                     continue;
@@ -362,8 +428,8 @@ export class LibraryShelfAssembly {
                 // Fast path: O(1) lookup в pdfToMdMap.
                 const pdfF = this.host.resolvePdfFileCached(linktext, entry.outlinePath);
                 if (!(pdfF instanceof TFile)) {
-                    entry.hasTranslation = false;
-                    withoutTranslationCount++;
+                    entry.hasTranslation = undefined;
+                    unknownTranslationCount++;
                     continue;
                 }
 
@@ -379,12 +445,12 @@ export class LibraryShelfAssembly {
                         // больших файлов = зависание. pageCount заполняется
                         // лениво при клике (gatherSwitchBook).
                     } else {
-                        entry.hasTranslation = false;
-                        withoutTranslationCount++;
+                        entry.hasTranslation = undefined;
+                        unknownTranslationCount++;
                     }
                 } else {
-                    entry.hasTranslation = false;
-                    withoutTranslationCount++;
+                    entry.hasTranslation = undefined;
+                    unknownTranslationCount++;
                 }
             } catch {
                 // Не падаем на одной плохой записи — hasTranslation остаётся undefined.
@@ -394,8 +460,8 @@ export class LibraryShelfAssembly {
         debug?.info?.('preResolveShelfTranslations: done (fast path)', {
             shelfSize: shelf.length,
             withTranslation: resolvedCount,
-            withoutTranslation: withoutTranslationCount,
-            undefined: shelf.length - resolvedCount - withoutTranslationCount,
+            unknownTranslation: unknownTranslationCount,
+            undefined: shelf.length - resolvedCount - unknownTranslationCount,
             durationMs: Date.now() - t0,
         });
     }

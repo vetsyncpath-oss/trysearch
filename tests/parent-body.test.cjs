@@ -69,3 +69,18 @@ test('an unbounded chapter cannot merge main and additional evidence across page
  const input=[candidate('book')];assert.equal(await p.verifyParentBodies(input,[query,anatomy],{se:{}}),null);
  assert.equal(input[0].originalBodyEvidence.status,'partial');
 });
+for(const concentration of [false,true])test(`deep reranking preserves direct evidence over partial body boost (concentration=${concentration})`,async()=>{
+ const C=methodClass('library/LibraryDeepSearch.ts','LibraryDeepSearch',['deepBodyConfirmation'],{DebugLogger}),p=new C();
+ const a=candidate('direct',10),b=candidate('partial',100);
+ a.retrievalQuality={status:'direct',topicAligned:false};b.retrievalQuality={status:'partial'};
+ const state={concepts:[query],scored:[{c:a,s:10},{c:b,s:100}],candidates:[a,b],best:a,link:{linktext:'direct.pdf',page:1},contentCache:new Map(),confirmedSnippets:new Map(),confirmedReferences:new Set()};
+ p.host={extractPdfLink:async path=>({linktext:path+'.pdf',page:1}),bodyConfirmer:{confirmHits:async hits=>hits.map((h,i)=>({...h,bodyBoost:i?10:1,bodyPage:i?2:1}))}};
+ await p.deepBodyConfirmation(state,{se:{deepSearchConcentrationMode:concentration}});assert.equal(state.best,a);
+});
+test('reordered confirmation hits retain their own original score',async()=>{
+ const C=methodClass('library/LibraryDeepSearch.ts','LibraryDeepSearch',['deepBodyConfirmation'],{DebugLogger}),p=new C();
+ const a=candidate('high',100),b=candidate('low',10);
+ const state={concepts:[query],scored:[{c:a,s:100},{c:b,s:10}],candidates:[a,b],best:a,link:{linktext:'high.pdf',page:1},contentCache:new Map(),confirmedSnippets:new Map(),confirmedReferences:new Set()};
+ p.host={extractPdfLink:async path=>({linktext:path+'.pdf',page:1}),bodyConfirmer:{confirmHits:async hits=>hits.map(h=>({...h,bodyBoost:2,bodyPage:2})).reverse()}};
+ await p.deepBodyConfirmation(state,{se:{deepSearchConcentrationMode:false}});assert.equal(state.best,a);
+});
