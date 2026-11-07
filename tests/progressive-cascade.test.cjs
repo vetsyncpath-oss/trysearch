@@ -4,7 +4,7 @@ const { methodClass, load, DebugLogger, TFile } = require('./runtime.cjs');
 const { SearchExecutionRegistry } = load('library/SearchExecution');
 const { LibraryExtendedPass } = load('library/LibraryExtendedPass');
 const { LibraryRescueStage } = load('library/LibraryRescueStage');
-const { freshSearchBundle } = load('library/LibraryRetrieverTypes');
+const { freshSearchBundle } = load('library/RetrievalQuality');
 
 test('a partial first answer returns before body waves and rescue, which update only its shelf', async () => {
  const Retriever = methodClass('library/LibraryRetriever.ts', 'LibraryRetriever', ['gather', 'finalizeQueryQuality'],
@@ -33,7 +33,7 @@ test('a partial first answer returns before body waves and rescue, which update 
    rounds++; qs.resolvedConcepts = [concept];
    qs.roleTelemetry = { tokens: [{ token: 'острая', role: 'modifier-adj', covered: true },
     { token: 'задержка', role: 'head', covered: true }, { token: 'мочи', role: 'head', covered: true }], anchor: {} };
-   if (opts.rescueRound) return better;
+   if (opts.rescueRound) { assert.equal(opts.backgroundParentPass, true); return better; }
    qs.deferredBodySearch = async function* () { waveCalls++; yield [row('wave')]; };
    return first;
   },
@@ -52,4 +52,50 @@ test('a partial first answer returns before body waves and rescue, which update 
  assert.equal(delivered.hits[0].filePath, 'first');
  assert.ok(delivered.cursor.shelf.some(entry => entry.outlinePath === 'wave'));
  assert.ok(delivered.cursor.shelf.some(entry => entry.outlinePath === 'better'));
+});
+
+test('an empty body result resumes unfinished parents synchronously rather than losing the only answer', async () => {
+ const Retriever = methodClass('library/LibraryRetriever.ts', 'LibraryRetriever', ['gather', 'finalizeQueryQuality'],
+  { DebugLogger, TFile, isLowConfidenceMainAnchor: () => false, freshSearchBundle });
+ const concept = { source: 'задержка мочи', terms: ['задержка мочи'], class: 'nosology', isMain: true, weight: 3, synonyms: [] };
+ const candidate = { filePath: 'parent.md', heading: 'Уретра', noteName: 'parent', score: 1 };
+ let resumes = 0, deepCalls = 0, mode;
+ const retriever = new Retriever();
+ Object.assign(retriever, { searchExecutions: new SearchExecutionRegistry(), _activeGathers: 0,
+  beginTrace: () => null, endTrace: () => {},
+  getSearchEngineSnapshot: () => ({ rescueEnabled: false, obsidianTerminalFallbackEnabled: false }),
+  cursorNav: {}, getChapterRange: async () => null, extendedPass: { maybeLaunchDeferredExtendedPass: () => {} },
+  gatherInner: async (_input, _opts, qs) => {
+   qs.resolvedConcepts = [concept]; qs.searchIncomplete = { reason: 'parent-incomplete', total: 13, remaining: 1 };
+   qs.parentBodyContinuation = { concepts: [concept], scoreTokens: ['задержка'], opts: {},
+    resume: async received => { resumes++; mode = received; return [candidate]; }, getIncomplete: () => undefined };
+   return { source: 'none', note: null, hits: [], alternatives: [] };
+  },
+  deep: { gatherDeep: async (_input, _opts, candidates) => {
+   deepCalls++; assert.deepEqual(candidates, [candidate]);
+   return { source: 'library', note: null, alternatives: [], hits: [{ filePath: 'parent.md', noteName: 'parent',
+    heading: 'Задержка мочи', text: 'Задержка мочи у собаки.', source: 'pdf', pdfName: 'parent.pdf', pdfPage: 1 }] };
+  } },
+ });
+ const result = await retriever.gather('задержка мочи', { deepMode: true });
+ assert.equal(resumes, 1); assert.deepEqual(mode, { synchronous: true }); assert.equal(deepCalls, 1);
+ assert.equal(result.hits[0].filePath, 'parent.md'); assert.equal(result.searchIncomplete, undefined);
+});
+
+test('an answer with a shelf schedules unfinished parents instead of awaiting them', async () => {
+ const Retriever = methodClass('library/LibraryRetriever.ts', 'LibraryRetriever', ['gather'],
+  { DebugLogger, TFile, isLowConfidenceMainAnchor: () => false, freshSearchBundle });
+ let resumes = 0, launches = 0;
+ const retriever = new Retriever(), cursor = { cursorId: 'c', shelf: [], currentIndex: -1 };
+ Object.assign(retriever, { searchExecutions: new SearchExecutionRegistry(), _activeGathers: 0,
+  beginTrace: () => null, endTrace: () => {}, getSearchEngineSnapshot: () => ({ rescueEnabled: false }),
+  finalizeQueryQuality: async bundle => bundle,
+  gatherInner: async (_input, _opts, qs) => {
+   qs.parentBodyContinuation = { concepts: [], scoreTokens: [], opts: {}, resume: async () => { resumes++; return []; } };
+   return { source: 'library', note: null, cursor, hits: [{ text: 'supported', retrievalQuality: { status: 'direct' } }] };
+  },
+  extendedPass: { maybeLaunchDeferredExtendedPass: qs => { assert.ok(qs.parentBodyContinuation); launches++; } },
+ });
+ await retriever.gather('term', { deepMode: true });
+ assert.equal(resumes, 0); assert.equal(launches, 1);
 });

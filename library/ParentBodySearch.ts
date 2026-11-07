@@ -16,7 +16,7 @@ import { resultKey } from './ResultIdentity';
 type TFile = NonNullable<ReturnType<LibraryRetriever['resolvePdfFileCached']>>;
 
 export const PARENT_BODY_LIMITS = Object.freeze({ candidates: 48, pages: 120, batch: 8,
-    indexedBatchesPerTurn: 3, foregroundResults: 3, foregroundLookahead: 4,
+    indexedBatchesPerTurn: 3, foregroundResults: 3, foregroundLookahead: 4, deepForegroundTurns: 12,
     cachedPages: 128, cachedBytes: 8 * 1024 * 1024 });
 
 /** Preserve score order within each book; one book cannot consume the whole budget. */
@@ -336,7 +336,8 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             candidates: candidates.length, selected: ranked.length, confirmed: output.length,
             pending: pending(), unverifiedBeyondBudget: allRoutes.length - ranked.length,
             driver: plan.driver?.concept.source, required: required.map(i => concepts[i].source),
-            phase: qs.deferredCtx ? 'deferred' : 'foreground', passMs: Date.now() - passStarted,
+            phase: backgroundWork ? 'deferred' : 'foreground', turns: steps,
+            turnBudget: Number.isFinite(maxSteps) ? maxSteps : null, passMs: Date.now() - passStarted,
             firstConfirmedMs, cachedPages: textCache.size, textCacheBytes: memo.bytes, ...stats });
         markUnresolvedRoutes();
         return output.length ? output : null;
@@ -346,7 +347,12 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     // instead of silently discarding the routes after the foreground budget.
     const target = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundResults;
     const lookahead = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundLookahead;
-    let result = await run(target, lookahead, fullPass, fullPass ? Infinity : PARENT_BODY_LIMITS.candidates);
+    // Only the public deep-search route can attach an unfinished parent queue
+    // to its shelf or complete it synchronously when no answer is available.
+    // Isolated rescue rounds and explicit book/full passes lack that contract.
+    const progressive = !fullPass && opts.deepMode === true && opts.rescueRound !== true && !opts.forceBook;
+    let result = await run(target, lookahead, fullPass,
+        fullPass ? Infinity : progressive ? PARENT_BODY_LIMITS.deepForegroundTurns : PARENT_BODY_LIMITS.candidates);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.
     while (fullPass && !result && pending(fullPass)) result = await run(target, lookahead, fullPass);
@@ -356,14 +362,14 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         && (!route.available || route.available.some(p => !route.proof.has(p))));
     if ((pending() || ranked.length < allRoutes.length || capped()) && !fullPass && deferredEnabled) {
         qs.parentBodyContinuation = {
-            resume: async () => {
+            resume: async (mode?: { synchronous?: boolean; maxTurns?: number }) => {
                 qs.execution?.check();
                 // A winning rescue round may copy the continuation into another
                 // QueryState. Its captured boundary still needs the deferred marker.
-                qs.deferredCtx ??= { concepts, opts, scoreTokens,
+                if (!mode?.synchronous) qs.deferredCtx ??= { concepts, opts, scoreTokens,
                     minHits: qs.se.extendedPassMinCandidates ?? 5, qs };
                 ranked.push(...allRoutes.slice(ranked.length));
-                backgroundWork = true;
+                backgroundWork = mode?.synchronous !== true;
                 pageBudget = Infinity;
                 for (const route of routes.values()) {
                     if (route && route.done && route.current()
@@ -371,8 +377,11 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                         && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
                         && (!route.available || route.available.some(p => !route.proof.has(p)))) route.done = false;
                 }
-                return run(Infinity, Infinity, true);
-            }, getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
+                const maxTurns = Number.isFinite(mode?.maxTurns) && mode!.maxTurns! > 0
+                    ? Math.floor(mode!.maxTurns!) : Infinity;
+                return run(Infinity, Infinity, true, maxTurns);
+            }, hasPending: () => pending() > 0 || ranked.length < allRoutes.length,
+            getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
         };
     }
     return result;

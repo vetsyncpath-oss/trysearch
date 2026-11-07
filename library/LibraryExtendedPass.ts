@@ -1903,30 +1903,47 @@ export class LibraryExtendedPass {
     }
 
     private async runDeferredBodySearch(qs: QueryState, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
-        task: () => AsyncIterable<ShelfEntry[]>): Promise<void> {
+        task: () => AsyncIterable<ShelfEntry[]>): Promise<{ added: number; updated: number }> {
+        let totalAdded = 0, totalUpdated = 0;
         for await (const entries of task()) {
             qs.execution?.check();
-            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return;
+            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return { added: totalAdded, updated: totalUpdated };
             // A later page can provide stronger evidence for a chapter already
             // on the shelf. Update that row in place, preserving navigation.
             const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
-            const improvements = entries.flatMap(entry => {
+            const possibleImprovements = entries.flatMap(entry => {
                 const old = existing.get(shelfEntryKey(entry));
                 return old && compareEvidencePriority(old, entry) > 0 ? [{ old, entry }] : [];
             });
-            const updated = improvements.length;
             const pending = this.mergeDomainShelfEntries(entries, cursor.shelf);
-            if (!pending.length && !updated) continue;
+            if (!pending.length && !possibleImprovements.length) continue;
             try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(pending)); }
             catch { qs.execution?.check(); }
             qs.execution?.check();
-            if (bundle.cursor !== cursor) return;
-            for (const { old, entry } of improvements) {
-                if (!cursor.shelf.includes(old) || compareEvidencePriority(old, entry) <= 0) continue;
+            if (bundle.cursor !== cursor) return { added: totalAdded, updated: totalUpdated };
+            // Re-evaluate after the await: a different search channel may
+            // have inserted an entry that this wave can improve meanwhile.
+            const live = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            let updated = 0;
+            for (const entry of entries) {
+                const old = live.get(shelfEntryKey(entry));
+                if (!old || compareEvidencePriority(old, entry) <= 0) continue;
                 const navigation = { visited: old.visited, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
-                Object.assign(old, entry, navigation);
+                // Replace the source of evidence as well as its score: keeping
+                // an old parent guard or unchecked marker would make a later
+                // validation ignore the stronger body/domain proof.
+                Object.assign(old, entry, {
+                    parentCandidate: entry.parentCandidate,
+                    originalBodyEvidence: entry.originalBodyEvidence,
+                    chapterEvidence: entry.chapterEvidence,
+                    needsSourceCheck: entry.needsSourceCheck,
+                    isWeakAlternative: entry.isWeakAlternative,
+                }, navigation);
+                updated++;
             }
             const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
+            if (!added.length && !updated) continue;
+            totalAdded += added.length; totalUpdated += updated;
             const selected = cursor.shelf[cursor.currentIndex];
             cursor.shelf.push(...added);
             // Scale linear and indexed lanes against their GLOBAL maxima,
@@ -1947,10 +1964,11 @@ export class LibraryExtendedPass {
             DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
-                if (bundle.cursor !== cursor) return;
+                if (bundle.cursor !== cursor) return { added: totalAdded, updated: totalUpdated };
                 try { cb(cursor, added.length); } catch { qs.execution?.check(); }
             }
         }
+        return { added: totalAdded, updated: totalUpdated };
     }
 
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
@@ -2134,7 +2152,14 @@ export class LibraryExtendedPass {
         qs.execution?.check();
         const debug = DebugLogger.lib;
         try {
-            await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
+            const cursor = bundle.cursor;
+            do {
+                await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
+                qs.execution?.check();
+                if (!cursor || bundle.cursor !== cursor) return;
+                // Drain every parent wave even if the shelf is already full;
+                // a late source can improve its ordering or evidence.
+            } while (qs.parentBodyContinuation?.hasPending?.());
         } catch (e) {
             qs.execution?.check();
             debug?.warn?.('[ВОЛНА 9 / DEEP-YIELD] раунд 1 упал (non-fatal)', {
@@ -2267,12 +2292,14 @@ export class LibraryExtendedPass {
             const continuation = qs.parentBodyContinuation;
             qs.parentBodyContinuation = undefined;
             let candidates = continuation
-                ? await awaitSearch(qs.execution, continuation.resume)
+                ? await awaitSearch(qs.execution, () => continuation.resume(
+                    continuation.hasPending ? { maxTurns: 12 } : undefined))
                 : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
                 ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
                 null, ctx.qs,
             ));
+            if (continuation?.hasPending?.()) qs.parentBodyContinuation = continuation;
             // A parent queue can now finish work that was incomplete when
             // the answer was returned. Update only its own status and only
             // while the original cursor is still current.
@@ -2379,8 +2406,18 @@ export class LibraryExtendedPass {
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
             if (bundle.cursor !== cursor) return 0;
-            newEntries = newEntries.filter(e => !e.parentCandidate ||
-                (e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() === true));
+            // Another background channel may have appended the same source
+            // while translation metadata was being resolved. Recheck against
+            // the live shelf immediately before committing this wave.
+            const liveKeys = new Set(cursor.shelf.map(shelfEntryKey));
+            newEntries = newEntries.filter(e => {
+                if (e.parentCandidate && !(e.originalBodyEvidence?.status === 'confirmed'
+                    && e.originalBodyEvidence.current?.() === true)) return false;
+                const key = shelfEntryKey(e);
+                if (liveKeys.has(key)) return false;
+                liveKeys.add(key);
+                return true;
+            });
             // A resumed parent route may strengthen evidence for a chapter that
             // is already displayed. Refresh that entry in place without moving
             // the cursor or adding another row. Do this only after the last
@@ -2558,35 +2595,16 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            const newEntries = this.mergeDomainShelfEntries(entries, cursor.shelf);
-            if (newEntries.length === 0) {
-                debug?.info?.('[Ф3/HF11-R2D] раунд 2: все записи уже на полке (дедуп)', {
-                    entries: entries.length, durationMs: Date.now() - t0,
-                });
-                return 0;
-            }
-            try {
-                await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
-            } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
-            qs.execution?.check();
-            if (bundle.cursor !== cursor) return 0;
-            cursor.shelf.push(...newEntries);
-            this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
+            // Use the same live-shelf merge as progressive body waves: a
+            // concurrent parent/body insertion is deduplicated after awaits,
+            // and a stronger domain result upgrades its existing row.
+            const merged = await this.runDeferredBodySearch(qs, bundle, cursor, async function* () { yield entries; });
             debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
-                added: newEntries.length,
+                added: merged.added, updated: merged.updated,
                 shelfCount: cursor.shelf.length,
-                topAdded: newEntries.slice(0, 5).map(e => ({
-                    heading: e.heading.slice(0, 50), book: e.bookName.slice(0, 30), page: e.page, score: Math.round(e.score),
-                })),
                 durationMs: Date.now() - t0,
             });
-            for (const cb of this.host.expansionReadyCallbacks) {
-                qs.execution?.check();
-                if (qs.execution?.needsYield()) await qs.execution.yield();
-
-                try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
-            }
-            return newEntries.length;
+            return merged.added;
         } catch (e) {
             qs.execution?.check();
             debug?.warn?.('[Ф3/HF11-R2D] раунд 2 упал (non-fatal)', {

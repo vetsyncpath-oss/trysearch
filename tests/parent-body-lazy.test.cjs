@@ -101,6 +101,92 @@ test('a thirtieth route is reached before consuming 120 pages of earlier anatomi
  assert.ok(f.reads.slice(0,position).every(r=>r.pages.length===8));
  assert.ok(f.qs.parentBodyContinuation);
 });
+test('deep foreground gives body search a turn after 12 parent routes and retains the full queue',async()=>{
+ const books={};for(let i=0;i<49;i++)books['book'+i]={length:1,texts:i===30?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true}),null);
+ assert.equal(f.reads.length,12);assert.ok(f.qs.parentBodyContinuation);
+ assert.equal(f.qs.searchIncomplete.reason,'parent-incomplete');
+ f.ext.deferredRoundBoundaryYield=async()=>{throw Error('foreground continuation must not wait for idle');};
+ assert.deepEqual((await f.qs.parentBodyContinuation.resume({synchronous:true})).map(c=>c.filePath),['book30']);
+ assert.equal(f.reads.length,49);assert.equal(f.qs.searchIncomplete,undefined);
+});
+test('the real parent queue recovers a later source when the body path returns empty',async()=>{
+ const {SearchExecutionRegistry}=load('library/SearchExecution');
+ const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather','finalizeQueryQuality'],
+  {DebugLogger,TFile,isLowConfidenceMainAnchor:()=>false});
+ const books={};for(let i=0;i<26;i++)books['book'+i]={length:1,texts:i===20?{1:'задержка мочи'}:{}};
+ const f=fixture(books),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ const p=new Retriever();let initialReads=0;
+ Object.assign(p,{searchExecutions:new SearchExecutionRegistry(),_activeGathers:0,beginTrace:()=>null,endTrace:()=>{},
+  getSearchEngineSnapshot:()=>({deferredExtendedPass:true,rescueEnabled:false,obsidianTerminalFallbackEnabled:false}),
+  getChapterRange:async()=>null,cursorNav:{},extendedPass:{maybeLaunchDeferredExtendedPass:()=>{}},
+  gatherInner:async(_query,opts,qs)=>{qs.resolvedConcepts=[main];
+   assert.equal(await f.ext.verifyParentBodies(input,[main],qs,opts),null);initialReads=f.reads.length;
+   return {source:'none',note:null,hits:[],alternatives:[]};},
+  deep:{gatherDeep:async(_query,_opts,candidates)=>({source:'library',note:null,alternatives:[],hits:candidates.map(c=>({
+   filePath:c.filePath,noteName:c.noteName,heading:c.heading,text:'задержка мочи',source:'pdf',pdfName:c.filePath+'.pdf',pdfPage:1}))})}});
+ const result=await p.gather('острая задержка мочи',{deepMode:true});
+ assert.equal(initialReads,12);assert.equal(f.reads.length,26);assert.equal(result.hits[0].filePath,'book20');
+ assert.equal(result.hits[0].retrievalQuality.status,'partial');
+});
+test('isolated rescue rounds keep their existing bounded synchronous search',async()=>{
+ const books={};for(let i=0;i<25;i++)books['book'+i]={length:1,texts:i===20?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.deepEqual((await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true,rescueRound:true})).map(c=>c.filePath),['book20']);
+ assert.ok(f.reads.length>12);
+});
+test('disabling deferred expansion retains synchronous parent verification in deep mode',async()=>{
+ const books={};for(let i=0;i<25;i++)books['book'+i]={length:1,texts:i===20?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ const found=await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true,deferredExtendedPass:false});
+ assert.deepEqual(found.map(c=>c.filePath),['book20']);assert.equal(f.reads.length,25);
+ assert.equal(f.qs.parentBodyContinuation,undefined);
+});
+test('a later verified parent is added to an existing body shelf without replacing the selected source',async()=>{
+ const books={};for(let i=0;i<16;i++)books['book'+i]={length:1,texts:i===15?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true}),null);
+ const continuation=f.qs.parentBodyContinuation,ctx={...continuation,qs:f.qs,minHits:5};
+ const current={outlinePath:'body.md',bookName:'body',heading:'Body',score:1};
+ const cursor={cursorId:'cursor',shelf:[current],currentIndex:0,isBodyShelf:true},bundle={source:'library',cursor};
+ f.host.computeMatchedTerms=()=>[];f.host.shelfAssembly={preResolveShelfTranslations:async()=>{}};
+ let events=0;f.host.expansionReadyCallbacks=new Set([()=>events++]);
+ assert.equal(await f.ext.runDeferredExtendedPass(ctx,bundle),1);
+ assert.equal(cursor.shelf[cursor.currentIndex],current);
+ assert.ok(cursor.shelf.some(row=>row.outlinePath==='book15' && row.originalBodyEvidence.status==='confirmed'));
+ assert.equal(events,1);assert.equal(f.reads.length,16);
+});
+test('parent continuation publishes successive waves without dropping later routes',async()=>{
+ const books={};for(let i=0;i<36;i++)books['book'+i]={length:1,texts:(i===13||i===27)?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true}),null);
+ const continuation=f.qs.parentBodyContinuation,ctx={...continuation,qs:f.qs,minHits:5};
+ const current={outlinePath:'body.md',bookName:'body',heading:'Body',score:1};
+ const cursor={cursorId:'cursor',shelf:[current],currentIndex:0,isBodyShelf:true};
+ const bundle={source:'library',cursor,searchIncomplete:f.qs.searchIncomplete};
+ f.host.computeMatchedTerms=()=>[];f.host.shelfAssembly={preResolveShelfTranslations:async()=>{}};
+ const events=[];f.host.expansionReadyCallbacks=new Set([(_cursor,added)=>events.push({added,reads:f.reads.length})]);
+ await f.ext.runDeferredPassWithRounds(ctx,bundle);
+ assert.deepEqual(events.filter(e=>e.added).map(e=>e.reads),[24,36]);
+ assert.ok(cursor.shelf.some(row=>row.outlinePath==='book13'));
+ assert.ok(cursor.shelf.some(row=>row.outlinePath==='book27'));
+ assert.equal(cursor.shelf[cursor.currentIndex],current);assert.equal(f.reads.length,36);
+ assert.equal(f.qs.parentBodyContinuation,undefined);assert.equal(bundle.searchIncomplete,undefined);
+});
+test('cancelling after a parent wave stops later reads and leaves the delivered source intact',async()=>{
+ const books={};for(let i=0;i<36;i++)books['book'+i]={length:1,texts:(i===13||i===27)?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true});
+ const ctx={...f.qs.parentBodyContinuation,qs:f.qs,minHits:5},current={outlinePath:'body.md',bookName:'body',heading:'Body',score:1};
+ const cursor={cursorId:'cursor',shelf:[current],currentIndex:0},bundle={source:'library',cursor};
+ f.host.computeMatchedTerms=()=>[];f.host.shelfAssembly={preResolveShelfTranslations:async()=>{}};
+ f.host.expansionReadyCallbacks=new Set([()=>f.qs.execution.cancel()]);
+ await assert.rejects(f.ext.runDeferredPassWithRounds(ctx,bundle),SearchCancelledError);
+ assert.equal(f.reads.length,24);assert.equal(cursor.shelf[cursor.currentIndex],current);
+ assert.ok(cursor.shelf.some(row=>row.outlinePath==='book13'));
+ assert.ok(!cursor.shelf.some(row=>row.outlinePath==='book27'));
+});
 test('one positive route does not wait for all remaining chapters to be exhausted',async()=>{
  const books={good:{length:300,texts:{1:'задержка мочи'}}};for(let i=0;i<20;i++)books['other'+i]={length:300};
  const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
@@ -263,6 +349,21 @@ test('cursor replacement during badge pre-resolution prevents a resumed shelf co
  f.host.shelfAssembly={preResolveShelfTranslations:async()=>{bundle.cursor={cursorId:'cursor',shelf:[]};}};
  f.host.expansionReadyCallbacks=new Set();assert.equal(await f.ext.runDeferredExtendedPass(ctx,bundle),0);
  assert.equal(old.shelf.length,0);assert.equal(bundle.cursor.shelf.length,0);
+});
+test('a body result arriving during parent pre-resolution is not added twice',async()=>{
+ const f=fixture({book:{length:1,texts:{1:'задержка мочи'}}}),c=candidate('book');
+ await f.ext.verifyParentBodies([c],[main],f.qs);
+ f.qs.parentBodyContinuation={resume:async()=>[c],concepts:[main],opts:{},scoreTokens:[]};
+ const ctx={...f.qs.parentBodyContinuation,qs:f.qs,minHits:5};
+ const existing={outlinePath:'body',bookName:'body',heading:'Current',score:1};
+ const cursor={cursorId:'cursor',shelf:[existing],currentIndex:0},bundle={source:'library',cursor};
+ f.host.computeMatchedTerms=()=>[];f.host.expansionReadyCallbacks=new Set();
+ f.host.shelfAssembly={preResolveShelfTranslations:async()=>{
+  cursor.shelf.push({outlinePath:'book',bookName:'book',heading:'book',headingRaw:'book',score:10});
+ }};
+ await f.ext.runDeferredExtendedPass(ctx,bundle);
+ assert.equal(cursor.shelf.filter(row=>row.outlinePath==='book'&&row.heading==='book').length,1);
+ assert.equal(cursor.shelf[cursor.currentIndex],existing);
 });
 test('parent round keeps its original query continuation when isolating the retrieval plan',async()=>{
  const parents=[concept('уретра','anatomy')],scoring=load('library/LibraryScoring');

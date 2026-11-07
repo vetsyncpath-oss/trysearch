@@ -1605,7 +1605,36 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 this.endTrace(trace, initial);
                 return initial;
             }
-            const bundle0 = await this.finalizeQueryQuality(initial, qs);
+            let bundle0 = await this.finalizeQueryQuality(initial, qs);
+            // A shortened parent pass must not be abandoned when body/other
+            // channels fail to create a usable result and shelf. In that case
+            // finish the same queue synchronously, then resolve its confirmed
+            // candidates through the ordinary deep extraction and quality gate.
+            // With a usable shelf the continuation is launched after return.
+            if (opts.deepMode === true && opts.rescueRound !== true && qs.parentBodyContinuation
+                && (!bundle0.hits.length || !bundle0.cursor)) {
+                const continuation = qs.parentBodyContinuation;
+                qs.parentBodyContinuation = undefined;
+                try {
+                    const resumed = await awaitSearch(execution, () => continuation.resume({ synchronous: true }));
+                    const incomplete = continuation.getIncomplete?.();
+                    if (qs.searchIncomplete?.reason === 'parent-incomplete') qs.searchIncomplete = incomplete;
+                    if (resumed?.length) {
+                        const recovered = await awaitSearch(execution, () => this.deep.gatherDeep(
+                            input, opts, resumed, continuation.scoreTokens, [], freshSearchBundle(bundle0), continuation.concepts, qs));
+                        const checked = await this.finalizeQueryQuality(recovered, qs);
+                        if (checked.hits.length && (!bundle0.hits.length
+                            || checked.hits.some(hit => hit.retrievalQuality?.status === 'direct'))) bundle0 = checked;
+                    }
+                    DebugLogger.lib.info('parents: unfinished queue completed before empty result', {
+                        resumed: resumed?.length ?? 0, hits: bundle0.hits.length,
+                    });
+                } catch (error) {
+                    execution.check();
+                    qs.searchIncomplete ??= { reason: 'parent-incomplete', total: 1, remaining: 1 };
+                    DebugLogger.lib.warn('parents: synchronous continuation failed', { error: String(error) });
+                }
+            }
             // [ВОЛНА 6 / RS] Точка схождения всех путей (rs-rescue-wave6-spec
             // §2): пост-rescue полку видит endTrace (воронка честна) и
             // deferred-пасс (двойного расширения нет). Guard обёртки — первая
@@ -1651,7 +1680,11 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                                     parentBodyContinuation: undefined, deferredBodySearch: undefined,
                                     deferredPassScheduled: false, supplementalBundle: undefined };
                                 (roundQs as any).rescueRound = true;
-                                return retriever.gatherInner(input, roundOpts, roundQs).then(result =>
+                                // This round already runs after the foreground
+                                // return. Its local parent continuation cannot
+                                // be attached to the original cursor, so finish
+                                // the complete parent queue in this worker.
+                                return retriever.gatherInner(input, { ...roundOpts, backgroundParentPass: true }, roundQs).then(result =>
                                     retriever.finalizeQueryQuality(result, roundQs));
                             });
                         if (rescued.cursor?.shelf.length) yield rescued.cursor.shelf;

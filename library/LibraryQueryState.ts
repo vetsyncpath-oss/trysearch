@@ -123,7 +123,9 @@ export interface QueryState {
     parentRoundConcepts?: Concept[];
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
-        resume: () => Promise<Candidate[] | null>;
+        resume: (mode?: { synchronous?: boolean; maxTurns?: number }) => Promise<Candidate[] | null>;
+        /** Pending verification, not the broader count of unavailable sources. */
+        hasPending?: () => boolean;
         getIncomplete?: () => import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
         concepts: Concept[];
         opts: LibraryGatherOptions;

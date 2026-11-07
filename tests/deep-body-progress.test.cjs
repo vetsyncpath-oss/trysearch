@@ -146,6 +146,35 @@ test('a later wave improves evidence for an existing chapter without duplicating
  assert.deepEqual(events, [0]);
 });
 
+test('a stronger body result improves a duplicate inserted while metadata was loading', async () => {
+ const current = { outlinePath: 'a', heading: 'A', score: 1, visited: true };
+ const cursor = { cursorId: 'c', shelf: [current], currentIndex: 0 }, bundle = { cursor }, qs = { execution: new SearchExecution() };
+ const ext = new LibraryExtendedPass({ shelfAssembly: { preResolveShelfTranslations: async () => {
+  cursor.shelf.push({ outlinePath: 'b', heading: 'B', score: 2, retrievalQuality: { status: 'partial' } });
+ } }, expansionReadyCallbacks: [] });
+ await ext.runDeferredBodySearch(qs, bundle, cursor, async function* () {
+  yield [{ outlinePath: 'b', heading: 'B', score: 20, retrievalQuality: { status: 'direct' }, matchExcerpt: 'proof' }];
+ });
+ const matches = cursor.shelf.filter(row => row.outlinePath === 'b');
+ assert.equal(matches.length, 1); assert.equal(matches[0].retrievalQuality.status, 'direct');
+ assert.equal(matches[0].matchExcerpt, 'proof'); assert.equal(cursor.shelf[cursor.currentIndex], current);
+});
+
+test('body evidence replacing an old parent row does not retain stale parent-only proof', async () => {
+ const current = { outlinePath: 'a', heading: 'A', score: 1, visited: true, parentCandidate: true,
+  needsSourceCheck: true, isWeakAlternative: true, retrievalQuality: { status: 'partial' },
+  originalBodyEvidence: { status: 'confirmed', current: () => true, pages: [{ page: 1, snippet: 'old' }] } };
+ const cursor = { cursorId: 'c', shelf: [current], currentIndex: 0 }, bundle = { cursor };
+ const ext = new LibraryExtendedPass({ shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [] });
+ await ext.runDeferredBodySearch({ execution: new SearchExecution() }, bundle, cursor, async function* () {
+  yield [{ outlinePath: 'a', heading: 'A', score: 20, retrievalQuality: { status: 'direct' }, matchExcerpt: 'new proof' }];
+ });
+ assert.equal(cursor.shelf[cursor.currentIndex], current); assert.equal(current.visited, true);
+ assert.notEqual(current.parentCandidate, true); assert.equal(current.originalBodyEvidence, undefined);
+ assert.notEqual(current.needsSourceCheck, true); assert.notEqual(current.isWeakAlternative, true);
+ assert.equal(current.matchExcerpt, 'new proof');
+});
+
 test('cancelling a background search prevents subsequent waves from updating the shelf', async () => {
  const ext = new LibraryExtendedPass({ shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [] });
  const cursor = { cursorId: 'c', shelf: [], currentIndex: -1 }, bundle = { cursor }, execution = new SearchExecution();
