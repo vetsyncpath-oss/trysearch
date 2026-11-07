@@ -4,6 +4,7 @@ import { translationScopePredicate } from './LibrarySearchScope';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
 import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
+import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, computeThematicBoostByKind } from './LibraryThematicTags';
 // ============================================================================
 //  LibraryBodyContour.ts — [Э3.3 / модуль 12 карты §5.1] Body-контур:
 //  полный обход тела PDF (BM25 кеш-движок / линейный findRareTerms),
@@ -96,7 +97,8 @@ import { LIBRARY_CURSOR_VERSION, newCursorId } from './LibraryRetrieverTypes';
 import { bodyMatchHeading, extractSectionFromOutline, type ConcentrationOutlineMatch } from './LibraryOutlineIndex';
 // [Ф2b / Р3-1] Концентрационный скоринг: G-агрегат главы (pure).
 import { chapterAggregateG } from './LibraryBodySearchScoring';
-import { idfFile, computeMatchedTerms, clip, makeCiteWithAlias, headingForExtraction, noteName, computeSpeciesMismatchPenalty } from './LibraryScoring';
+import { idfFile, computeMatchedTerms, clip, makeCiteWithAlias, headingForExtraction, noteName, computeSpeciesMismatchPenalty,
+    resolvePriorityTagNames, hasPriorityTag, hasPriorityMarkerInHeading, computePriorityTagBoost } from './LibraryScoring';
 import { finalizeShelfScores } from './LibraryShelfFinalizer';
 import type { QueryState, DeferredPassCtx } from './LibraryQueryState';
 import type { LibraryRetriever } from './LibraryRetriever';
@@ -359,6 +361,7 @@ export class LibraryBodyContour {
                 const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
                 const built = await awaitSearch(qs.execution, () => self.bodyBuildShelf(all, scoreTokens, concepts, {
                     execution: qs.execution, reverseLookupLimit: maxHits * 5,
+                    queryState: bgQs,
                     kindWarmup: qs.se.kindAwareCollection === true,
                     concentrationMode: qs.se.deepSearchConcentrationMode === true,
                     maxHits, forceBook: opts.forceBook, requirements, qualityQuery: query,
@@ -854,6 +857,9 @@ export class LibraryBodyContour {
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
         const { shelf } = await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
                 execution: qs.execution,
+            queryState: qs,
+            requirements: searchRequirements(concepts, qs),
+            qualityQuery: qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
             reverseLookupLimit: maxHits * 5,
             kindWarmup: qs.se.kindAwareCollection === true,
             // [Ф2b / Р3-1] Фоновой доменный раунд ранжируется той же
@@ -902,6 +908,7 @@ export class LibraryBodyContour {
                 topBookName, topOutlinePath } =
             await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {
                 execution: qs.execution,
+                queryState: qs,
                 requirements: searchRequirements(concepts, qs),
                 qualityQuery: qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
                 reverseLookupLimit: maxHits * 5,
@@ -1099,6 +1106,7 @@ export class LibraryBodyContour {
         concepts: Concept[] = [],
         opts: {
             execution?: import('./SearchExecution').SearchExecution;
+            queryState?: QueryState;
             requirements?: import('./RetrievalQuality').SearchRequirement[];
             qualityQuery?: string;
             reverseLookupLimit?: number;
@@ -1363,6 +1371,51 @@ export class LibraryBodyContour {
             return entry;
         });
 
+        // Apply the same class/domain tag mapping as the outline collector.
+        // Metadata influences ranking only; the quality gate below still
+        // requires the original query to be supported by source evidence.
+        if (opts.queryState && concepts.length && this.host.readTagsByPath) {
+            const settings = (this.host.plugin as any)?.settings;
+            const config = resolveThematicBoostConfig(settings, opts.queryState.se);
+            if (config.enabled || opts.queryState.se.priorityTags === true) {
+                const mains = concepts.filter(isMainConcept);
+                const classes = [...new Set(mains.map(c => c.class))];
+                const domains = [...new Set(mains.flatMap(c => c.domain ? (Array.isArray(c.domain) ? c.domain : [c.domain]) : []))];
+                const domainTags = domains.flatMap(d => getEffectiveDomainTags(d, this.host.aliasState?.domainRegistry,
+                    settings?.customDomainTagMapping));
+                const names = resolvePriorityTagNames(settings?.priorityTagNames);
+                const cache = new Map<string, { boost: number; priority: boolean }>();
+                for (const entry of shelf) {
+                    opts.execution?.check();
+                    if (opts.execution?.needsYield()) await opts.execution.yield();
+                    let book = cache.get(entry.outlinePath);
+                    if (!book) {
+                        try {
+                            const tags = this.host.readTagsByPath(entry.outlinePath) ?? [];
+                            const matched = matchBookTags(tags, classes, settings?.customClassTagMapping, domainTags);
+                            book = { boost: computeThematicBoostByKind(config, matched.matchKind),
+                                priority: hasPriorityTag(tags, names) };
+                            if (book.boost > 1) DebugLogger.lib?.debug?.('body shelf: thematic boost', {
+                                book: entry.outlinePath, matchKind: matched.matchKind, matchedTags: matched.matchedTags, boost: book.boost,
+                            });
+                        } catch (error) {
+                            opts.execution?.check();
+                            DebugLogger.lib?.warn?.('body shelf: tag metadata unavailable', { book: entry.outlinePath, error: String(error) });
+                            book = { boost: 1, priority: false };
+                        }
+                        cache.set(entry.outlinePath, book);
+                    }
+                    const priority = opts.queryState.se.priorityTags === true
+                        && (book.priority || hasPriorityMarkerInHeading(entry.heading, names));
+                    const priorityBoost = computePriorityTagBoost(priority, settings?.priorityTagBoost, opts.queryState.se.priorityTagCap);
+                    entry.thematicBoost = book.boost;
+                    entry.priority = priority || undefined;
+                    entry.priorityTagBoost = priorityBoost;
+                    entry.score *= book.boost * priorityBoost;
+                }
+            }
+        }
+
         // [HOTFIX-16 / С1] Дедуп полки по ГЛАВАМ. До фикса полка была = страницы
         // (1:1 из BodyMatch): одна глава занимала много слотов, дубликаты
         // заголовков в dropdown, а заявленный в доке searchInFiles «Caller
@@ -1382,6 +1435,7 @@ export class LibraryBodyContour {
         // of each chapter before filtering distinct results for display.
         if (opts.requirements?.length) shelf.sort((a, b) =>
             qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
+        else shelf.sort((a, b) => b.score - a.score);
         const byChapter = dedupeBodyShelfByChapter(shelf);
         const dedupedShelf = opts.requirements?.length
             ? selectShelfEntries(byChapter, opts.requirements) : byChapter;
@@ -1435,7 +1489,8 @@ export class LibraryBodyContour {
                 if (opts.execution?.needsYield()) await opts.execution.yield();
 
                 if (e.cdScore !== undefined) {
-                    e.score = domainAdjustedConcentration(chapterAggregateG(e.cdScore, e.chapterEvidence?.coPageCount ?? e.pageHits ?? 1), e.domainPriority);
+                    e.score = domainAdjustedConcentration(chapterAggregateG(e.cdScore, e.chapterEvidence?.coPageCount ?? e.pageHits ?? 1), e.domainPriority)
+                        * (e.thematicBoost ?? 1) * (e.priorityTagBoost ?? 1);
                     e.chapterScore = e.score; // payload-диагностика (§4-контракт)
                 }
                 const refs = e.transFilePath ? refsByFile.get(e.transFilePath) : undefined;
@@ -1547,6 +1602,9 @@ export class LibraryBodyContour {
         // различия внутри полосы сохраняются (мультипликативно).
         const linEntries = finalShelf.filter(e => e.isLinear === true);
         const casEntries = finalShelf.filter(e => e.isLinear !== true);
+        // Retain the original lane values before batch-relative scaling. A
+        // later background wave must not mistake that scale for a raw score.
+        for (const entry of finalShelf) entry.bodyRawScore = entry.score;
         if (linEntries.length > 0 && casEntries.length > 0) {
             const linMax = Math.max(...linEntries.map(e => e.score));
             const casMax = Math.max(...casEntries.map(e => e.score));

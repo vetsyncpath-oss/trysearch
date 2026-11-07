@@ -99,6 +99,48 @@ test('a route beyond the parent candidate budget marks the search as incomplete'
  assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs),null);
  assert.deepEqual(f.qs.searchIncomplete,{reason:'parent-incomplete',total:49,remaining:1});
 });
+test('a route beyond the initial 48 is actually searched by the continuation',async()=>{
+ const books={};for(let i=0;i<49;i++)books['book'+i]={length:1,texts:i===48?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs),null);
+ assert.ok(f.qs.parentBodyContinuation);assert.equal(f.qs.searchIncomplete.reason,'parent-incomplete');
+ const found=await f.qs.parentBodyContinuation.resume();
+ assert.deepEqual(found.map(c=>c.filePath),['book48']);assert.equal(input[48].originalBodyEvidence.status,'confirmed');
+ assert.equal(f.qs.searchIncomplete,undefined);
+});
+test('completion of an empty parent continuation clears its own incomplete status and refreshes the shelf',async()=>{
+ const books={};for(let i=0;i<49;i++)books['book'+i]={length:1};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs),null);
+ const continuation=f.qs.parentBodyContinuation,ctx={...continuation,qs:f.qs,minHits:5};
+ const cursor={cursorId:'cursor',shelf:[],currentIndex:-1},bundle={source:'library',cursor,searchIncomplete:f.qs.searchIncomplete};
+ let events=0;f.host.expansionReadyCallbacks=new Set([(_c,n)=>{assert.equal(n,0);events++;}]);
+ assert.equal(await f.ext.runDeferredExtendedPass(ctx,bundle),0);
+ assert.equal(bundle.searchIncomplete,undefined);assert.equal(events,1);
+});
+test('a long parent chapter resumes beyond the initial page budget',async()=>{
+ const f=fixture({book:{length:220,texts:{200:'задержка мочи'}}},{se:{deferredExtendedPass:true}}),c=candidate('book');
+ assert.equal(await f.ext.verifyParentBodies([c],[main],f.qs),null);
+ assert.equal(f.reads.flatMap(r=>r.pages).length,120);assert.ok(f.qs.parentBodyContinuation);
+ assert.deepEqual(await f.qs.parentBodyContinuation.resume(),[c]);
+ assert.ok(f.reads.some(r=>r.pages.includes(200)));assert.equal(f.qs.searchIncomplete,undefined);
+});
+test('a planned deferred context does not turn foreground parent search into an exhaustive pass',async()=>{
+ const books={};for(let i=0;i<49;i++)books['book'+i]={length:1,texts:i===48?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ f.qs.deferredCtx={concepts:[main],opts:{},scoreTokens:[],minHits:5,qs:f.qs};
+ let idleChecks=0;f.ext.deferredRoundBoundaryYield=async()=>{idleChecks++;};
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs),null);
+ assert.ok(f.qs.parentBodyContinuation);assert.equal(f.reads.length,48);assert.equal(idleChecks,0);
+ assert.deepEqual((await f.qs.parentBodyContinuation.resume()).map(c=>c.filePath),['book48']);
+ assert.ok(idleChecks>0);
+});
+test('an actual background parent pass searches all routes without a foreground cap',async()=>{
+ const books={};for(let i=0;i<49;i++)books['book'+i]={length:1,texts:i===48?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ const found=await f.ext.verifyParentBodies(input,[main],f.qs,{backgroundParentPass:true});
+ assert.deepEqual(found.map(c=>c.filePath),['book48']);assert.equal(f.reads.length,49);
+});
 test('foreground continuation resumes remaining routes without repeating confirmed page loads',async()=>{
  const books={};for(let i=0;i<6;i++)books['book'+i]={length:300,postings:retentionPostings(250),texts:{250:'urinary retention'}};
  const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));

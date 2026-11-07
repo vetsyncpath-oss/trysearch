@@ -35,6 +35,16 @@ test('a rejected scoped hit does not short-circuit the full body search or conta
  assert.equal(calls.length,2);assert.equal(result.hits[0].heading,'Increased GGT');assert.equal(original.hits.length,1);
 });
 
+test('disabling domain priority with fast path off searches the full body scope',async()=>{
+ const calls=[], concepts=[c('hypovolemia',['hypovolemia'])];
+ const ext=new LibraryExtendedPass({intake:{queryDomains:()=>['medicine']},bodyContour:{tryBodyFallback:async(_cs,_opts,out,_tokens,_qs,scope)=>{
+  calls.push(scope);out.hits.push(hit('Hypovolemia','Hypovolemia appears here.'));out.source='library';return out;
+ }}});
+ ext.executeDomainScopedBodySearch=async()=>{throw Error('domain scope must require the fast path');};
+ const result=await ext.tryDomainThenBodyFallback(concepts,{},bundle(),[],{se:{domainPriorityMode:false,domainFastPath:false}});
+ assert.equal(result.hits.length,1);assert.deepEqual(calls,[undefined]);
+});
+
 test('parent body verification honors the effective deferred override and completes when disabled',async()=>{
  const files=new Map(), candidates=[];
  for(let i=0;i<6;i++){const p=`book${i}`;files.set(p+'.pdf.md',new TFile(p+'.pdf.md'));candidates.push({filePath:p,noteName:p,heading:p,headingRaw:p,score:100-i,sectionText:''});}

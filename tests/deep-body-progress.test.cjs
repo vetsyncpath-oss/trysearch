@@ -80,6 +80,18 @@ test('background waves normalize body scores together and retain the current sou
  assert.equal(cursor.shelf[cursor.currentIndex], current);
 });
 
+test('equal linear evidence has equal rank across batches with different indexed maxima', async () => {
+ const ext = new LibraryExtendedPass({ shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [] });
+ const cursor = { cursorId: 'c', shelf: [], currentIndex: -1 }, bundle = { cursor }, qs = { execution: new SearchExecution() };
+ const entry=(path,raw,linear,scaled)=>({outlinePath:path,heading:path,score:100,scoreOrigin:'body',isLinear:linear,bodyRawScore:raw,rawScore:scaled});
+ await ext.runDeferredBodySearch(qs,bundle,cursor,async function*(){
+  yield [entry('i1',10,false,10),entry('l1',50,true,9.9)];
+  yield [entry('i2',100,false,100),entry('l2',50,true,99)];
+ });
+ const a=cursor.shelf.find(e=>e.outlinePath==='l1'),b=cursor.shelf.find(e=>e.outlinePath==='l2');
+ assert.equal(a.score,b.score);assert.equal(a.rawScore,b.rawScore);
+});
+
 test('a later wave improves evidence for an existing chapter without duplicating it', async () => {
  const events = [], ext = new LibraryExtendedPass({ shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [(_c, n) => events.push(n)] });
  const current = { outlinePath: 'a', heading: 'A', score: 10, visited: true, currentPage: 3, retrievalQuality: { status: 'partial' } };

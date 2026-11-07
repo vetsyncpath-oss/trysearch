@@ -33,18 +33,19 @@ const RESCUE_ROLE_WEIGHTS: Partial<Record<TokenRoleRecord['role'], number>> = {
 const RESCUE_PROMPT_SYSTEM =
     'Ты планировщик поиска ветеринарной библиотеки. Верни только JSON: ' +
     '{"queries":["полный поисковый запрос"],"aliases":[{"source":"непокрытое слово","terms":["точный перевод"]}]}. ' +
-    'Не более 3 запросов и 3 переводов на слово. Сохраняй орган, локализацию, вид животного, ' +
+    'Число запросов ограничено параметром пользователя, переводов — не более 3 на слово. Сохраняй орган, локализацию, вид животного, ' +
     'направление изменения и течение болезни. aliases разрешены только для перечисленных ' +
     'непокрытых слов. Не заменяй понятие его причиной, осложнением или дифференциальным диагнозом. ' +
     'Предлагай поисковые формулировки, а не ответы. Не добавляй объяснения.';
 
-export function parseRescuePlan(response: string, requirements: readonly SearchRequirement[]): {
+export function parseRescuePlan(response: string, requirements: readonly SearchRequirement[], maxQueries = 3): {
     queries: string[]; aliases: Record<string, string[]>;
 } {
     const data = JSON.parse(response.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
     const clean = (s: unknown): s is string => typeof s === 'string' && s.trim().length >= 3
         && s.length <= 120 && !/[\n\r<>]/.test(s);
-    const queries = Array.isArray(data.queries) ? [...new Set<string>(data.queries.filter(clean).map((s: string) => s.trim()))].slice(0, 3) : [];
+    const limit = Number.isFinite(maxQueries) ? Math.max(1, Math.min(20, Math.floor(maxQueries))) : 3;
+    const queries = Array.isArray(data.queries) ? [...new Set<string>(data.queries.filter(clean).map((s: string) => s.trim()))].slice(0, limit) : [];
     const aliases: Record<string, string[]> = Object.create(null);
     for (const item of Array.isArray(data.aliases) ? data.aliases.slice(0, 8) : []) {
         const requirement = requirements.find(r => r.source === item?.source && r.provenance === 'uncovered-token');
@@ -436,7 +437,9 @@ export class LibraryRescueStage {
             const count0 = useful(bundle0);
             // Shelf variety is filled from the candidate pool. A successful
             // answer must not wait for another LLM/retrieval round just to reach 5.
-            const needsExpansion = bundle0.hits.length === 0 || coverage0 < 1;
+            const coverageThreshold = typeof qs.se.rescueCoverageThreshold === 'number' ? qs.se.rescueCoverageThreshold : 0.5;
+            const needsExpansion = bundle0.hits.length === 0 || (coverage0 < 1
+                && (coverage0 <= coverageThreshold || ev.r2 || ev.r3 || ev.r4));
             DebugLogger.lib.info('rescue decision', { coverage: coverage0, useful: count0, needsExpansion,
                 requirements: requirements.map(r => ({ source: r.source, provenance: r.provenance })) });
             if (!requirements.length || !needsExpansion) {
@@ -448,7 +451,8 @@ export class LibraryRescueStage {
             const hints = buildRescueDictionaryHints(ev.uncovered, this.host && (this.host as { aliasState?: AliasState | null }).aliasState);
             const prompts = buildRescuePrompts(input, bundle0, ev.uncovered, hints);
             prompts.user += '\nОбязательные условия (данные запроса): ' + JSON.stringify(requirements)
-                + '\nРазрешённые source для aliases: ' + JSON.stringify(requirements.filter(r => r.provenance === 'uncovered-token').map(r => r.source));
+                + '\nРазрешённые source для aliases: ' + JSON.stringify(requirements.filter(r => r.provenance === 'uncovered-token').map(r => r.source))
+                + '\nМаксимум поисковых запросов: ' + (qs.se.rescueMaxTerms ?? 10);
             const call = this.llmCall || ((s: string, u: string) => this.defaultLlmCall(s, u));
             const timeoutMs = qs.se.rescueLlmTimeoutMs || 15000;
             let response = '';
@@ -490,7 +494,7 @@ export class LibraryRescueStage {
             }
             let plan: ReturnType<typeof parseRescuePlan> = { queries: [], aliases: {} };
             if (!llmError) {
-                try { plan = parseRescuePlan(response, requirements); }
+                try { plan = parseRescuePlan(response, requirements, qs.se.rescueMaxTerms ?? 10); }
                 catch { llmError = 'invalid-rescue-json'; }
             }
             const terms = plan.queries;
@@ -507,6 +511,22 @@ export class LibraryRescueStage {
                     // вместо молчаливого расхода (движок без отмены).
                     abandoned: llmAbandoned || undefined,
                 });
+                return bundle0;
+            }
+            // Only skip a truly identical execution. A bounded or failed
+            // earlier pass may still gain coverage by continuing, and newly
+            // accepted aliases alter proof even if provider terms are old.
+            const key = (term: string) => term.trim().toLowerCase();
+            const oldExtra = new Set((opts.extraTerms ?? []).map(key));
+            const oldForced = new Set((opts.forceSearchTerms ?? []).map(key));
+            const hasNewAliases = Object.entries(plan.aliases).some(([source, aliases]) => {
+                const old = new Set((opts.rescueAliases?.[source] ?? []).map(key));
+                return aliases.some(alias => !old.has(key(alias)));
+            });
+            if (!qs.searchIncomplete && !qs.parentBodyContinuation && !hasNewAliases
+                && terms.every(term => oldExtra.has(key(term)) && oldForced.has(key(term)))) {
+                this.memory.put(hash, { outcome: 'no-trigger', coverage0, ts: this.nowOf() });
+                DebugLogger.lib.info('rescue plan skipped: no new terms or aliases');
                 return bundle0;
             }
             if (qs.trace && typeof qs.trace.pass === 'function') qs.trace.pass('rescue');

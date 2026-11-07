@@ -3,7 +3,7 @@ import { detectIntentConcepts } from '../concepts/IntentResolver';
 import { directionConflict } from './QueryConstraints';
 import { extractSpeciesMentioned } from './LibraryScoring';
 import { foldYo, searchAliasCount, searchTermKey, stripPdfWikilinks } from '../TextUtils';
-import { buildSearchPlan } from './LibrarySearchPlanner';
+import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
 import type { Concept } from '../concepts/ConceptBuilder';
 import type { QueryState } from './LibraryQueryState';
 import type { LibraryBundle } from './LibraryRetrieverTypes';
@@ -79,13 +79,15 @@ export function splitMarkdownSections(content: string): Array<{ headings: string
 /** A requirement survives parsing even if it has no dictionary entry. */
 export function searchRequirements(concepts: readonly Concept[], qs?: Partial<QueryState>): SearchRequirement[] {
     const plan = qs?.plan;
-    const hard = plan && plan.R.every(p => concepts[p.idx] === p.concept)
+    const hard = plan && planMatchesConcepts(plan, concepts)
+        && plan.R.every(p => p.concept.isImplicit === concepts[p.idx].isImplicit)
         ? plan.R_hard : buildSearchPlan(concepts, null).R_hard;
-    const requirements: SearchRequirement[] = hard.map(p => ({
-        source: p.concept.source, terms: [...new Set([p.concept.source, ...p.concept.terms, ...(p.concept.synonyms ?? [])])],
-        main: p.concept.isMain === true, species: p.concept.class === 'species',
-        abbreviations: [...(p.concept.abbreviations ?? [])], provenance: 'concept',
-    }));
+    const requirements: SearchRequirement[] = hard.map(p => {
+        const concept = concepts[p.idx] ?? p.concept;
+        return { source: concept.source, terms: [...new Set([concept.source, ...concept.terms, ...(concept.synonyms ?? [])])],
+            main: concept.isMain === true, species: concept.class === 'species',
+            abbreviations: [...(concept.abbreviations ?? [])], provenance: 'concept' };
+    });
     for (const token of qs?.roleTelemetry?.tokens ?? []) {
         if (detectIntentConcepts(token.token).length || token.covered || token.consumedByPhrase || !['head', 'modifier-gen', 'modifier-adj'].includes(token.role)) continue;
         if (requirements.some(r => r.source === token.token)) continue;
@@ -403,6 +405,11 @@ function assessOutlineNote(path: string, text: string, requirements: readonly Se
 }
 
 /** Apply the same final gate to ordinary, body, deep and terminal output. */
+/** An outline ancestor is a retrieval hint unless a local Markdown section proves ancestry. */
+export function evidenceHeading(heading: string, chain?: readonly string[], verifiedSection = false): string {
+    return verifiedSection && chain?.length ? [...chain, heading].join('\n') : heading;
+}
+
 export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly Concept[], qs: Partial<QueryState>, opts: {
     allowPartialHit?: boolean;
     /** Only a manually selected weak source may be opened without a full match. */
@@ -436,8 +443,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
         // Only a structurally parsed Markdown section can establish that its
         // ancestor chain actually encloses this text. Arbitrary PDF/outline
         // ancestors are not evidence for each paragraph.
-        const localHeading = hit.source === 'section' && hit.markdownSectionVerified && hit.headingChain?.length
-            ? [...hit.headingChain, hit.heading].join('\n') : hit.heading;
+        const localHeading = evidenceHeading(hit.heading, hit.headingChain, hit.source === 'section' && hit.markdownSectionVerified === true);
         if (hit.outlineNoteFallback) {
             const checked = assessOutlineNote(hit.filePath, hit.text, scoped, query);
             hit.retrievalQuality = checked.quality;
@@ -474,8 +480,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             const participants = delivered?.comparisonParticipants ?? entry.comparisonParticipants ?? (pair?.length ? bundle.hits[0]?.comparisonParticipants : undefined);
             if (participants) entry.comparisonParticipants = [...participants];
             const scoped = comparisonRequirements(requirements, pair, participants);
-            const sectionHeading = entry.markdownSectionVerified && entry.headingChain?.length
-                ? [...entry.headingChain, entry.heading].join('\n') : entry.heading;
+            const sectionHeading = evidenceHeading(entry.heading, entry.headingChain, entry.markdownSectionVerified === true);
             entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval(sectionHeading, support, scoped, query, shelfProximityContext(entry));
         }
         bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);

@@ -1,5 +1,5 @@
 import { verifyCandidatePages } from './CandidatePageProof';
-import { assessRetrieval, searchRequirements, freshSearchBundle, isShelfAlternative } from './RetrievalQuality';
+import { assessRetrieval, evidenceHeading, searchRequirements, freshSearchBundle, isShelfAlternative } from './RetrievalQuality';
 import { directionConflict } from './QueryConstraints';
 import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
@@ -2652,7 +2652,7 @@ export class LibraryCandidateCollector {
                 const proofCurrent = c.parentCandidate ? c.originalBodyEvidence?.current?.() === true : c.originalBodyEvidence?.current?.() !== false;
                 const proof = proofCurrent
                     ? c.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') ?? '' : '';
-                c.retrievalQuality = assessRetrieval([...(c.headingChain ?? []), c.heading].join('\n'), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && proofCurrent ? {
+                c.retrievalQuality = assessRetrieval(evidenceHeading(c.heading), `${c.sectionText ?? ''}\n\n${proof}`, requirements, query, c.originalBodyEvidence?.status === 'confirmed' && proofCurrent ? {
                     pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
                     chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
                 } : undefined);

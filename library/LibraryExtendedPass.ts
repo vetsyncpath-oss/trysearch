@@ -907,7 +907,7 @@ export class LibraryExtendedPass {
         // владельца (CascadeSearch/CandidateCollector).
         // [Ф1] Здесь же — пауза «ждать простоя»: если пользователь начал новый
         // ход, проход ждёт (deferred-режим; см. deferredRoundBoundaryYield).
-        await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
+        await awaitSearch(qs.execution, () => opts.backgroundParentPass ? this.deferredRoundBoundaryYield(qs) : yieldToEventLoop());
 
         // 3. Полный скоринг кандидатов — все бусты основного конвейера.
         //    noteTags=[] (якорь не участвует), wBook=1.0 (нейтрально —
@@ -935,7 +935,7 @@ export class LibraryExtendedPass {
         // [ВОЛНА 9 / DEEP-YIELD / Ф1] Второй слот рендера (после collectCandidates
         // с bodyCheck-пирамидой — чтение/парсинг .translations.md) + пауза
         // «ждать простоя» для deferred-режима (как у первого слота выше).
-        await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(qs));
+        await awaitSearch(qs.execution, () => opts.backgroundParentPass ? this.deferredRoundBoundaryYield(qs) : yieldToEventLoop());
 
         // A heading-only gate would discard combinations that appear in the
         // chapter itself. Verify candidate pages once for both the parent
@@ -952,7 +952,8 @@ export class LibraryExtendedPass {
         parentConcepts?: Concept[],
     ): Promise<Candidate[] | null> {
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
-            () => this.deferredRoundBoundaryYield(qs), opts, scoreTokens, parentConcepts);
+            background => background ? this.deferredRoundBoundaryYield(qs)
+                : qs.execution ? qs.execution.yield() : Promise.resolve(), opts, scoreTokens, parentConcepts);
     }
 
     public async runExtendedPass(
@@ -1847,8 +1848,9 @@ export class LibraryExtendedPass {
             return full?.hits?.length ? full : partialDomain;
         }
 
-        // A forced full search must not stop at a domain-scoped success.
-        if (domains.length > 0 && !opts.forceLibraryMode && !opts.forceBodySearch) {
+        // Domain scope is an explicit fast-path choice independent of whether
+        // domain scoring is enabled. With fast-path off, search all files.
+        if (qs.se.domainFastPath === true && domains.length > 0 && !opts.forceLibraryMode && !opts.forceBodySearch) {
             debug?.info?.('tryDomainThenBodyFallback: trying domain-scoped body search', { domains });
             qs.trace?.pass('domainScopedBody'); // [PHASE 0 / G0] счётчик пассов (домен определён и запрошен скоуп — до Ф4 это hard-scope)
             partialDomain = await awaitSearch(qs.execution, () => this.executeDomainScopedBodySearch(concepts, opts, bundle, scoreTokens, qs));
@@ -1927,9 +1929,16 @@ export class LibraryExtendedPass {
             const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
             const selected = cursor.shelf[cursor.currentIndex];
             cursor.shelf.push(...added);
-            // Each wave has its own normalized maximum. Re-normalize body
-            // rows together using their retained raw scores before sorting.
-            finalizeShelfScores(cursor.shelf.filter(entry => entry.scoreOrigin === 'body' && Number.isFinite(entry.rawScore)), 'body');
+            // Scale linear and indexed lanes against their GLOBAL maxima,
+            // rather than against whichever other books shared a batch.
+            const bodyRows = cursor.shelf.filter(entry => entry.scoreOrigin === 'body' && Number.isFinite(entry.bodyRawScore ?? entry.rawScore));
+            const laneMax = (linear: boolean) => Math.max(0, ...bodyRows.filter(e => (e.isLinear === true) === linear)
+                .map(e => e.bodyRawScore ?? e.rawScore ?? 0));
+            const linearMax = laneMax(true), indexedMax = laneMax(false);
+            const linearScale = linearMax > 0 && indexedMax > 0 && linearMax > indexedMax * 0.99
+                ? indexedMax * 0.99 / linearMax : 1;
+            for (const row of bodyRows) row.rawScore = (row.bodyRawScore ?? row.rawScore ?? 0) * (row.isLinear ? linearScale : 1);
+            finalizeShelfScores(bodyRows, 'body');
             // Preserve the selected entry and the already delivered hit.
             cursor.shelf.sort((a, b) => compareEvidencePriority(a, b)
                 || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
@@ -2260,10 +2269,22 @@ export class LibraryExtendedPass {
             let candidates = continuation
                 ? await awaitSearch(qs.execution, continuation.resume)
                 : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
-                ctx.concepts, ctx.opts, bundle, ctx.scoreTokens,
+                ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
                 null, ctx.qs,
             ));
+            // A parent queue can now finish work that was incomplete when
+            // the answer was returned. Update only its own status and only
+            // while the original cursor is still current.
+            let parentStatusChanged = false;
+            if (continuation && bundle.cursor === cursor) {
+                const previous = bundle.searchIncomplete;
+                const current = continuation.getIncomplete ? continuation.getIncomplete() : qs.searchIncomplete;
+                if (previous?.reason === 'parent-incomplete' || (!previous && current?.reason === 'parent-incomplete')) {
+                    bundle.searchIncomplete = current;
+                    parentStatusChanged = JSON.stringify(previous) !== JSON.stringify(current);
+                }
+            }
             // [REGRESSION-FIX v3.1 / TOPICS-SHORT-CIRCUIT] Раунд родителей
             // пуст (нет словарных parents — «острая задержка мочи»-класс) →
             // ВТОРАЯ дешёвая ступень фоновой подгрузки: topics-pass (O(1)
@@ -2318,6 +2339,13 @@ export class LibraryExtendedPass {
             if (ctx.opts.forceBook && candidates) candidates = candidates.filter(c => c.filePath === ctx.opts.forceBook);
             if (!candidates || candidates.length === 0) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: расширений не найдено', { durationMs: Date.now() - t0 });
+                if (parentStatusChanged && cursor && bundle.cursor === cursor) {
+                    this.host._lastExpansion = { cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
+                    for (const cb of this.host.expansionReadyCallbacks) {
+                        qs.execution?.check();
+                        try { cb(cursor, 0); } catch { qs.execution?.check(); }
+                    }
+                }
                 return 0;
             }
             if (!cursor || !Array.isArray(cursor.shelf)) {
@@ -2389,7 +2417,7 @@ export class LibraryExtendedPass {
                 entry.queryEvidence = candidate.queryEvidence;
                 updated++;
             }
-            if (!newEntries.length && !updated) return 0;
+            if (!newEntries.length && !updated && !parentStatusChanged) return 0;
             cursor.shelf.push(...newEntries);
             // Reorder only the parent rows; keep other rows stable and preserve
             // the selected entry by identity when its position changes.

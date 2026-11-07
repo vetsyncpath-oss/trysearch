@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle, compareEvidencePriority } from './RetrievalQuality';
+import { assessRetrieval, evidenceHeading, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle, compareEvidencePriority } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -183,7 +183,7 @@ export class LibraryShelfAssembly {
                     // gate; unrelated headings must not establish relevance.
                     validateSearchBundle({ note: null, source: 'library', hits: [hit] }, concepts, qs ?? {}, { allowPartialHit: true });
                 } else {
-                    hit.retrievalQuality = assessRetrieval([...(hit.headingChain ?? []), hit.heading].join('\n'), hit.text, requirements,
+                    hit.retrievalQuality = assessRetrieval(evidenceHeading(hit.heading, hit.headingChain, hit.source === 'section' && hit.markdownSectionVerified === true), hit.text, requirements,
                         qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
                         hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
                 }

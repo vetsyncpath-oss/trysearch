@@ -463,6 +463,12 @@ export interface ShelfEntry {
      * старых курсоров — версия не поднимается (опциональное поле).
      */
     isLinear?: boolean;
+    /** Body score before lane scaling; comparable across background batches. */
+    bodyRawScore?: number;
+    /** Class/domain tag multiplier applied to this body result. */
+    thematicBoost?: number;
+    /** Configured priority-tag multiplier applied to a body result. */
+    priorityTagBoost?: number;
     /**
      * [HOTFIX-11] Глава подгружена ФОНОВЫМ расширенным пассом (после старта
      * ответа). true только у записей, добавленных через deferred-подгрузку;
@@ -551,6 +557,8 @@ export interface LibraryGatherOptions {
     cancellationKey?: string;
     /** @internal Shared lifecycle propagated to round/helper calls. */
     execution?: import('./SearchExecution').SearchExecution;
+    /** @internal True only while the parent queue actually runs in background. */
+    backgroundParentPass?: boolean;
     maxHits?: number;
     resolvePdf?: boolean;
     extraTerms?: string[];

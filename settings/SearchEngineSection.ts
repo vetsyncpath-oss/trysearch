@@ -266,14 +266,14 @@ const QUALITY_LOOP_SLIDERS: SliderSpec[] = [
     {
         key: 'rescueCoverageThreshold', phase: 'ВОЛНА 6/R1',
         name: 'Rescue: порог coverageScore',
-        desc: 'R1-триггер rescue: взвешенное покрытие UNION hits[].text+heading ниже порога (веса head 2.0 / modifier-gen 1.5 / modifier-adj 0.5 / functional 0.5 / species 0).',
+        desc: 'Rescue запускается при неполном покрытии обязательных условий и покрытии лучшего источника не выше порога; другие признаки нехватки также могут запустить поиск.',
         min: 0.1, max: 0.9, step: 0.05, decimals: 2,
         requires: 'rescueEnabled',
     },
     {
         key: 'rescueMarginThreshold', phase: 'ВОЛНА 6/R4',
         name: 'Rescue: порог margin полки',
-        desc: 'R4-триггер rescue: отношение shelf[1]/shelf[0] ниже порога (полка «не уверена» в победителе).',
+        desc: 'Для неполного ответа близкие результаты на полке могут запустить rescue: отношение shelf[1]/shelf[0] выше порога.',
         min: 0.2, max: 0.95, step: 0.05, decimals: 2,
         requires: 'rescueEnabled',
     },

@@ -122,6 +122,7 @@ export interface QueryState {
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
         resume: () => Promise<Candidate[] | null>;
+        getIncomplete?: () => import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
         concepts: Concept[];
         opts: LibraryGatherOptions;
         scoreTokens: string[];

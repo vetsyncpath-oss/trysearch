@@ -81,26 +81,31 @@ interface ParentRoute {
 
 /** Rare-first, fair chapter verification with a query-local continuation. */
 export async function verifyParentBodyCandidates(host: LibraryRetriever, candidates: Candidate[],
-    concepts: Concept[], qs: QueryState, boundary: () => Promise<void>,
+    concepts: Concept[], qs: QueryState, boundary: (background: boolean) => Promise<void>,
     opts: LibraryGatherOptions = {}, scoreTokens: string[] = [], parentConcepts: readonly Concept[] = [],
 ): Promise<Candidate[] | null> {
     qs.execution?.check();
     const started = Date.now();
     const deferredEnabled = opts.deferredExtendedPass !== undefined
         ? opts.deferredExtendedPass === true : qs.se.deferredExtendedPass === true;
-    const fullPass = !!qs.deferredCtx || qs.parentBodyFullPass === true || !deferredEnabled;
+    const background = opts.backgroundParentPass === true;
+    let backgroundWork = background;
+    const fullPass = background || qs.parentBodyFullPass === true || !deferredEnabled;
     const plan = buildSearchPlanFromProvider(concepts, () => host.plugin?.bodySearchCache?.getDfCorpus?.());
     const required = [...new Set([...plan.R_hard.map(c => c.idx),
         ...concepts.map((c, i) => c.isMain === true ? i : -1).filter(i => i >= 0)])];
     if (!required.length) return null;
     const allRoutes = parentBodyCandidates(opts.forceBook ? candidates.filter(c => c.filePath === opts.forceBook) : candidates, Infinity);
-    const ranked = allRoutes.slice(0, PARENT_BODY_LIMITS.candidates);
+    // A deferred pass may cover the entire queue; the initial pass remains
+    // bounded so a negative parent sweep cannot indefinitely delay body search.
+    const ranked = allRoutes.slice(0, background ? allRoutes.length : PARENT_BODY_LIMITS.candidates);
     const routes = new Map<Candidate, ParentRoute | null>();
     const contentCache = new Map<string, string>();
     // Bound this temporary cache as well as the shared document store. Missing pages
     // are memoized only within this query; a later query can retry them.
     const textCache = new Map<string, { text: string | undefined; bytes: number; current: () => boolean }>();
     let cacheBytes = 0, next = 0, firstSweep = true, firstConfirmedMs: number | undefined;
+    let pageBudget = background ? Infinity : PARENT_BODY_LIMITS.pages;
     const stats = { prepared: 0, checkedPages: 0, indexedPages: 0, fallbackPages: 0, pageLoads: 0, batches: 0 };
     const cachedText = (key: string) => {
         const cached = textCache.get(key);
@@ -205,7 +210,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         for (let turn = 0; turn < PARENT_BODY_LIMITS.indexedBatchesPerTurn; turn++) {
             qs.execution?.check();
             if (!route.current()) { discardStale(route); return; }
-            const budget = PARENT_BODY_LIMITS.pages - route.proof.checkedPages;
+            const budget = pageBudget - route.proof.checkedPages;
             if (budget <= 0) { route.done = true; publishEvidence(route); return; }
             let requested: number[] = [];
             for (const bucket of route.indexed) {
@@ -248,7 +253,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             }
             publishEvidence(route);
             if (route.done) return;
-            if (route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
+            if (route.proof.checkedPages >= pageBudget
                 || route.available?.every(p => route.proof.has(p))) route.done = true;
             // Sequential backfill gets one small batch per turn, so a long early
             // anatomical chapter cannot starve a useful later candidate.
@@ -261,25 +266,25 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         return !!route && !route.done && (includeReported || !route.reported);
     }).length;
     const markUnresolvedRoutes = (): void => {
-        // A stopped partial or unavailable route, or one outside the candidate
-        // budget, is not a negative finding. Pending background routes remain
-        // pending and are counted only when their verification has stopped.
+        // Unstarted and pending routes are incomplete too: scheduling is not
+        // proof that a cursor survives or that the background pass finishes.
         const remaining = allRoutes.length - ranked.length + ranked.filter(candidate => {
-            if (!routes.has(candidate)) return false;
+            if (!routes.has(candidate)) return true;
             const route = routes.get(candidate);
-            return (!route || route.done) && candidate.originalBodyEvidence?.status !== 'not-found'
-                && candidate.originalBodyEvidence?.status !== 'confirmed';
+            return !route || !route.done || (candidate.originalBodyEvidence?.status !== 'not-found'
+                && candidate.originalBodyEvidence?.status !== 'confirmed');
         }).length;
-        if (remaining && (!qs.searchIncomplete || (qs.searchIncomplete.reason === 'parent-incomplete'
-            && remaining > qs.searchIncomplete.remaining)))
+        if (qs.searchIncomplete?.reason === 'parent-incomplete') qs.searchIncomplete = undefined;
+        if (remaining && !qs.searchIncomplete)
             qs.searchIncomplete = { reason: 'parent-incomplete', total: allRoutes.length, remaining };
     };
-    const run = async (target: number, lookahead = Infinity, includeReported = false): Promise<Candidate[] | null> => {
+    const run = async (target: number, lookahead = Infinity, includeReported = false, maxSteps = Infinity): Promise<Candidate[] | null> => {
         const passStarted = Date.now();
         const confirmed: ParentRoute[] = [];
         let remainingAfterFirst = lookahead;
+        let steps = 0;
         while (ranked.length && pending(includeReported) && confirmed.length < target
-            && (!confirmed.length || remainingAfterFirst > 0)) {
+            && steps < maxSteps && (!confirmed.length || remainingAfterFirst > 0)) {
             const candidate = ranked[next];
             let route = routes.get(candidate);
             if (routes.has(candidate) && (!route || route.done || (!includeReported && route.reported))) {
@@ -288,8 +293,9 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 continue;
             }
             if (confirmed.length) remainingAfterFirst--;
+            steps++;
             try {
-                await awaitSearch(qs.execution, boundary);
+                await awaitSearch(qs.execution, () => boundary(backgroundWork));
                 if (!routes.has(candidate)) { route = await prepare(candidate); routes.set(candidate, route); }
                 if (route) {
                     await advance(route);
@@ -339,11 +345,15 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     // instead of silently discarding the routes after the foreground budget.
     const target = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundResults;
     const lookahead = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundLookahead;
-    let result = await run(target, lookahead, fullPass);
+    let result = await run(target, lookahead, fullPass, fullPass ? Infinity : PARENT_BODY_LIMITS.candidates);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.
-    while (!result && pending(fullPass)) result = await run(target, lookahead, fullPass);
-    if (pending() && !fullPass && deferredEnabled) {
+    while (fullPass && !result && pending(fullPass)) result = await run(target, lookahead, fullPass);
+    const capped = () => [...routes.values()].some(route => route && route.done
+        && route.candidate.originalBodyEvidence?.status === 'partial'
+        && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
+        && (!route.available || route.available.some(p => !route.proof.has(p))));
+    if ((pending() || ranked.length < allRoutes.length || capped()) && !fullPass && deferredEnabled) {
         qs.parentBodyContinuation = {
             resume: async () => {
                 qs.execution?.check();
@@ -351,8 +361,17 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 // QueryState. Its captured boundary still needs the deferred marker.
                 qs.deferredCtx ??= { concepts, opts, scoreTokens,
                     minHits: qs.se.extendedPassMinCandidates ?? 5, qs };
+                ranked.push(...allRoutes.slice(ranked.length));
+                backgroundWork = true;
+                pageBudget = Infinity;
+                for (const route of routes.values()) {
+                    if (route && route.done && route.current()
+                        && route.candidate.originalBodyEvidence?.status === 'partial'
+                        && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
+                        && (!route.available || route.available.some(p => !route.proof.has(p)))) route.done = false;
+                }
                 return run(Infinity, Infinity, true);
-            }, concepts, opts, scoreTokens,
+            }, getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
         };
     }
     return result;

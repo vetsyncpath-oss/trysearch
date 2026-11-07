@@ -6,6 +6,14 @@ const {supportedResultCount}=load('library/SearchEvidence');
 const {shelfPreview}=load('library/ShelfPreview');
 const concept=(source,cls='nosology',isMain=true,terms=[source])=>({source,class:cls,isMain,terms,synonyms:[],weight:1});
 
+test('equivalent cloned concepts retain the warm plan soft/hard decisions',()=>{
+ const c=concept('лечение','subsubject',true,['treatment']);
+ const plan=load('library/LibrarySearchPlanner').buildSearchPlan([c],{df:new Map([['treatment',80]]),corpusPages:100});
+ assert.equal(plan.R_soft.length,1);
+ assert.deepEqual(quality.searchRequirements([{...c,terms:[...c.terms]}],{plan}),[]);
+ assert.equal(quality.searchRequirements([{...c,terms:['other']}],{plan}).length,1);
+});
+
 test('the original hard species must be supported before a result is direct',()=>{
  const concepts=[concept('reticulocytes'),concept('rabbit','species',false,['rabbit','rabbits'])];
  const req=quality.searchRequirements(concepts);

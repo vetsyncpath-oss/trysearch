@@ -31,6 +31,31 @@ test('proof invalidates on same-stat document modification',async()=>{
  const f=fixture();await verifyCandidatePages(f.host,[f.candidate],concepts,f.qs);const proof=f.candidate.resolvedPageProof;
  assert.ok(proof.current());load('pdf/TranslationDocumentStore').getTranslationDocumentStore(f.host.app).invalidate(f.file.path);assert.equal(proof.current(),false);
 });
+test('a broad outline ancestor cannot turn an unrelated PDF page into direct proof',async()=>{
+ const f=fixture('Fluid therapy: the catheter was placed.');
+ const cs=[{source:'hypovolemia',terms:['hypovolemia'],class:'nosology',isMain:true},
+  {source:'fluid therapy',terms:['fluid therapy'],class:'procedure',isMain:true}];
+ f.candidate.heading='Fluid therapy';f.candidate.headingRaw='Fluid therapy [[Papich.pdf#page=363]]';
+ f.candidate.headingChain=['Hypovolemia'];
+ await verifyCandidatePages(f.host,[f.candidate],cs,{se:{}});
+ assert.equal(f.candidate.resolvedPageProof,undefined);
+ const checked=load('library/RetrievalQuality').assessRetrieval(f.candidate.heading,'Fluid therapy: the catheter was placed.',
+  load('library/RetrievalQuality').searchRequirements(cs));
+ assert.equal(checked.status,'partial');
+});
+test('a broad outline ancestor does not close the fallback gate before final validation',async()=>{
+ const f=fixture('Fluid therapy: the catheter was placed.');let fallbacks=0;
+ const cs=[{source:'hypovolemia',terms:['hypovolemia'],class:'nosology',isMain:true},
+  {source:'fluid therapy',terms:['fluid therapy'],class:'procedure',isMain:true}];
+ f.candidate.heading='Fluid therapy';f.candidate.headingRaw='Fluid therapy [[Papich.pdf#page=363]]';
+ f.candidate.headingChain=['Hypovolemia'];f.candidate.sectionText='The catheter was placed.';
+ f.host.extendedPass={runQueryFallbackChain:async()=>{fallbacks++;return{extendedCandidates:[]};}};
+ const C=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',['filterAndFallbackCandidates'],{DebugLogger,...load('library/LibraryScoring'),...load('library/SearchEvidence')});
+ const collector=new C();collector.host=f.host;
+ const qs={plan:load('library/LibrarySearchPlanner').buildSearchPlan(cs,null),se:{unifiedExtendedPass:true,extendedPassMinCandidates:5}};
+ await collector.filterAndFallbackCandidates([f.candidate],cs,{}, {hits:[],source:'none'},[],qs);
+ assert.equal(fallbacks,1);assert.equal(f.candidate.retrievalQuality.status,'partial');
+});
 test('at most three candidates are read and direct results cause no reads',async()=>{
  const f=fixture('Unrelated text');await verifyCandidatePages(f.host,Array.from({length:9},()=>({...f.candidate})),concepts,f.qs);assert.equal(f.reads.length,3);
  f.reads.length=0;await verifyCandidatePages(f.host,[{...f.candidate,retrievalQuality:{status:'direct'}}],concepts,f.qs);assert.equal(f.reads.length,0);

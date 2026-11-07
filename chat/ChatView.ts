@@ -57,6 +57,7 @@ import type {
 import { isProposalAllGreen } from '../enrich/EnrichTypes';
 import type { LibraryCursor, ShelfEntry, ConceptLike } from '../library/LibraryRetriever';
 import { LIBRARY_CURSOR_VERSION, isSameCursorTarget } from '../library/LibraryRetriever';
+import { syncExpandedShelf } from '../library/ShelfNavigation';
 // [RSVP] Мост к RSVP Reading Flow (контракт v1): скорочтение глав библиотеки
 // и ответов ИИ. Ленивое обнаружение — в момент вызова, не при загрузке (§2.2).
 import { projectToRsvpWithNotice } from '../RsvpBridge';
@@ -4589,7 +4590,8 @@ export class ChatView extends ItemView {
     //  Паттерн — subscribeChapterMapReady: событие expansionReady из
     //  LibraryRetriever (полка мутируется in-place фоновым проходом) →
     //  обновить footer/модель сообщения → инкрементально обновить полку
-    //  (refreshShelfForMessage) → Notice «подгружено N глав» → отписка.
+    //  (refreshShelfForMessage). Несколько волн могут обновлять одну полку;
+    //  подписка живёт до смены запроса / закрытия представления.
     //  Stale-события (пользователь уже отправил новый запрос) фильтруются
     //  по isSameCursorTarget; replay-буфер покрывает подгрузку, случившуюся
     //  ДО подписки (окно assemble→updateSessionFromAssembled).
@@ -4605,28 +4607,19 @@ export class ChatView extends ItemView {
         const lr = this.plugin.libraryRetriever;
         if (!lr?.onExpansionReady) return;
 
-        // Replay: подгрузка уже случилась до подписки → применить сразу
-        // (shelf — мутированный массив из replay-буфера ретривера).
-        const replay = lr.getLastExpansionFor?.(cursorSnapshot.cursorId);
-        if (replay && replay.addedCount > 0) {
-            if (replay.shelf && cursorSnapshot.shelf !== replay.shelf) {
-                cursorSnapshot.shelf = replay.shelf;
-            }
-            this.applyExpansionToCursor(cursorSnapshot, cursorSnapshot, botMsgId, replay.addedCount);
-            return;
-        }
-
         this.expansionReadyUnsubscribe = lr.onExpansionReady((readyCursor, addedCount) => {
             // Ignore stale events (cursor replaced by a newer send) —
             // та же защита, что и в chapterMapReady-подписке.
             if (!isSameCursorTarget(readyCursor, cursorSnapshot)) return;
             this.applyExpansionToCursor(readyCursor, cursorSnapshot, botMsgId, addedCount);
-            // Событие одноразовое (один фоновый проход на запрос) — отписка.
-            if (this.expansionReadyUnsubscribe) {
-                this.expansionReadyUnsubscribe();
-                this.expansionReadyUnsubscribe = null;
-            }
         });
+        // Subscribe before replay so future waves are still observed. A zero
+        // count can mean an existing row gained stronger evidence.
+        const replay = lr.getLastExpansionFor?.(cursorSnapshot.cursorId);
+        if (replay) {
+            if (replay.shelf) syncExpandedShelf(cursorSnapshot, { ...cursorSnapshot, shelf: replay.shelf });
+            this.applyExpansionToCursor(cursorSnapshot, cursorSnapshot, botMsgId, replay.addedCount);
+        }
     }
 
     /** [HOTFIX-11] Применить подгрузку к снапшоту курсора + модели + UI. */
@@ -4639,9 +4632,7 @@ export class ChatView extends ItemView {
         // Полка мутирована in-place в readyCursor.shelf; снапшот может быть
         // копией ({...cursor} в «вся глава с вопросом») — переносим ссылку на
         // актуальный массив, чтобы footer/msg видели подгруженные записи.
-        if (cursorSnapshot.shelf !== readyCursor.shelf) {
-            cursorSnapshot.shelf = readyCursor.shelf;
-        }
+        syncExpandedShelf(cursorSnapshot, readyCursor);
         const msg = this.messages.find(m => m.id === botMsgId);
         this.lastLibraryFooter = buildFooterFromCursor(cursorSnapshot);
         if (msg) {
@@ -4649,10 +4640,9 @@ export class ChatView extends ItemView {
                 msg.libraryFooter = this.lastLibraryFooter;
             }
             if (msg.libraryContext?.cursor && msg.libraryContext.cursor !== cursorSnapshot) {
-                msg.libraryContext.cursor.shelf = cursorSnapshot.shelf;
+                syncExpandedShelf(msg.libraryContext.cursor, readyCursor);
             }
         }
-        new Notice(`Расширенный поиск: подгружено ${addedCount} глав(ы) на полку (📚)`, 5000);
         // Инкрементальное обновление полки в футере (открытый dropdown +
         // бейдж «+N»); сообщения без отрендеренного футера — просто модель.
         this.refreshShelfForMessage(botMsgId, addedCount);
@@ -5014,23 +5004,13 @@ export class ChatView extends ItemView {
             await this.buildSystemMessageForSend(rawQuestion, overrideSys, messagesToSend);
 
             // [HOTFIX-11 / Ф3] Подписка на фоновую подгрузку расширенного пасса:
-            // если движок отложил расширение (полка < N при живых кандидатах),
-            // ответ уже стримится по найденным кандидатам, а главы расширения
-            // придут событием expansionReady → Notice + бейдж «+N» + обновление
-            // полки (раньше пользователь просто ЖДАЛ весь каскад до старта
-            // ответа). Подписка живёт и во время стриминга — подгрузка видна
-            // сразу. Точка после buildSystemMessageForSend: библиотечный
-            // контекст (и курсор) уже собран, LLM-вызов ещё не начат.
+            // The background task may be scheduled but not yet running, so
+            // neither activeExpansionCursorId nor replay proves it exists.
+            // Subscribe for every library cursor; the next send/close removes it.
             {
                 const lr = this.plugin.libraryRetriever as any;
                 if (this.libraryCursor && botMsgId && lr?.onExpansionReady) {
-                    const cid = this.libraryCursor.cursorId;
-                    const running = lr.activeExpansionCursorId === cid;
-                    const replayed = typeof lr.getLastExpansionFor === 'function'
-                        && lr.getLastExpansionFor(cid) != null;
-                    if (running || replayed) {
-                        this.subscribeExpansionReady(this.libraryCursor, botMsgId);
-                    }
+                    this.subscribeExpansionReady(this.libraryCursor, botMsgId);
                 }
             }
 
