@@ -52,6 +52,31 @@ test('unconfirmed extracted text keeps the supplemental search synchronous', asy
  assert.equal(counts.linear, 1); assert.equal(counts.gather, 2); assert.equal(qs.deferredBodySearch, undefined);
 });
 
+test('a source-backed partial result releases linear work while preserving the missing qualifier', async () => {
+ const { p, counts } = contour();
+ const acute = { source: 'острая задержка мочи', terms: ['острая задержка мочи', 'задержка мочи'],
+  class: 'nosology', isMain: true, weight: 3, synonyms: [] };
+ p.host.plugin.bodySearchCache.searchBatch = async () => ({ matches: [{ ...match('a.md', 1), snippet: 'задержка мочи' }], conceptHitMask: [true] });
+ p.gatherDeepFromBodyMatches = async (_matches, _opts, bundle) => {
+  counts.gather++; bundle.hits = [{ filePath: 'a', heading: 'Задержка мочи', text: 'Задержка мочи у собаки.', pdfPage: 1 }];
+  bundle.cursor = { cursorId: 'c', shelf: [], currentIndex: 0 }; return bundle;
+ };
+ const qs = { se: { bodyLinearFallbackEnabled: true }, execution: new SearchExecution() };
+ const result = await p.tryBodyFallback([acute], { deepMode: true }, { hits: [], source: 'none' }, [], qs);
+ assert.equal(result.hits.length, 1); assert.equal(counts.linear, 0); assert.equal(typeof qs.deferredBodySearch, 'function');
+ const q = load('library/RetrievalQuality');
+ const quality = q.assessRetrieval('', result.hits[0].text, q.searchRequirements([acute]));
+ assert.equal(quality.status, 'partial'); assert.ok(quality.missing.includes('острый'));
+ for await (const _ of qs.deferredBodySearch()) {}
+ assert.equal(counts.linear, 1);
+});
+
+test('an explicit synchronous override keeps the body supplement before the result', async () => {
+ const { p, counts } = contour(), qs = { se: { bodyLinearFallbackEnabled: true, deferredExtendedPass: true }, execution: new SearchExecution() };
+ await p.tryBodyFallback([concept], { deepMode: true, deferredExtendedPass: false }, { hits: [], source: 'none' }, [], qs);
+ assert.equal(counts.linear, 1); assert.equal(qs.deferredBodySearch, undefined);
+});
+
 test('background shelf additions preserve selected source and never modify delivered hits', async () => {
  const events = [], host = { shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [(c,n) => events.push(n)] };
  const ext = new LibraryExtendedPass(host), current = { outlinePath: 'a', heading: 'A', score: 1 };

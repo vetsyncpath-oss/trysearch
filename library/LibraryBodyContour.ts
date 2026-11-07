@@ -1,4 +1,4 @@
-import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
+import { assessRetrieval, searchRequirements, isShelfAlternative, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 import { translationScopePredicate } from './LibrarySearchScope';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
@@ -333,12 +333,15 @@ export class LibraryBodyContour {
         qs.bodyLinearDeferred = false;
         const requirements = searchRequirements(concepts, qs);
         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
-        // Only release the first result when the actual extracted page, not
-        // just an index snippet, proves the query. Otherwise retain the old
-        // synchronous path and let the linear pass choose the answer.
-        const direct = result.hits.some(hit => assessRetrieval('', hit.text, requirements, query,
-            hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined)).status === 'direct');
-        if (!result.cursor || !direct) {
+        // An actual source-backed subject match can be delivered as a partial
+        // answer while missing qualifiers are searched in the background.
+        // Snippets alone, conflicts, and unrelated pages never qualify.
+        const usable = result.hits.some(hit => {
+            const quality = assessRetrieval('', hit.text, requirements, query,
+                hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+            return quality.status === 'direct' || isShelfAlternative(quality, requirements);
+        });
+        if (!result.cursor || !usable) {
             const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope));
             return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
                 all, opts, before, scoreTokens, concepts, qs, cursorSearchPath)) : result;
@@ -667,11 +670,16 @@ export class LibraryBodyContour {
                     if (bodyMatches.length > 0 && opts.forceBodySearch !== true && qs.se.bodyLinearFallbackEnabled !== false
                         && (!Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
                             || batch.conceptHitMask.every((hit: boolean) => hit))) {
-                        const requirements = allowDeferredSupplement && opts.deepMode === true && !opts.forceBook && qs.execution
+                        const deferredAllowed = opts.deferredExtendedPass !== undefined
+                            ? opts.deferredExtendedPass === true : qs.se.deferredExtendedPass !== false;
+                        const requirements = allowDeferredSupplement && deferredAllowed && opts.deepMode === true
+                            && opts.rescueRound !== true && !opts.forceBook && qs.execution
                             ? searchRequirements(concepts, qs) : [];
                         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
-                        const canDefer = requirements.length > 0 && bodyMatches.some(m =>
-                            assessRetrieval('', m.snippet, requirements, query).status === 'direct');
+                        const canDefer = requirements.length > 0 && bodyMatches.some(m => {
+                            const quality = assessRetrieval('', m.snippet, requirements, query);
+                            return quality.status === 'direct' || isShelfAlternative(quality, requirements);
+                        });
                         if (canDefer) {
                             qs.bodyLinearDeferred = true;
                             DebugLogger.lib?.info?.('body linear supplement deferred until after first verified result');

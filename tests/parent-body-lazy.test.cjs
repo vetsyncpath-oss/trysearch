@@ -37,6 +37,26 @@ test('warm postings jump directly to original body beyond the old first-120-page
  assert.deepEqual(f.reads.map(r=>r.pages),[[250]]);assert.equal(f.availableReads.length,0);
  assert.deepEqual(c.originalBodyEvidence.pages.map(p=>p.page),[250]);
 });
+test('parent and rescue rounds share version-guarded page reads only within the same query',async()=>{
+ const f=fixture({book:{length:1,texts:{1:'задержка мочи'}}});
+ const first=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([first],[main],f.qs),[first]);
+ const rescueQs={...f.qs,searchIncomplete:undefined,parentBodyContinuation:undefined};
+ const second=candidate('book');assert.deepEqual(await f.ext.verifyParentBodies([second],[main],rescueQs),[second]);
+ assert.equal(f.reads.length,1);
+ const newQuery={...f.qs,parentPageTextMemo:undefined,execution:new SearchExecution()};
+ await f.ext.verifyParentBodies([candidate('book')],[main],newQuery);
+ assert.equal(f.reads.length,2);
+});
+test('a same-stat edit invalidates page text shared with a rescue round',async()=>{
+ const f=fixture({book:{length:1,texts:{1:'задержка мочи'}}}),handlers=new Map();
+ f.host.app={vault:{on:(event,cb)=>handlers.set(event,cb),getAbstractFileByPath:path=>f.files.get(path),cachedRead:async()=>''}};
+ await f.ext.verifyParentBodies([candidate('book')],[main],f.qs);
+ f.host.pdfHelper.getTranslationForPages=async(_file,requested)=>{
+  f.reads.push({path:'book.pdf.md',pages:requested});return new Map([[1,'нормальная анатомия']]);};
+ handlers.get('modify')(f.files.get('book.pdf.md'));
+ const fresh=candidate('book');assert.equal(await f.ext.verifyParentBodies([fresh],[main],{...f.qs}),null);
+ assert.equal(fresh.originalBodyEvidence.status,'not-found');assert.equal(f.reads.length,2);
+});
 test('the rarer species drives parent body reads while the main concept remains mandatory',async()=>{
  const items=[concept('ретикулоциты','laboratory',true),concept('кролики','species')];
  const f=fixture({book:{length:700,postings:new Map([['кролики',[250]],['ретикулоциты',[600]]]),texts:{250:'Кролики',600:'Ретикулоциты'}}},

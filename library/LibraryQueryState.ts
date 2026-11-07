@@ -36,6 +36,8 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import type { SearchExecution } from './SearchExecution';
 
 export interface QueryState {
+    /** Version-guarded page text shared by parent and rescue rounds of this query. */
+    parentPageTextMemo?: { entries: Map<string, { text: string | undefined; bytes: number; current: () => boolean }>; bytes: number };
     /** Per-request linear page results. Shared with rescue, never shared across requests. */
     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
     /** Supplemental linear search, continued after a verified foreground hit. */

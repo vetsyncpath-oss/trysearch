@@ -103,25 +103,26 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     const contentCache = new Map<string, string>();
     // Bound this temporary cache as well as the shared document store. Missing pages
     // are memoized only within this query; a later query can retry them.
-    const textCache = new Map<string, { text: string | undefined; bytes: number; current: () => boolean }>();
-    let cacheBytes = 0, next = 0, firstSweep = true, firstConfirmedMs: number | undefined;
+    const memo = qs.parentPageTextMemo ??= { entries: new Map(), bytes: 0 };
+    const textCache = memo.entries;
+    let next = 0, firstSweep = true, firstConfirmedMs: number | undefined;
     let pageBudget = background ? Infinity : PARENT_BODY_LIMITS.pages;
     const stats = { prepared: 0, checkedPages: 0, indexedPages: 0, fallbackPages: 0, pageLoads: 0, batches: 0 };
     const cachedText = (key: string) => {
         const cached = textCache.get(key);
         if (cached && !cached.current()) {
-            cacheBytes -= cached.bytes; textCache.delete(key); return undefined;
+            memo.bytes -= cached.bytes; textCache.delete(key); return undefined;
         }
         return cached;
     };
     const cacheText = (key: string, text: string | undefined, current: () => boolean): void => {
         const bytes = (text?.length ?? 0) * 2 + key.length * 2 + 64;
         if (bytes > PARENT_BODY_LIMITS.cachedBytes) return;
-        cacheBytes -= textCache.get(key)?.bytes ?? 0;
-        textCache.delete(key); textCache.set(key, { text, bytes, current }); cacheBytes += bytes;
-        while (textCache.size > PARENT_BODY_LIMITS.cachedPages || cacheBytes > PARENT_BODY_LIMITS.cachedBytes) {
+        memo.bytes -= textCache.get(key)?.bytes ?? 0;
+        textCache.delete(key); textCache.set(key, { text, bytes, current }); memo.bytes += bytes;
+        while (textCache.size > PARENT_BODY_LIMITS.cachedPages || memo.bytes > PARENT_BODY_LIMITS.cachedBytes) {
             const oldest = textCache.keys().next().value!;
-            cacheBytes -= textCache.get(oldest)!.bytes; textCache.delete(oldest);
+            memo.bytes -= textCache.get(oldest)!.bytes; textCache.delete(oldest);
         }
     };
     for (const c of candidates) {
@@ -230,7 +231,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 if (!requested.length && !route.proof.checkedPages) requested = [route.fallbackPage];
                 if (!requested.length) { route.done = true; publishEvidence(route); return; }
             }
-            const keys = requested.map(page => JSON.stringify([route.trans.path, route.trans.stat.mtime, route.trans.stat.size, page]));
+            const keys = requested.map(page => JSON.stringify([route.trans.path, route.trans.stat.mtime, route.trans.stat.size, route.pdf.path, page]));
             const missing = requested.filter((_, i) => !cachedText(keys[i]));
             let loaded = new Map<number, string>();
             if (missing.length) {
@@ -336,7 +337,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             pending: pending(), unverifiedBeyondBudget: allRoutes.length - ranked.length,
             driver: plan.driver?.concept.source, required: required.map(i => concepts[i].source),
             phase: qs.deferredCtx ? 'deferred' : 'foreground', passMs: Date.now() - passStarted,
-            firstConfirmedMs, cachedPages: textCache.size, textCacheBytes: cacheBytes, ...stats });
+            firstConfirmedMs, cachedPages: textCache.size, textCacheBytes: memo.bytes, ...stats });
         markUnresolvedRoutes();
         return output.length ? output : null;
     };

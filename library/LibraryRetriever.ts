@@ -1613,7 +1613,64 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // поведение байт-в-байт); внутренние guard'ы/try/catch — в стейдже
             // (K24: раунд 2 — замыкание в gatherInner МИМО обёртки).
             let bundle = bundle0;
-            if (qs.se.rescueEnabled === true && opts.rescueRound !== true
+            // A source-backed partial body result is useful immediately. Keep
+            // its delivered context stable; complete the remaining linear
+            // waves and only then run rescue/terminal retrieval for the shelf.
+            // Explicit full search, scoped searches and empty results retain
+            // their synchronous semantics.
+            const progressivePartial = opts.deepMode === true && opts.forceBodySearch !== true
+                && !opts.forceBook && opts.rescueRound !== true && !!qs.deferredBodySearch
+                && !!bundle0.cursor && bundle0.hits.some(h => h.retrievalQuality?.status === 'partial');
+            if (progressivePartial) {
+                const bodyTask = qs.deferredBodySearch!;
+                const retriever = this;
+                const snapshot: LibraryBundle = { ...bundle0, hits: bundle0.hits.map(hit => ({ ...hit })),
+                    alternatives: bundle0.alternatives?.map(alt => ({ ...alt })),
+                    cursor: bundle0.cursor ? { ...bundle0.cursor, shelf: bundle0.cursor.shelf.map(entry => ({ ...entry })) } : undefined,
+                    qualityDiagnostics: bundle0.qualityDiagnostics ? { ...bundle0.qualityDiagnostics,
+                        rejected: [...bundle0.qualityDiagnostics.rejected] } : undefined };
+                qs.deferredBodySearch = async function* () {
+                    try {
+                        yield* bodyTask();
+                    } catch (error) {
+                        // A failed body wave is incomplete, not proof of absence;
+                        // still allow independently useful rescue/terminal work.
+                        qs.execution?.check();
+                        qs.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                        bundle0.searchIncomplete ??= qs.searchIncomplete;
+                        DebugLogger.lib.warn('progressive body waves failed', { error: String(error) });
+                    }
+                    qs.execution?.check();
+                    const backgroundQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined,
+                        deferredCtx: null, parentBodyContinuation: undefined, deferredPassScheduled: false,
+                        supplementalBundle: undefined };
+                    if (backgroundQs.se.rescueEnabled === true) {
+                        const rescued = await retriever.rescue.maybeRescue(input, opts, backgroundQs, snapshot,
+                            (roundOpts: LibraryGatherOptions) => {
+                                const roundQs: QueryState = { ...backgroundQs, extendedPassTried: false, deferredCtx: null,
+                                    parentBodyContinuation: undefined, deferredBodySearch: undefined,
+                                    deferredPassScheduled: false, supplementalBundle: undefined };
+                                (roundQs as any).rescueRound = true;
+                                return retriever.gatherInner(input, roundOpts, roundQs).then(result =>
+                                    retriever.finalizeQueryQuality(result, roundQs));
+                            });
+                        if (rescued.cursor?.shelf.length) yield rescued.cursor.shelf;
+                    }
+                    qs.execution?.check();
+                    if (backgroundQs.se.obsidianTerminalFallbackEnabled !== false && backgroundQs.resolvedConcepts?.length
+                        && !(opts.forceLibraryMode === true && opts.forceBodySearch !== true)
+                        && !isLowConfidenceMainAnchor(backgroundQs.resolvedConcepts)) {
+                        const fallback = await retriever.obsidianFallback.tryObsidianSearchFallback(
+                            backgroundQs.resolvedConcepts, opts, freshSearchBundle(snapshot), backgroundQs);
+                        if (fallback.hits.length) {
+                            const checked = await retriever.finalizeQueryQuality(fallback, backgroundQs);
+                            if (checked.cursor?.shelf.length) yield checked.cursor.shelf;
+                        }
+                    }
+                };
+                DebugLogger.lib.info('progressive search: partial result ready; remaining body and recovery deferred');
+            }
+            if (!progressivePartial && qs.se.rescueEnabled === true && opts.rescueRound !== true
                 && bundle0 && Array.isArray(bundle0.hits)) {
                 // [F1 FIX / ВОЛНА 5] Раунд 2 работает с КЛОНОМ per-round полей qs
                 // (эталон: ComparisonSearch:135-136, InChapterSearch:288; общий qs
@@ -1683,7 +1740,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // post-терминальная полка видна endTrace (воронка честна — паттерн
             // волны 6); maybeLaunchDeferredExtendedPass ниже не конфликтует
             // (guard deferredCtx/source — §5.5 дизайна).
-            if (bundle && Array.isArray(bundle.hits)
+            if (!progressivePartial && bundle && Array.isArray(bundle.hits)
                     && !bundle.hits.some(h => h.retrievalQuality?.status === 'direct')
                     && qs.resolvedConcepts && qs.resolvedConcepts.length > 0
                     // [FIX P3-37 / OVERHAUL] forceBodySearch побеждает
