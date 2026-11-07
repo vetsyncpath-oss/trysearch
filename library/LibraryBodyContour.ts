@@ -318,6 +318,14 @@ export class LibraryBodyContour {
         const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
         if (bodyMatches.length === 0) return null;
 
+        // The cache may return hundreds of pages. Resolve the first 20 ranked
+        // source files before opening the rest; keep every remaining indexed
+        // match for the background shelf. This changes ordering, not scope.
+        const firstFiles = new Set(qs.bodyLinearDeferred
+            ? [...new Set(bodyMatches.map(m => m.transFilePath))].slice(0, 20) : []);
+        const firstMatches = firstFiles.size ? bodyMatches.filter(m => firstFiles.has(m.transFilePath)) : bodyMatches;
+        const remainingMatches = firstFiles.size ? bodyMatches.filter(m => !firstFiles.has(m.transFilePath)) : [];
+
         // [W-5 / B-9 / Э1.7] Единое условие для бандла и курсора (пустой
         // scopeFiles = фактический полный обход → честная метка 'body').
         bundle.searchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0 ? 'domain' : 'body';
@@ -328,7 +336,7 @@ export class LibraryBodyContour {
         const cursorSearchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0
             ? 'domain' as const : 'body' as const;
         const result = await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
-            bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath));
+            firstMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath));
         if (!qs.bodyLinearDeferred) return result;
         qs.bodyLinearDeferred = false;
         const requirements = searchRequirements(concepts, qs);
@@ -349,6 +357,19 @@ export class LibraryBodyContour {
         const self = this;
         qs.deferredBodySearch = async function* () {
             const bgQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined, bodyLinearDeferred: false };
+            const remainingFiles = [...new Set(remainingMatches.map(m => m.transFilePath))];
+            for (let offset = 0; offset < remainingFiles.length; offset += 20) {
+                qs.execution?.check();
+                const files = new Set(remainingFiles.slice(offset, offset + 20));
+                const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
+                const remaining = await awaitSearch(qs.execution, () => self.bodyBuildShelf(remainingMatches.filter(m => files.has(m.transFilePath)), scoreTokens, concepts, {
+                    execution: qs.execution, reverseLookupLimit: maxHits * 5, queryState: bgQs,
+                    kindWarmup: qs.se.kindAwareCollection === true,
+                    concentrationMode: qs.se.deepSearchConcentrationMode === true,
+                    maxHits, forceBook: opts.forceBook, requirements, qualityQuery: query,
+                }));
+                yield remaining.shelf;
+            }
             const paths = [...new Set<string>(self.host.translationIndex.getAllTransPathsSync())]
                 .filter(translationScopePredicate(domainScope?.scopeFiles));
             const priority = new Set(bodyMatches.map(m => m.transFilePath));

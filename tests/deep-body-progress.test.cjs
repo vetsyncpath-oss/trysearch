@@ -41,6 +41,23 @@ test('background search covers the scope in separate waves rather than stopping 
  assert.deepEqual(new Set(batches.flat()), new Set(paths));
 });
 
+test('the first body result resolves at most 20 indexed files and the rest reach the shelf', async () => {
+ const { p } = contour(), paths = Array.from({ length: 45 }, (_, i) => `f${i}.translations.md`);
+ const matches = paths.map(path => match(path, 1)); let firstWave;
+ p.host.translationIndex.getAllTransPathsSync = () => paths;
+ p.host.plugin.bodySearchCache.searchBatch = async files => ({ matches: matches.filter(m => files.includes(m.transFilePath)), conceptHitMask: [true] });
+ p.host.translationIndex.findRareTerms = async () => [];
+ p.gatherDeepFromBodyMatches = async (found, _opts, bundle) => {
+  firstWave = found.map(m => m.transFilePath); bundle.hits = [{ filePath: 'f0', heading: 'needle', text: 'needle', pdfPage: 1 }];
+  bundle.cursor = { cursorId: 'c', shelf: [], currentIndex: 0 }; return bundle;
+ };
+ const qs = { se: { bodyLinearFallbackEnabled: true }, execution: new SearchExecution() };
+ await p.tryBodyFallback([concept], { deepMode: true }, { hits: [], source: 'none' }, [], qs);
+ assert.deepEqual(firstWave, paths.slice(0, 20));
+ const emitted = []; for await (const shelf of qs.deferredBodySearch()) emitted.push(...shelf.map(e => e.outlinePath));
+ assert.ok(paths.slice(20).every(path => emitted.includes(path)));
+});
+
 test('unconfirmed extracted text keeps the supplemental search synchronous', async () => {
  const { p, counts } = contour('unrelated text'), qs = { se: { bodyLinearFallbackEnabled: true }, execution: new SearchExecution() };
  // Remove the matching heading too: it must not prove the query by itself.
