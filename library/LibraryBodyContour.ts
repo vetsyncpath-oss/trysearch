@@ -356,7 +356,12 @@ export class LibraryBodyContour {
         }
         const self = this;
         qs.deferredBodySearch = async function* () {
-            const bgQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined, bodyLinearDeferred: false };
+            // Keep earlier incompleteness visible while the continuation runs,
+            // but measure the new waves independently so successful coverage
+            // can eventually clear the original linear-budget warning.
+            const originalIncomplete = qs.searchIncomplete;
+            const bgQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined,
+                bodyLinearDeferred: false, searchIncomplete: undefined };
             const remainingFiles = [...new Set(remainingMatches.map(m => m.transFilePath))];
             for (let offset = 0; offset < remainingFiles.length; offset += 20) {
                 qs.execution?.check();
@@ -391,6 +396,11 @@ export class LibraryBodyContour {
                     maxHits, forceBook: opts.forceBook, requirements, qualityQuery: query,
                 }));
                 yield built.shelf;
+            }
+            if (!bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete
+                && (originalIncomplete.reason === 'linear-files' || originalIncomplete.reason === 'unindexed-files')) {
+                if (qs.searchIncomplete === originalIncomplete) qs.searchIncomplete = undefined;
+                if (result.searchIncomplete === originalIncomplete) result.searchIncomplete = undefined;
             }
         };
         return result;
@@ -453,6 +463,10 @@ export class LibraryBodyContour {
                     qs.searchIncomplete = detail;
             },
             maxResults: maxHits * 5,
+            // Also bound phase 2 on a warm file-terms cache. Without this,
+            // the 60-file L1 warm-up limit did not prevent scanning every
+            // already cached file for a common term.
+            maxFilesToScan: LINEAR_L1_MAX_FILES_DEFAULT,
             minConcepts,
             // [P0-b / §10.3 стадии 4–5] full-AND v2 + драйверные кандидаты.
             hardConceptIdx: planHardIdx,
@@ -463,9 +477,8 @@ export class LibraryBodyContour {
             // поле из этих opts.
             referencesPolicy: qs.se.bodyReferencesPolicy === 'badge' ? 'badge' : 'exclude',
         };
-        if (opts.forceBodySearch === true || exhaustiveSupplement) {
-            // The explicit/automatic full pass must not stop at the ordinary
-            // default cold-cache budget or at exact-index candidate postings.
+        if (exhaustiveSupplement) {
+            // An explicit background wave covers its entire scoped batch.
             bodySearchOpts.fullScan = true;
             bodySearchOpts.maxFilesToScan = Number.MAX_SAFE_INTEGER;
         }
@@ -500,6 +513,17 @@ export class LibraryBodyContour {
         if (domainScope?.scopeFiles && domainScope.scopeFiles.length > 0) {
             bodySearchOpts.scopeFiles = domainScope.scopeFiles;
         }
+
+        // For linear text verification a multiword, unindexed species/breed
+        // can safely anchor the chapter even though its document frequency is
+        // unknown. Keep the indexed engine's original driver: an absent posting
+        // there is not evidence that the phrase is absent from the text.
+        const specificUnindexedSpecies = plan?.R_hard.find(p => p.unindexed
+            && p.concept.class === 'species'
+            && p.concept.source.trim().split(/\s+/u).filter(w => w.length >= 3).length >= 2);
+        const linearSearchOpts = specificUnindexedSpecies && planHardIdx && planHardIdx.length > 1
+            ? { ...bodySearchOpts, driverConceptIdx: specificUnindexedSpecies.idx }
+            : bodySearchOpts;
 
         // [C-1+C-2 FIX] Использовать BodySearchCache если включён и доступен.
         // Раньше: всегда вызывался translationIndex.findRareTerms — persistent cache
@@ -615,7 +639,7 @@ export class LibraryBodyContour {
                         const minConceptsPartial = Math.min(minConcepts, uncovered.length);
                         const partialMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(
                             uncovered, {
-                                ...bodySearchOpts,
+                                ...linearSearchOpts,
                                 forceLinear: true,
                                 // This is a supplemental pass, not the explicit
                                 // exhaustive fallback used after a cache miss.
@@ -688,7 +712,8 @@ export class LibraryBodyContour {
                     // A global concept mask does not establish coverage of
                     // every file. When all concepts have postings somewhere,
                     // run a bounded vocabulary pass for independent recall.
-                    if (bodyMatches.length > 0 && opts.forceBodySearch !== true && qs.se.bodyLinearFallbackEnabled !== false
+                    if (bodyMatches.length > 0 && qs.se.bodyLinearFallbackEnabled !== false
+                        && (opts.forceBodySearch !== true || allowDeferredSupplement || exhaustiveSupplement)
                         && (!Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
                             || batch.conceptHitMask.every((hit: boolean) => hit))) {
                         const deferredAllowed = opts.deferredExtendedPass !== undefined
@@ -698,7 +723,11 @@ export class LibraryBodyContour {
                             ? searchRequirements(concepts, qs) : [];
                         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
                         const canDefer = requirements.length > 0 && bodyMatches.some(m => {
-                            const quality = assessRetrieval('', m.snippet, requirements, query);
+                            const chapter = m.chapterEvidence;
+                            const context = chapter?.verified === true
+                                ? { chapter, pages: chapter.pages.map(p => ({ page: p.page, text: p.snippet })) }
+                                : undefined;
+                            const quality = assessRetrieval('', m.snippet, requirements, query, context);
                             return quality.status === 'direct' || isShelfAlternative(quality, requirements);
                         });
                         if (canDefer) {
@@ -706,7 +735,7 @@ export class LibraryBodyContour {
                             DebugLogger.lib?.info?.('body linear supplement deferred until after first verified result');
                         } else try {
                             const linear = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, {
-                                ...bodySearchOpts, forceLinear: true,
+                                ...linearSearchOpts, forceLinear: true,
                                 fullScan: exhaustiveSupplement,
                                 maxFilesToScan: exhaustiveSupplement ? Number.MAX_SAFE_INTEGER : LINEAR_L1_MAX_FILES_DEFAULT,
                             }));
@@ -747,7 +776,7 @@ export class LibraryBodyContour {
                         qs.bodyCacheAliasDiag = batch.aliasDiagnostics;
                         if (qs.se.bodyLinearFallbackEnabled !== false || opts.forceBodySearch === true) {
                             const tLinear = Date.now();
-                            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
+                            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, linearSearchOpts));
                             // Кеш ВКЛЮЧЁН и searchInFiles отработал — emergency-IDF
                             // законен (статистика кеша доступна; паритет с веткой
                             // transPaths-пусто выше).
@@ -762,7 +791,7 @@ export class LibraryBodyContour {
                     }
                 } else {
                     // transPaths пуст (translation plugin не загружен?) — fallback
-                    bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
+                    bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, linearSearchOpts));
                     // [Э5.11 / U-7] Кеш ВКЛЮЧЁН (useCache=true) — emergency-IDF
                     // законен: статистика кеша доступна.
                     await awaitSearch(qs.execution, () => this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs));
@@ -772,7 +801,7 @@ export class LibraryBodyContour {
                 DebugLogger.lib?.warn?.('tryBodyFallback: BodySearchCache failed, falling back to TranslationIndex', {
                     error: e instanceof Error ? e.message : String(e),
                 });
-                bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
+                bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, linearSearchOpts));
                 // [Э5.11 / U-7] Кеш ВКЛЮЧЁН, но searchInFiles упал — emergency-IDF
                 // на доступной статистике (get мог сработать для отдельных файлов).
                 await awaitSearch(qs.execution, () => this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs));
@@ -785,7 +814,26 @@ export class LibraryBodyContour {
             // кеш (устаревшая статистика + скрытый I/O). Теперь: флаг выключен →
             // скоринг линейного движка дословный, без IDF-переоценки.
             // (Кеш включён, но отказал — emergency-IDF выполняется в catch выше.)
-            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
+            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, linearSearchOpts));
+        }
+
+        // A bounded linear first pass can also seed a continuing search. Do
+        // not schedule one when no source was found: report the incomplete
+        // scope rather than silently claiming exhaustive negative evidence.
+        if (!qs.bodyLinearDeferred && !exhaustiveSupplement && allowDeferredSupplement
+            && opts.deepMode === true && opts.rescueRound !== true && !opts.forceBook
+            && qs.execution && qs.searchIncomplete && bodyMatches.length > 0
+            && (opts.deferredExtendedPass !== undefined ? opts.deferredExtendedPass : qs.se.deferredExtendedPass !== false)) {
+            const requirements = searchRequirements(concepts, qs);
+            const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            if (requirements.length && bodyMatches.some(m => {
+                const chapter = m.chapterEvidence;
+                const context = chapter?.verified === true
+                    ? { chapter, pages: chapter.pages.map(p => ({ page: p.page, text: p.snippet })) }
+                    : undefined;
+                const quality = assessRetrieval('', m.snippet, requirements, query, context);
+                return quality.status === 'direct' || isShelfAlternative(quality, requirements);
+            })) qs.bodyLinearDeferred = true;
         }
 
         // [ВОЛНА 10 / DOMAIN-R2] Пустой гейт принадлежит вызывающим:

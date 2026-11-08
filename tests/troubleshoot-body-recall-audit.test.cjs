@@ -67,3 +67,38 @@ test('a linear file cap is reported even if every file already has vocabulary',a
  await p.findRareTerms([concept],{minConcepts:1,maxFilesToScan:1,onIncomplete:r=>reports.push(r)});
  assert.ok(reports.some(r=>r.remaining===1));assert.equal(p.queryCache.size,0);
 });
+
+test('forced body search bounds a warm common-term corpus and reports unchecked files',async()=>{
+ const Index=methodClass('library/BodySearch.ts','TranslationIndex',['findRareTerms','scoreMatch','scoreFilesFromTermsCache','hashConcepts'],
+  {...u,...score,...chapter,DebugLogger,pickLinearSource:()=> 'L1'});
+ const paths=Array.from({length:90},(_,i)=>`book-${i}.md`),index=new Index(),seen=[];
+ Object.assign(index,{plugin:{settings:{}},queryCache:new Map(),fileTermsGen:1,MAX_QUERY_CACHE:32,
+  fileTermsCache:new Map(paths.map(p=>[p,new Set(['needle'])])),getBodySearchCache:()=>null,
+  getAllTransPaths:()=>paths,buildFileTermsForCandidates:async()=>{},
+  parseFile:async path=>{seen.push(path);return {pdfPath:path+'.pdf',pages:new Map([[1,{ru:'needle',en:''}]])};}});
+ const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['acquireBodyMatches'],
+  {...u,...planner,DebugLogger,isMainConcept:c=>c.isMain===true});
+ const contour=new C(),qs={se:{bodyLinearFallbackEnabled:true}};
+ contour.host={DEFAULT_MAX_HITS:100,plugin:{settings:{bodySearchCacheEnabled:false}},translationIndex:index};
+ const hits=await contour.acquireBodyMatches([concept],{forceBodySearch:true},qs);
+ assert.equal(seen.length,60);assert.equal(hits.length,60);
+ assert.deepEqual(qs.searchIncomplete,{reason:'linear-files',total:90,remaining:30});
+});
+
+test('an unindexed multiword breed anchors the linear chapter, while the indexed lane retains its known driver',async()=>{
+ const common={source:'тромбоциты',terms:['тромбоциты'],class:'laboratory',isMain:true,weight:3};
+ const breed={source:'кавалер кинг чарльз спаниель',terms:['кавалер кинг чарльз спаниель'],class:'species',isMain:false,weight:1};
+ const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['acquireBodyMatches'],
+  {...u,...planner,DebugLogger,isMainConcept:c=>c.isMain===true});
+ const p=new C();let indexDriver,linearDriver;
+ p.emergencyIdfRerank=async()=>{};
+ p.host={DEFAULT_MAX_HITS:5,plugin:{settings:{},bodySearchCache:{getDfCorpus:()=>({df:new Map([['тромбоциты',500]]),corpusPages:1000}),
+  searchBatch:async(_paths,_concepts,opts)=>{indexDriver=opts.driverConceptIdx;return {matches:[],conceptHitMask:[false,false]};}}},
+  chapterMap:{resolveConcentrationChapterForPdfPage:async()=>null},
+  translationIndex:{getAllTransPathsSync:()=>['book'],findRareTerms:async(_c,opts)=>{linearDriver=opts.driverConceptIdx;return [];}}};
+ await p.acquireBodyMatches([common,breed],{}, {se:{bodyLinearFallbackEnabled:true}});
+ assert.equal(indexDriver,0);assert.equal(linearDriver,1);
+ const pages=await chapter.chapterCandidatePages('book',[2],Array.from({length:100},(_,i)=>i+1),
+  async(_pdf,page)=>page<=3?{from:1,to:3}:{from:4,to:100});
+ assert.deepEqual([...pages],[1,2,3]);
+});

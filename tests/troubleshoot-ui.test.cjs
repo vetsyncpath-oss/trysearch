@@ -51,8 +51,37 @@ function setupDropdown() {
   const input = dropdown.querySelector('.ai-lib-shelf-search-input');
   const key = name => input.listeners.keydown({ key: name, preventDefault() {} });
   const inputText = text => { input.value = text; input.listeners.input(); };
-  return { restore, ui, live, root, dropdown, input, key, inputText, entry, switched: () => switched };
+  return { restore, ui, live, root, dropdown, input, key, inputText, entry, timers, switched: () => switched };
 }
+
+test('large live shelves render in pages while filtering still searches all entries', () => {
+  const f=setupDropdown();
+  try {
+    f.live.shelf=Array.from({length:205},(_,i)=>f.entry(`Result ${i}`,i+1));
+    f.ui.activeShelfDropdown.renderList();
+    const list=f.dropdown.querySelector('.ai-lib-shelf-list-container');
+    assert.equal(list.all('rendered').length,40);
+    const more=list.querySelector('.ai-lib-shelf-show-more');assert.ok(more);more.onclick({stopPropagation(){}});
+    assert.equal(list.all('rendered').length,80);
+    f.inputText('Result 204');f.key('Enter');
+    assert.equal(f.switched().heading,'Result 204');assert.equal(list.all('rendered').length,1);
+  } finally { f.restore(); }
+});
+
+test('background updates are coalesced, preserve scroll position and do not repaint a closed dropdown', () => {
+  const f=setupDropdown();
+  try {
+    const list=f.dropdown.querySelector('.ai-lib-shelf-list-container');list.scrollTop=45;
+    const active=f.ui.activeShelfDropdown;const before=f.timers.size;
+    f.live.shelf.push(f.entry('Later',2));active.scheduleRefresh();active.scheduleRefresh();
+    assert.equal(f.timers.size,before+1);
+    const pending=[...f.timers.entries()].at(-1);f.timers.delete(pending[0]);pending[1]();
+    assert.equal(list.scrollTop,45);assert.equal(list.all('rendered').length,2);
+    active.scheduleRefresh();f.dropdown.isConnected=false;
+    const closed=[...f.timers.entries()].at(-1);f.timers.delete(closed[0]);closed[1]();
+    assert.equal(list.all('rendered').length,2);
+  } finally { f.restore(); }
+});
 
 test('bulk controls really toggle children as well as parent flags', async () => {
   const flags = [{ flag: 'parent' }, { flag: 'child', requires: 'parent' }];

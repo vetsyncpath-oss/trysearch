@@ -2626,6 +2626,10 @@ outline-offset: -2px;
 max-height: 60vh;
 overflow-y: auto;
 }
+.ai-chat-view .ai-lib-shelf-show-more {
+display: block;
+margin: 0.5em auto;
+}
 
 
 /* ============================================================================

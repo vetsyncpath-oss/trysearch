@@ -1199,12 +1199,12 @@ export class TranslationIndex {
         let unreadableFiles = 0;
         // The global query cache deliberately excludes incomplete searches. Keep
         // completed *individual files* within this request instead, so rescue
-        // can scan new files without rereading the previous wave. Chapter mode
-        // depends on live outline boundaries, and fullScan has different pruning.
+        // and exhaustive background waves do not reread the previous wave.
+        // Chapter mode depends on live outline boundaries and is kept separate.
         const memoGeneration = this.fileTermsGen;
-        const memoKey = !chapterMode && !opts.fullScan && opts.linearScanMemo
+        const memoKey = !chapterMode && opts.linearScanMemo
             ? this.hashConcepts(concepts, { ...opts, scopeFiles: undefined, maxFilesToScan: undefined,
-                maxResults: undefined, forceLinear: undefined }) : undefined;
+                maxResults: undefined, forceLinear: undefined, fullScan: undefined }) : undefined;
         let fileMemo = memoKey ? opts.linearScanMemo!.get(memoKey) : undefined;
         if (memoKey && !fileMemo) {
             fileMemo = new Map();
@@ -1228,6 +1228,10 @@ export class TranslationIndex {
             if (remembered) {
                 matches.push(...remembered.map(m => ({ ...m, perConcept: m.perConcept?.slice() })));
                 filesReused++;
+                if (opts.fullScan && matches.length > maxResults * 5) {
+                    matches.sort((a, b) => b.score - a.score);
+                    matches.length = maxResults * 5;
+                }
                 continue;
             }
 

@@ -2303,7 +2303,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // Uses buildChapterMapInBackground (unified method) — populates both
             // cursor.chapterMap AND chapter text cache in one pass.
             if (bundle.cursor && bundle.source === 'library') {
-                void this.buildChapterMapInBackground(bundle.cursor);
+                void this.buildChapterMapInBackground(bundle.cursor, qs.execution?.signal);
             }
 
             DebugLogger.lib.info('gather() complete', {
@@ -2415,8 +2415,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     }
 
     /** [Э3.3] Делегат → LibraryChapterMapIndex.buildChapterMapInBackground (перенос, карта §5.1); тип возврата выводится. */
-    public async buildChapterMapInBackground(cursor: LibraryCursor) {
-        return this.chapterMap.buildChapterMapInBackground(cursor);
+    public async buildChapterMapInBackground(cursor: LibraryCursor, signal?: AbortSignal) {
+        return this.chapterMap.buildChapterMapInBackground(cursor, signal);
     }
 
     /** [Э3.3] Делегат → LibraryChapterMapIndex.listOutlineFiles (перенос, карта §5.1); тип возврата выводится. */

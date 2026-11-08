@@ -36,3 +36,12 @@ test('memo does not reuse evidence across source generation or changed matching 
  await obj.findRareTerms([concept], opts);
  assert.deepEqual(reads, ['a.md', 'a.md', 'a.md']);
 });
+
+test('a full background wave reuses files checked by the bounded foreground pass', async () => {
+ const { obj, reads } = index(), memo = new Map();
+ const opts = { minConcepts: 1, forceLinear: true, linearScanMemo: memo };
+ await obj.findRareTerms([concept], { ...opts, maxFilesToScan: 1 });
+ const result = await obj.findRareTerms([concept], { ...opts, fullScan: true, scopeFiles: ['a.md', 'b.md'] });
+ assert.deepEqual(reads, ['a.md', 'b.md']);
+ assert.deepEqual(result.map(m => m.transFilePath), ['a.md', 'b.md']);
+});

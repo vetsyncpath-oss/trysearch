@@ -41,6 +41,35 @@ test('background search covers the scope in separate waves rather than stopping 
  assert.deepEqual(new Set(batches.flat()), new Set(paths));
 });
 
+test('force deep delivers an indexed first result and checks the rest in bounded waves', async () => {
+ const { p, counts } = contour(), paths = Array.from({ length: 45 }, (_, i) => `f${i}.translations.md`), scopes = [];
+ p.host.translationIndex.getAllTransPathsSync = () => paths;
+ p.host.plugin.bodySearchCache.searchBatch = async files => ({ matches: [match(files[0], 1)], conceptHitMask: [true] });
+ p.host.translationIndex.findRareTerms = async (_concepts, opts) => { scopes.push(opts.scopeFiles); return []; };
+ const qs = { se: { bodyLinearFallbackEnabled: true }, execution: new SearchExecution() };
+ const result = await p.tryBodyFallback([concept], { deepMode: true, forceBodySearch: true }, { hits: [], source: 'none' }, [], qs);
+ assert.equal(result.hits.length,1);assert.equal(counts.linear,0);assert.equal(typeof qs.deferredBodySearch,'function');
+ for await (const _ of qs.deferredBodySearch()) {}
+ assert.deepEqual(scopes.map(s=>s.length),[20,20,5]);
+});
+
+test('a completed linear continuation clears only its initial budget warning', async () => {
+ const {p}=contour(), qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution()};
+ const initial={reason:'linear-files',total:10,remaining:8};qs.searchIncomplete=initial;
+ const result=await p.tryBodyFallback([concept],{deepMode:true},{hits:[],source:'none',searchIncomplete:initial},[],qs);
+ assert.equal(result.searchIncomplete,initial);
+ for await (const _ of qs.deferredBodySearch()) {}
+ assert.equal(qs.searchIncomplete,undefined);assert.equal(result.searchIncomplete,undefined);
+});
+
+test('a disabled linear supplement cannot claim the remaining files were verified', async () => {
+ const {p}=contour(), initial={reason:'linear-files',total:10,remaining:8};
+ const qs={se:{bodyLinearFallbackEnabled:false},execution:new SearchExecution(),searchIncomplete:initial};
+ const result=await p.tryBodyFallback([concept],{deepMode:true},{hits:[],source:'none',searchIncomplete:initial},[],qs);
+ for await (const _ of qs.deferredBodySearch()) {}
+ assert.equal(result.searchIncomplete,initial);assert.equal(qs.searchIncomplete,initial);
+});
+
 test('the first body result resolves at most 20 indexed files and the rest reach the shelf', async () => {
  const { p } = contour(), paths = Array.from({ length: 45 }, (_, i) => `f${i}.translations.md`);
  const matches = paths.map(path => match(path, 1)); let firstWave;

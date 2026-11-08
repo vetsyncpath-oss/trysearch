@@ -56,7 +56,7 @@ export interface ChapterReader {
     gatherMultipleShelfChapters(cursor: LibraryCursor, indices: number[], opts?: { pageMaxChars?: number; maxTotalChars?: number }): Promise<LibraryBundle>;
     asGroundingText(bundle: LibraryBundle, maxChars?: number): string;
     listOutlineFiles(): Promise<TFile[]>;
-    buildChapterMapInBackground(cursor: LibraryCursor): Promise<void>;
+    buildChapterMapInBackground(cursor: LibraryCursor, signal?: AbortSignal): Promise<void>;
     onChapterMapReady(cb: (cursor: LibraryCursor) => void): () => void;
 }
 

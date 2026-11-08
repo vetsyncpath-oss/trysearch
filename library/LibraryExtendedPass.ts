@@ -1928,7 +1928,7 @@ export class LibraryExtendedPass {
             for (const entry of entries) {
                 const old = live.get(shelfEntryKey(entry));
                 if (!old || compareEvidencePriority(old, entry) <= 0) continue;
-                const navigation = { visited: old.visited, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
+                const navigation = { visited: old.visited, selected: old.selected, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
                 // Replace the source of evidence as well as its score: keeping
                 // an old parent guard or unchecked marker would make a later
                 // validation ignore the stronger body/domain proof.

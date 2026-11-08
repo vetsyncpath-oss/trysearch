@@ -50,6 +50,7 @@ import { AgentManager } from './agent/AgentManager';
 import { MentionsRetriever } from './MentionsRetriever';
 import { LibraryRetriever } from './library/LibraryRetriever';
 import type { LibraryCursor, LibrarySearchPath } from './library/LibraryRetriever';  // [C1] для типизации resolveLibraryVariable; [Ф1] единый union
+import { checkSearchSignal, isSearchCancelled } from './library/SearchExecution';
 // [SEARCH-V2 / Ф0] Настройки поискового движка (Док. 5, Часть V) + верификационный каркас.
 import type { SearchEngineSettings } from './types';
 import { resolveSearchEngineSettings } from './types';
@@ -279,7 +280,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
     public async resolveLibraryVariable(
         rawQuestion: string,
         anchorFile: TFile | null,
-        opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor } = {},
+        opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor; signal?: AbortSignal; cancellationKey?: string } = {},
     ): Promise<{ text: string; cursor?: LibraryCursor; searchPath?: LibrarySearchPath; navStatus?: string }> {
         const lr = this.libraryRetriever;
         // A missing outline provider does not imply that local body and note
@@ -305,6 +306,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
             // Теперь берём из settings (с fallback 50000 для обратной совместимости).
             const pageMaxChars = this.settings.libraryPageMaxChars ?? 50000;
             const bundle = await lr.gather(gatherInput, {
+                signal: opts.signal,
+                cancellationKey: opts.cancellationKey,
                 anchorFile,
                 // [C2] Всегда deep mode для {{library}}.
                 deepMode: opts.deepMode ?? true,
@@ -316,6 +319,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 // с начала, cursor return value был dead data).
                 cursor: opts.cursor,
             });
+            checkSearchSignal(opts.signal);
             if (bundle?.searchIncomplete) {
                 new Notice(bundle.searchIncomplete.reason === 'provider-timeout'
                     ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
@@ -415,6 +419,10 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 return { text: '', cursor: bundle.cursor, navStatus: bundle.navStatus };
             }
         } catch (e) {
+            if (isSearchCancelled(e) || opts.signal?.aborted) {
+                checkSearchSignal(opts.signal);
+                throw e;
+            }
             console.warn('[Plugin] resolveLibraryVariable failed:', e);
         }
         return { text: '' };
