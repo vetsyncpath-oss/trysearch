@@ -314,15 +314,16 @@ export class LibraryBodyContour {
         }
         const before = { ...bundle, hits: [...bundle.hits] };
         qs.deferredBodySearch = undefined;
+        qs.deferredBodyIndexedPaths = undefined;
         qs.bodyLinearDeferred = false;
         const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
         if (bodyMatches.length === 0) return null;
 
-        // The cache may return hundreds of pages. Resolve the first 20 ranked
+        // The cache may return hundreds of pages. Resolve the first 10 ranked
         // source files before opening the rest; keep every remaining indexed
         // match for the background shelf. This changes ordering, not scope.
         const firstFiles = new Set(qs.bodyLinearDeferred
-            ? [...new Set(bodyMatches.map(m => m.transFilePath))].slice(0, 20) : []);
+            ? [...new Set(bodyMatches.map(m => m.transFilePath))].slice(0, 10) : []);
         const firstMatches = firstFiles.size ? bodyMatches.filter(m => firstFiles.has(m.transFilePath)) : bodyMatches;
         const remainingMatches = firstFiles.size ? bodyMatches.filter(m => !firstFiles.has(m.transFilePath)) : [];
 
@@ -354,6 +355,12 @@ export class LibraryBodyContour {
             return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
                 all, opts, before, scoreTokens, concepts, qs, cursorSearchPath)) : result;
         }
+        const plannedPaths = [...new Set<string>(this.host.translationIndex.getAllTransPathsSync())]
+            .filter(translationScopePredicate(domainScope?.scopeFiles));
+        if (plannedPaths.length && qs.se.bodyLinearFallbackEnabled !== false) {
+            qs.searchIncomplete ??= { reason: 'linear-files', total: plannedPaths.length, remaining: plannedPaths.length };
+            result.searchIncomplete ??= qs.searchIncomplete;
+        }
         const self = this;
         qs.deferredBodySearch = async function* () {
             // Keep earlier incompleteness visible while the continuation runs,
@@ -363,9 +370,9 @@ export class LibraryBodyContour {
             const bgQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined,
                 bodyLinearDeferred: false, searchIncomplete: undefined };
             const remainingFiles = [...new Set(remainingMatches.map(m => m.transFilePath))];
-            for (let offset = 0; offset < remainingFiles.length; offset += 20) {
+            for (let offset = 0; offset < remainingFiles.length; offset += 10) {
                 qs.execution?.check();
-                const files = new Set(remainingFiles.slice(offset, offset + 20));
+                const files = new Set(remainingFiles.slice(offset, offset + 10));
                 const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
                 const remaining = await awaitSearch(qs.execution, () => self.bodyBuildShelf(remainingMatches.filter(m => files.has(m.transFilePath)), scoreTokens, concepts, {
                     execution: qs.execution, reverseLookupLimit: maxHits * 5, queryState: bgQs,
@@ -375,18 +382,38 @@ export class LibraryBodyContour {
                 }));
                 yield remaining.shelf;
             }
-            const paths = [...new Set<string>(self.host.translationIndex.getAllTransPathsSync())]
-                .filter(translationScopePredicate(domainScope?.scopeFiles));
+            // Indexed files not needed for the first answer precede linear work.
+            // They remain accessible even when the automatic budget pauses.
+            const indexedPaths = qs.deferredBodyIndexedPaths ?? [];
+            for (let offset = 0; offset < indexedPaths.length; offset += 5) {
+                qs.execution?.check();
+                const scope = { ...domainScope, scopeFiles: indexedPaths.slice(offset, offset + 5) };
+                const matches = await awaitSearch(qs.execution, () => self.acquireBodyMatches(concepts, opts, bgQs, scope, false, false, true));
+                if (!matches.length) { yield []; continue; }
+                const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
+                const built = await awaitSearch(qs.execution, () => self.bodyBuildShelf(matches, scoreTokens, concepts, {
+                    execution: qs.execution, reverseLookupLimit: maxHits * 5, queryState: bgQs,
+                    kindWarmup: qs.se.kindAwareCollection === true,
+                    concentrationMode: qs.se.deepSearchConcentrationMode === true,
+                    maxHits, forceBook: opts.forceBook, requirements, qualityQuery: query,
+                }));
+                yield built.shelf;
+            }
+            const paths = qs.se.bodyLinearFallbackEnabled !== false || opts.forceBodySearch === true
+                ? plannedPaths.slice() : [];
             const priority = new Set(bodyMatches.map(m => m.transFilePath));
             paths.sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
-            // Bound each wave, not the complete search; emit each batch promptly.
-            const waves = paths.length ? Array.from({ length: Math.ceil(paths.length / 20) }, (_, i) => paths.slice(i * 20, i * 20 + 20)) : [undefined];
-            for (const wave of waves) {
+            // A small wave is a scheduling boundary even when it finds nothing.
+            // The consumer can pause here without discarding the remaining queue.
+            const waves = Array.from({ length: Math.ceil(paths.length / 5) }, (_, i) => paths.slice(i * 5, i * 5 + 5));
+            for (const [waveIndex, wave] of waves.entries()) {
                 qs.execution?.check();
                 const scope = wave ? { ...domainScope, scopeFiles: wave } : domainScope;
                 const all = await awaitSearch(qs.execution, () => self.acquireBodyMatches(concepts, opts, bgQs, scope, false, true));
                 if (bgQs.searchIncomplete) result.searchIncomplete = bgQs.searchIncomplete;
-                if (!all.length) continue;
+                if (originalIncomplete?.reason === 'linear-files' && originalIncomplete.total === paths.length)
+                    originalIncomplete.remaining = Math.max(0, paths.length - (waveIndex + 1) * 5);
+                if (!all.length) { yield []; continue; }
                 const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
                 const built = await awaitSearch(qs.execution, () => self.bodyBuildShelf(all, scoreTokens, concepts, {
                     execution: qs.execution, reverseLookupLimit: maxHits * 5,
@@ -397,7 +424,7 @@ export class LibraryBodyContour {
                 }));
                 yield built.shelf;
             }
-            if (!bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete
+            if (paths.length && !bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete
                 && (originalIncomplete.reason === 'linear-files' || originalIncomplete.reason === 'unindexed-files')) {
                 if (qs.searchIncomplete === originalIncomplete) qs.searchIncomplete = undefined;
                 if (result.searchIncomplete === originalIncomplete) result.searchIncomplete = undefined;
@@ -422,6 +449,7 @@ export class LibraryBodyContour {
         domainScope?: { scopeFiles?: string[]; domainBoost?: boolean },
         allowDeferredSupplement = false,
         exhaustiveSupplement = false,
+        indexedOnly = false,
     ): Promise<BodyMatch[]> {
         qs.execution?.check();
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
@@ -458,6 +486,7 @@ export class LibraryBodyContour {
         const bodySearchOpts: any = {
             execution: qs.execution,
             linearScanMemo: qs.bodyLinearScanMemo ??= new Map(),
+            driverPagesMemo: qs.bodyDriverPagesMemo ??= new Map(),
             onIncomplete: (detail: NonNullable<LibraryBundle['searchIncomplete']>) => {
                 if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
                     qs.searchIncomplete = detail;
@@ -520,7 +549,7 @@ export class LibraryBodyContour {
         // there is not evidence that the phrase is absent from the text.
         const specificUnindexedSpecies = plan?.R_hard.find(p => p.unindexed
             && p.concept.class === 'species'
-            && p.concept.source.trim().split(/\s+/u).filter(w => w.length >= 3).length >= 2);
+            && (p.concept.source.match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w.length >= 3).length >= 2);
         const linearSearchOpts = specificUnindexedSpecies && planHardIdx && planHardIdx.length > 1
             ? { ...bodySearchOpts, driverConceptIdx: specificUnindexedSpecies.idx }
             : bodySearchOpts;
@@ -536,7 +565,16 @@ export class LibraryBodyContour {
         const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false;
         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
         let bodyMatches: BodyMatch[] = [];
-        if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
+        if (indexedOnly) {
+            const paths = domainScope?.scopeFiles ?? [];
+            if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function' && paths.length)
+                bodyMatches = (await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(paths, concepts, bodySearchOpts))).matches;
+        } else if (exhaustiveSupplement && (qs.se.bodyLinearFallbackEnabled !== false || opts.forceBodySearch === true)) {
+            // Initial retrieval already queried the persistent cache over this
+            // scope. A continuation only needs its independent linear supplement.
+            bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, linearSearchOpts));
+            if (useCache && bodySearchCache) await awaitSearch(qs.execution, () => this.emergencyIdfRerank(bodyMatches, concepts, bodySearchCache, qs));
+        } else if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
             try {
                 // searchInFiles принимает transPaths первым аргументом.
                 // scopeFiles (domain-scoped) или все translation paths.
@@ -604,12 +642,56 @@ export class LibraryBodyContour {
                     } catch { qs.execution?.check(); /* pre-AND не имеет права ломать body-поиск */ }
                 }
                 if (transPaths.length > 0) {
-                    const batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
+                    const deferredAllowed = opts.deferredExtendedPass !== undefined
+                        ? opts.deferredExtendedPass === true : qs.se.deferredExtendedPass !== false;
+                    const stageIndexed = allowDeferredSupplement && deferredAllowed && opts.deepMode === true
+                        && opts.rescueRound !== true && !opts.forceBook && !!qs.execution
+                        && qs.se.bodyLinearFallbackEnabled !== false && transPaths.length > 10;
+                    let scannedPaths = transPaths;
+                    let batch: any;
+                    if (stageIndexed) {
+                        // Do not wait for every indexed book once an actionable
+                        // first batch exists. The remainder stays in the queue.
+                        for (let offset = 0; offset < transPaths.length; offset += 10) {
+                            scannedPaths = transPaths.slice(offset, offset + 10);
+                            batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(scannedPaths, concepts, bodySearchOpts));
+                            if (batch.matches.length) {
+                                qs.deferredBodyIndexedPaths = transPaths.slice(offset + scannedPaths.length);
+                                break;
+                            }
+                        }
+                    } else batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
                     bodyMatches = batch.matches;
+                    const requirements = allowDeferredSupplement && deferredAllowed && opts.deepMode === true
+                        && opts.rescueRound !== true && !opts.forceBook && qs.execution
+                        ? searchRequirements(concepts, qs) : [];
+                    const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+                    const hasUsableEvidence = (matches: BodyMatch[]) => qs.se.bodyLinearFallbackEnabled !== false && requirements.length > 0 && matches.some(m => {
+                        const chapter = m.chapterEvidence;
+                        const context = chapter?.verified === true
+                            ? { chapter, pages: chapter.pages.map(p => ({ page: p.page, text: p.snippet })) }
+                            : undefined;
+                        const quality = assessRetrieval('', m.snippet, requirements, query, context);
+                        return quality.status === 'direct' || isShelfAlternative(quality, requirements);
+                    });
+                    let canDefer = hasUsableEvidence(bodyMatches);
+                    if (stageIndexed && qs.deferredBodyIndexedPaths?.length && !canDefer) {
+                        // A raw page hit is not necessarily a usable answer.
+                        // Fall back to the complete indexed candidate set before
+                        // deciding that no source exists.
+                        batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
+                        bodyMatches = batch.matches;
+                        qs.deferredBodyIndexedPaths = undefined;
+                        canDefer = hasUsableEvidence(bodyMatches);
+                    }
                     DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
-                        filesScanned: transPaths.length,
+                        filesScanned: stageIndexed ? transPaths.length - (qs.deferredBodyIndexedPaths?.length ?? 0) : transPaths.length,
                         matchesFound: bodyMatches.length,
                     });
+                    if (canDefer) {
+                        qs.bodyLinearDeferred = true;
+                        DebugLogger.lib?.info?.('body linear supplement deferred until after first verified result');
+                    }
                     // [FIX P2-12 / OVERHAUL] ЧАСТИЧНЫЙ фолбэк при непустом
                     // результате: termPages-индекс содержит только точные
                     // словарные токены — страница с «алопецией» (косвенный
@@ -622,7 +704,7 @@ export class LibraryBodyContour {
                     // мердж (дедуп file+page, лучший скор). Гейт
                     // bodyLinearFallbackEnabled уважается (OFF → поведение
                     // прежнее, байт-в-байт).
-                    if (bodyMatches.length > 0
+                    if (!canDefer && bodyMatches.length > 0
                         && qs.se.bodyLinearFallbackEnabled !== false
                         && Array.isArray(batch.conceptHitMask)
                         && batch.conceptHitMask.length === concepts.length
@@ -712,28 +794,11 @@ export class LibraryBodyContour {
                     // A global concept mask does not establish coverage of
                     // every file. When all concepts have postings somewhere,
                     // run a bounded vocabulary pass for independent recall.
-                    if (bodyMatches.length > 0 && qs.se.bodyLinearFallbackEnabled !== false
+                    if (!canDefer && bodyMatches.length > 0 && qs.se.bodyLinearFallbackEnabled !== false
                         && (opts.forceBodySearch !== true || allowDeferredSupplement || exhaustiveSupplement)
                         && (!Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
                             || batch.conceptHitMask.every((hit: boolean) => hit))) {
-                        const deferredAllowed = opts.deferredExtendedPass !== undefined
-                            ? opts.deferredExtendedPass === true : qs.se.deferredExtendedPass !== false;
-                        const requirements = allowDeferredSupplement && deferredAllowed && opts.deepMode === true
-                            && opts.rescueRound !== true && !opts.forceBook && qs.execution
-                            ? searchRequirements(concepts, qs) : [];
-                        const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
-                        const canDefer = requirements.length > 0 && bodyMatches.some(m => {
-                            const chapter = m.chapterEvidence;
-                            const context = chapter?.verified === true
-                                ? { chapter, pages: chapter.pages.map(p => ({ page: p.page, text: p.snippet })) }
-                                : undefined;
-                            const quality = assessRetrieval('', m.snippet, requirements, query, context);
-                            return quality.status === 'direct' || isShelfAlternative(quality, requirements);
-                        });
-                        if (canDefer) {
-                            qs.bodyLinearDeferred = true;
-                            DebugLogger.lib?.info?.('body linear supplement deferred until after first verified result');
-                        } else try {
+                        try {
                             const linear = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, {
                                 ...linearSearchOpts, forceLinear: true,
                                 fullScan: exhaustiveSupplement,

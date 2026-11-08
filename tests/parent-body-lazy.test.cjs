@@ -111,6 +111,15 @@ test('deep foreground gives body search a turn after 12 parent routes and retain
  assert.deepEqual((await f.qs.parentBodyContinuation.resume({synchronous:true})).map(c=>c.filePath),['book30']);
  assert.equal(f.reads.length,49);assert.equal(f.qs.searchIncomplete,undefined);
 });
+test('a shelf-owned rescue round bounds parents and can resume their remaining routes',async()=>{
+ const books={};for(let i=0;i<32;i++)books['book'+i]={length:1,texts:i===30?{1:'задержка мочи'}:{}};
+ const f=fixture(books,{se:{deferredExtendedPass:true}}),input=Object.keys(books).map((name,i)=>candidate(name,100-i));
+ assert.equal(await f.ext.verifyParentBodies(input,[main],f.qs,{deepMode:true,rescueRound:true,allowRescueContinuation:true}),null);
+ assert.equal(f.reads.length,12);const continuation=f.qs.parentBodyContinuation;assert.ok(continuation);
+ let found=null,turns=0;
+ while(continuation.hasPending() && turns++<40){const next=await continuation.resume({maxTurns:1});if(next?.some(c=>c.filePath==='book30'))found=next;}
+ assert.ok(found);assert.equal(continuation.hasPending(),false);
+});
 test('the real parent queue recovers a later source when the body path returns empty',async()=>{
  const {SearchExecutionRegistry}=load('library/SearchExecution');
  const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather','finalizeQueryQuality'],
@@ -228,6 +237,7 @@ test('a long parent chapter resumes beyond the initial page budget',async()=>{
  const f=fixture({book:{length:220,texts:{200:'задержка мочи'}}},{se:{deferredExtendedPass:true}}),c=candidate('book');
  assert.equal(await f.ext.verifyParentBodies([c],[main],f.qs),null);
  assert.equal(f.reads.flatMap(r=>r.pages).length,120);assert.ok(f.qs.parentBodyContinuation);
+ assert.equal(f.qs.parentBodyContinuation.hasPending(),true);
  assert.deepEqual(await f.qs.parentBodyContinuation.resume(),[c]);
  assert.ok(f.reads.some(r=>r.pages.includes(200)));assert.equal(f.qs.searchIncomplete,undefined);
 });

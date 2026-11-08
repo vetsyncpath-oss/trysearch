@@ -167,6 +167,8 @@ export interface SearchOptions extends ChapterSearchOptions {
     execution?: import('./SearchExecution').SearchExecution;
     /** Request-local, per-file memo; incomplete corpus passes can still reuse finished files. */
     linearScanMemo?: Map<string, Map<string, BodyMatch[]>>;
+    /** Request-local raw driver pages; independent of changing outline ranges. */
+    driverPagesMemo?: Map<string, Map<string, number[]>>;
     maxResults?: number;
     minConcepts?: number;
     maxFilesToScan?: number;
@@ -546,18 +548,30 @@ export class TranslationIndex {
             content = await this.app.vault.cachedRead(file);
         } catch { return null; }
 
-        const contentHash = cyrb53(content);
-        const pages = this.parsePages(content);
+        const contentHash = typeof this.hashContentCooperatively === 'function'
+            ? await this.hashContentCooperatively(content, undefined, isCurrent) : cyrb53(content);
+        if (contentHash === null || !isCurrent()) return null;
+        const pages = typeof this.parsePagesCooperatively === 'function'
+            ? await this.parsePagesCooperatively(content, undefined, isCurrent) : this.parsePages(content);
+        if (!isCurrent()) return null;
         const pdfPath = this.extractPdfPath(content);
 
         const allTerms = new Set<string>();
+        let pagesSinceYield = 0;
         for (const { ru, en } of pages.values()) {
             const combined = (ru + ' ' + en).toLowerCase();
             // minLen=3 — синхронизировано с MIN_TERM_LEN (TextUtils):
             // 3-символьные термины («пцр», «алт», «зуб») индексируются И
             // искомятся (запросы ≥3 принимаются ниже).
             for (const t of tokenize(combined, 3)) {
-                allTerms.add(t);
+                allTerms.add(this.tokenVocabulary ? internToken(this.tokenVocabulary, t) : t);
+            }
+            // Parsing is shared by concurrent consumers. Yield without tying the
+            // shared task to one caller's cancellation signal.
+            if (++pagesSinceYield >= 8) {
+                pagesSinceYield = 0;
+                await yieldToEventLoop();
+                if (!isCurrent()) return null;
             }
         }
 
@@ -602,6 +616,51 @@ export class TranslationIndex {
 
             const { ru, en } = this.parsePageSection(section);
             if (ru || en) pages.set(pageNum, { ru, en });
+        }
+        return pages;
+    }
+
+    /** cyrb53-compatible content hash, split into short cancellable slices. */
+    private async hashContentCooperatively(content: string, execution?: SearchOptions['execution'],
+        current?: () => boolean): Promise<number | null> {
+        let h1 = 0xdeadbeef, h2 = 0x41c6ce57, nextCheck = 65536;
+        for (let i = 0; i < content.length;) {
+            const ch = content.codePointAt(i)!;
+            h1 = Math.imul(h1 ^ ch, 2654435761);
+            h2 = Math.imul(h2 ^ ch, 1597334677);
+            i += ch > 0xffff ? 2 : 1;
+            if (i >= nextCheck) {
+                execution?.check();
+                if (current && !current()) return null;
+                if (execution?.needsYield()) await execution.yield();
+                nextCheck = i + (execution ? 65536 : 262144);
+                if (!execution) await yieldToEventLoop();
+            }
+        }
+        execution?.check();
+        if (current && !current()) return null;
+        h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+        h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+        return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+    }
+
+    /** Same parser as parsePages, but release the UI between page sections. */
+    private async parsePagesCooperatively(content: string, execution?: SearchOptions['execution'],
+        current?: () => boolean): Promise<Map<number, PageText>> {
+        const pages = new Map<number, PageText>();
+        const re = /^##\s+Page\s+(\d+)/gm;
+        let match = re.exec(content), processed = 0;
+        while (match) {
+            execution?.check();
+            if (current && !current()) return pages;
+            const next = re.exec(content);
+            const page = parseInt(match[1], 10);
+            const section = content.slice(match.index + match[0].length, next?.index ?? content.length);
+            const { ru, en } = this.parsePageSection(section);
+            if (!isNaN(page) && (ru || en)) pages.set(page, { ru, en });
+            match = next;
+            if (execution?.needsYield()) await execution.yield();
+            else if (!execution && ++processed % 8 === 0) await yieldToEventLoop();
         }
         return pages;
     }
@@ -734,12 +793,23 @@ export class TranslationIndex {
                 if (!(file instanceof TFile)) continue;
                 try {
                     const content = await this.app.vault.cachedRead(file);
-                    const hash = cyrb53(content);
-                    const pages = this.parsePages(content);
+                    const hash = typeof this.hashContentCooperatively === 'function'
+                        ? await this.hashContentCooperatively(content, undefined, () => myGen === this.fileTermsGen && !this.warmupAborted) : cyrb53(content);
+                    if (hash === null || this.warmupAborted || myGen !== this.fileTermsGen) return;
+                    const pages = typeof this.parsePagesCooperatively === 'function'
+                        ? await this.parsePagesCooperatively(content, undefined, () => myGen === this.fileTermsGen && !this.warmupAborted)
+                        : this.parsePages(content);
+                    if (myGen !== this.fileTermsGen || this.warmupAborted) return;
                     const allTerms = new Set<string>();
+                    let processedPages = 0;
                     for (const { ru, en } of pages.values()) {
+                        if (myGen !== this.fileTermsGen) return;
                         for (const t of tokenize((ru + ' ' + en).toLowerCase(), 3)) {
                             allTerms.add(t);
+                        }
+                        if (++processedPages % 8 === 0) {
+                            await yieldToEventLoop();
+                            if (this.warmupAborted || myGen !== this.fileTermsGen) return;
                         }
                     }
                     this.fileTermsCache.set(path, allTerms);
@@ -777,14 +847,24 @@ export class TranslationIndex {
             if (!(file instanceof TFile)) continue;
             try {
                 const content = await this.app.vault.cachedRead(file);
-                const hash = cyrb53(content);
+                const hash = typeof this.hashContentCooperatively === 'function'
+                    ? await this.hashContentCooperatively(content, undefined, () => myGen === this.fileTermsGen && !this.warmupAborted) : cyrb53(content);
+                if (hash === null || this.warmupAborted || myGen !== this.fileTermsGen) return;
                 if (this.fileHashes.get(path) === hash) { builtCount++; continue; }
 
-                const pages = this.parsePages(content);
+                const pages = typeof this.parsePagesCooperatively === 'function'
+                    ? await this.parsePagesCooperatively(content, undefined, () => myGen === this.fileTermsGen && !this.warmupAborted)
+                    : this.parsePages(content);
+                if (myGen !== this.fileTermsGen || this.warmupAborted) return;
                 const allTerms = new Set<string>();
+                let processedPages = 0;
                 for (const { ru, en } of pages.values()) {
                     for (const t of tokenize((ru + ' ' + en).toLowerCase(), 3)) {
                         allTerms.add(t);
+                    }
+                    if (++processedPages % 8 === 0) {
+                        await yieldToEventLoop();
+                        if (this.warmupAborted || myGen !== this.fileTermsGen) return;
                     }
                 }
                 this.fileTermsCache.set(path, allTerms);
@@ -885,19 +965,38 @@ export class TranslationIndex {
                 // A modify/create/delete while awaiting I/O invalidates this
                 // worker's whole snapshot. Never repopulate stale vocabulary.
                 if (myGen !== this.fileTermsGen) return;
-                const hash = cyrb53(content);
+                const hash = typeof this.hashContentCooperatively === 'function'
+                    ? await this.hashContentCooperatively(content, execution, () => myGen === this.fileTermsGen) : cyrb53(content);
+                if (hash === null) return;
                 if (this.fileHashes.get(p) !== hash) {
-                    const pages = this.parsePages(content);
+                    const pages = typeof this.parsePagesCooperatively === 'function'
+                        ? await this.parsePagesCooperatively(content, execution, () => myGen === this.fileTermsGen)
+                        : this.parsePages(content);
+                    execution?.check();
+                    if (myGen !== this.fileTermsGen) return;
                     const allTerms = new Set<string>();
                     for (const { ru, en } of pages.values()) {
+                        execution?.check();
+                        if (myGen !== this.fileTermsGen) return;
+                        if (execution?.needsYield()) await execution.yield();
+                        if (myGen !== this.fileTermsGen) return;
                         for (const t of tokenize((ru + ' ' + en).toLowerCase(), 3)) {
                             // [KS-3 / память] интернинг — строки разделяются
                             // между файлами (70–80% пересечения словарей).
                             allTerms.add(internToken(this.tokenVocabulary, t));
                         }
                     }
+                    if (myGen !== this.fileTermsGen) return;
                     this.fileTermsCache.set(p, allTerms);
                     this.fileHashes.set(p, hash);
+                    // The next phase commonly opens the same candidate. Reuse
+                    // this parse instead of reading and tokenizing it again.
+                    if (this.parsedPagesCache && this.cacheOrder && typeof this.extractPdfPath === 'function') {
+                        this.parsedPagesCache.set(p, { path: p, pdfPath: this.extractPdfPath(content), contentHash: hash, pages, allTerms });
+                        this.cacheOrder = this.cacheOrder.filter(path => path !== p);
+                        this.cacheOrder.push(p);
+                        while (this.cacheOrder.length > this.MAX_PARSED_CACHE) this.parsedPagesCache.delete(this.cacheOrder.shift()!);
+                    }
                 }
             } catch { execution?.check(); /* skip unreadable source */ }
             await yieldToEventLoop();
@@ -1196,6 +1295,8 @@ export class TranslationIndex {
         let totalPagesScanned = 0;
         let totalPagesMatched = 0;
         let filesReused = 0;
+        let driverPagesChecked = 0;
+        let driverFilesReused = 0;
         let unreadableFiles = 0;
         // The global query cache deliberately excludes incomplete searches. Keep
         // completed *individual files* within this request instead, so rescue
@@ -1248,9 +1349,28 @@ export class TranslationIndex {
             const fullConcepts = opts.verifyConcepts?.length ? opts.verifyConcepts : concepts;
             const driver = opts.driverConceptIdx;
             if (chapterMode && driver !== undefined && opts.hardConceptIdx!.includes(driver) && fullConcepts[driver]) {
-                const driverPages = [...parsed.pages].filter(([, text]) =>
-                    checkConceptsCoverage(`${text.ru}\n\n${text.en}`, [fullConcepts[driver]]).perConcept[0],
-                ).map(([page]) => page);
+                const concept = fullConcepts[driver];
+                const key = JSON.stringify([memoGeneration, [...concept.terms].sort(), [...(concept.abbreviations ?? [])].sort()]);
+                let memo = opts.driverPagesMemo?.get(key);
+                if (opts.driverPagesMemo && !memo) {
+                    opts.driverPagesMemo.set(key, memo = new Map());
+                    while (opts.driverPagesMemo.size > 8) opts.driverPagesMemo.delete(opts.driverPagesMemo.keys().next().value!);
+                }
+                const cachedPages = this.fileTermsGen === memoGeneration ? memo?.get(path) : undefined;
+                const driverPages: number[] = cachedPages ? cachedPages.slice() : [];
+                if (cachedPages) driverFilesReused++;
+                if (!cachedPages) {
+                    for (const [page, text] of parsed.pages) {
+                        opts.execution?.check();
+                        if (opts.execution?.needsYield()) await opts.execution.yield();
+                        driverPagesChecked++;
+                        if (checkConceptsCoverage(`${text.ru}\n\n${text.en}`, [concept]).perConcept[0]) driverPages.push(page);
+                    }
+                    if (memo && this.fileTermsGen === memoGeneration && driverPages.length <= 4096) {
+                        memo.set(path, driverPages.slice());
+                        while (memo.size > 160) memo.delete(memo.keys().next().value!);
+                    }
+                }
                 chapterPages = await awaitSearch(opts.execution, () => chapterCandidatePages(parsed.pdfPath, driverPages, parsed.pages.keys(), opts.resolveChapter!, opts.execution));
             }
             for (const [page, { ru, en }] of parsed.pages) {
@@ -1382,6 +1502,9 @@ export class TranslationIndex {
             totalPagesScanned,
             totalPagesMatched,
             filesReused,
+            driverPagesChecked,
+            driverFilesReused,
+            driver: opts.driverConceptIdx === undefined ? undefined : (opts.verifyConcepts ?? concepts)[opts.driverConceptIdx]?.source,
             matchesCount: matches.length,
         });
 

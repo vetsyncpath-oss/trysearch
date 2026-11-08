@@ -83,6 +83,21 @@ test('background updates are coalesced, preserve scroll position and do not repa
   } finally { f.restore(); }
 });
 
+test('the shelf can explicitly resume its own paused search and shows progress', () => {
+  const f=setupDropdown();
+  try {
+    let status='paused', resumed;
+    f.ui.view.plugin={libraryRetriever:{deferredBodyStatus:id=>id==='query-a'?status:undefined,
+      resumeDeferredBodySearch:id=>{resumed=id;status='running';return true;}}};
+    f.ui.activeShelfDropdown.renderList();
+    const button=f.dropdown.querySelector('.ai-lib-shelf-resume-search');assert.ok(button);
+    assert.equal(button.text,'Найти ещё источники');button.onclick({stopPropagation(){}});
+    assert.equal(resumed,'query-a');
+    const busy=f.dropdown.querySelector('.ai-lib-shelf-resume-search');assert.equal(busy.disabled,true);
+    assert.match(busy.text,/Поиск дополнительных источников/);
+  } finally { f.restore(); }
+});
+
 test('bulk controls really toggle children as well as parent flags', async () => {
   const flags = [{ flag: 'parent' }, { flag: 'child', requires: 'parent' }];
   const C = methodClass('settings/SearchEngineSection.ts', 'SearchEngineSection', ['wireBulkButton'], { ROLLOUT_FLAGS: flags });

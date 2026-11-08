@@ -1,7 +1,7 @@
 import { scoreProximity, normalizeProximityContext, type ProximityConcept, type ProximityContext, type ProximityScore } from './SearchProximity';
 import { detectIntentConcepts } from '../concepts/IntentResolver';
 import { directionConflict } from './QueryConstraints';
-import { extractSpeciesMentioned } from './LibraryScoring';
+import { extractSpeciesMentioned, inferQuerySpecies } from './LibraryScoring';
 import { foldYo, searchAliasCount, searchTermKey, stripPdfWikilinks } from '../TextUtils';
 import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
 import type { Concept } from '../concepts/ConceptBuilder';
@@ -19,6 +19,8 @@ export interface SearchRequirement {
     terms: string[];
     main: boolean;
     species: boolean;
+    /** Parent animal is only for conflict detection, never breed coverage. */
+    speciesKeys?: string[];
     abbreviations: string[];
     provenance: 'concept' | 'uncovered-token';
     /** A qualifier belonging to one composite concept, not a global condition. */
@@ -86,6 +88,7 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
         const concept = concepts[p.idx] ?? p.concept;
         return { source: concept.source, terms: [...new Set([concept.source, ...concept.terms, ...(concept.synonyms ?? [])])],
             main: concept.isMain === true, species: concept.class === 'species',
+            speciesKeys: concept.class === 'species' ? [...inferQuerySpecies(concept)] : undefined,
             abbreviations: [...(concept.abbreviations ?? [])], provenance: 'concept' };
     });
     for (const token of qs?.roleTelemetry?.tokens ?? []) {
@@ -146,7 +149,13 @@ function matches(text: string, r: SearchRequirement): { strong: boolean; weak: b
         if (!term.trim() || !searchAliasCount(text, term, r.abbreviations, 1)) continue;
         const short = term.replace(/[^a-zа-яё0-9]/gi, '').length <= 3;
         const abbreviated = r.abbreviations.some(a => foldYo(a.toLowerCase()) === foldYo(term.toLowerCase()));
-        if (short || abbreviated) weak = true; else strong = true;
+        if (short || abbreviated) {
+            weak = true;
+            // Explicit breed acronyms such as CKCS are searched as exact,
+            // bounded aliases in the index; do not discard that same evidence
+            // during final quality assessment. Short ambiguous codes remain weak.
+            if (r.species && abbreviated && term.replace(/[^a-zа-яё0-9]/gi, '').length >= 4) strong = true;
+        } else strong = true;
     }
     // An explicitly abbreviation-only query remains searchable. An acronym alias
     // of a named disease cannot by itself prove that disease (ОПН in АИ-ОПН).
@@ -204,9 +213,9 @@ export function assessRetrieval(
     const topicTitle = title.replace(/^\d+(?:\.\d+)*[.\s-]+/, '').split(/\.\s+(?=[A-ZА-Я])/)[0];
     const topicRequirements = nonSpecies.length ? nonSpecies : required;
     const topicAligned = topicRequirements.length > 0 && topicRequirements.every(r => matches(topicTitle, r).strong);
-    const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => [...speciesMentioned(r.terms.join(' '))]));
+    const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => r.speciesKeys ?? [...speciesMentioned(r.terms.join(' '))]));
     // Distance is a rank, not a 1200-character exclusion threshold.
-    const rankingConcepts = [...requirements.filter(r => !r.species), ...requirements.flatMap(r => r.aspects ?? [])];
+    const rankingConcepts = [...requirements, ...requirements.flatMap(r => r.aspects ?? [])];
     const proximity = scoreProximity(title, body, rankingConcepts, context);
     function* passages(): Generator<{ text: string; scope?: ProximityContext }> {
         if (!body.trim()) yield { text: '' };
@@ -331,16 +340,29 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
     const distinct = [...byKey.values()];
     const direct = distinct.filter(e => !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
         .sort((a, b) => compareEvidencePriority(a, b) || b.score - a.score);
+    // A specific breed plus a common topic can generate hundreds of generic
+    // topic-only chapters. Keep a small fallback without letting it dominate
+    // either the initial shelf or a subsequent wave.
+    const specificSpecies = new Set(requirements.filter(r => r.species && r.terms.some(t =>
+        (t.match(/[\p{L}\p{N}]+/gu) ?? []).length >= 2)).map(r => r.source));
+    let genericCount = 0;
+    const keepSpecificFallback = (e: ShelfEntry) => {
+        const missingSpecific = e.retrievalQuality?.missing?.some(source => specificSpecies.has(source));
+        if (!missingSpecific) return true;
+        return genericCount++ < (direct.length ? 3 : 5);
+    };
     const partial = distinct.filter(e => !e.needsSourceCheck && isShelfAlternative(e.retrievalQuality, requirements))
         .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
             || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0) || b.score - a.score)
+        .filter(keepSpecificFallback)
         .slice(0, Math.max(0, capacity - direct.length));
     // A subject-backed title remains useful beyond five even when its source
     // text has not been checked yet; display that uncertainty explicitly.
     const uncheckedTopic = distinct.filter(e => e.needsSourceCheck
         && (e.retrievalQuality?.status === 'direct' || isShelfAlternative(e.retrievalQuality, requirements)))
         .sort((a, b) => compareEvidencePriority(a, b)
-            || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+            || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0))
+        .filter(keepSpecificFallback);
     const accepted = new Set([...direct, ...partial, ...uncheckedTopic]);
     const conflict = (e: ShelfEntry) => e.retrievalQuality?.reason === 'species-conflict'
         || e.retrievalQuality?.reason === 'opposite-direction' || e.retrievalQuality?.status === 'incidental';
@@ -349,6 +371,7 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
             || (b.retrievalQuality?.matched?.length ?? 0) - (a.retrievalQuality?.matched?.length ?? 0)
             || (b.retrievalQuality?.weak?.length ?? 0) - (a.retrievalQuality?.weak?.length ?? 0)
             || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0))
+        .filter(keepSpecificFallback)
         .slice(0, Math.max(0, Math.min(5, capacity) - direct.length - partial.length - uncheckedTopic.length));
     for (const e of direct) e.isWeakAlternative = false;
     for (const e of partial) { e.isWeakAlternative = false; e.isTopMatch = false; }

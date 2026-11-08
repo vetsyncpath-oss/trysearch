@@ -10,6 +10,34 @@ test('phrase > paragraph > page > chapter with aliases and inflections',()=>{
  assert.deepEqual(scores.map(s=>s.proximity.tier),['phrase','paragraph','page','chapter']);assert.ok(scores.every(s=>s.status==='direct'));
  const ranks=scores.map(q.qualityRank);assert.ok(ranks.every((r,i)=>!i||r<ranks[i-1]));
 });
+test('a specific breed participates in proximity without generic dogs proving the breed',()=>{
+ const breed={source:'кавалер-кинг-чарльз-спаниель',terms:['cavalier king charles spaniel'],class:'species',isMain:false};
+ const lab={source:'тромбоциты',terms:['platelets'],class:'laboratory',isMain:true};
+ const r=q.searchRequirements([breed,lab]);
+ const near=q.assessRetrieval('Haematology','Cavalier King Charles Spaniel platelets.',r);
+ const far=q.assessRetrieval('Haematology','',r,'',{pages:[{page:1,text:'Cavalier King Charles Spaniel'},{page:100,text:'Platelets'}],chapter:{from:1,to:100,verified:true}});
+ assert.equal(near.status,'direct');assert.equal(far.status,'direct');
+ assert.equal(far.proximity.tier,'chapter');assert.ok(q.qualityRank(near)>q.qualityRank(far));
+ assert.notEqual(q.assessRetrieval('Haematology','Dogs have platelets.',r).status,'direct');
+ const mismatch=load('library/LibraryScoring').computeSpeciesMismatchPenalty('Feline platelet disorders',[breed]);
+ assert.equal(mismatch.mismatch,true);assert.ok(mismatch.penalty<1);
+});
+test('a bounded explicit breed acronym agrees with index coverage',()=>{
+ const breed={source:'кавалер-кинг-чарльз-спаниель',terms:['cavalier king charles spaniel','ckcs'],abbreviations:['ckcs'],class:'species'};
+ const lab={source:'тромбоциты',terms:['platelets'],class:'laboratory',isMain:true};
+ assert.equal(q.assessRetrieval('Haematology','CKCS platelets.',q.searchRequirements([breed,lab])).status,'direct');
+ assert.notEqual(q.assessRetrieval('Haematology','BACKCS platelets.',q.searchRequirements([breed,lab])).status,'direct');
+});
+test('a specific breed keeps a small fallback instead of dozens of topic-only chapters',()=>{
+ const breed={source:'кавалер-кинг-чарльз-спаниель',terms:['cavalier king charles spaniel'],class:'species'};
+ const lab={source:'тромбоциты',terms:['platelets'],class:'laboratory',isMain:true};
+ const req=q.searchRequirements([breed,lab]);
+ const generic=q.assessRetrieval('Platelets','Platelets',req);
+ const exact=q.assessRetrieval('Platelets','Cavalier King Charles Spaniel platelets',req);
+ const rows=Array.from({length:20},(_,i)=>({outlinePath:`book${i}`,heading:'Platelets',score:20-i,retrievalQuality:generic}));
+ assert.equal(q.selectShelfEntries(rows,req).length,5);
+ assert.equal(q.selectShelfEntries([{outlinePath:'exact',heading:'Platelets',score:1,retrievalQuality:exact},...rows],req).length,4);
+});
 test('unknown or crossed chapter boundaries cannot prove joint coverage',()=>{
  assert.equal(q.assessRetrieval('Treatment','',requirements,'',{...chapter,chapter:{from:363,to:363,verified:true}}).status,'partial');
  assert.equal(q.assessRetrieval('Treatment','',requirements,'',{...chapter,chapter:{from:363,to:365,verified:false}}).status,'partial');

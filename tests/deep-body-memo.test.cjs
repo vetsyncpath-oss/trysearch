@@ -45,3 +45,23 @@ test('a full background wave reuses files checked by the bounded foreground pass
  assert.deepEqual(reads, ['a.md', 'b.md']);
  assert.deepEqual(result.map(m => m.transFilePath), ['a.md', 'b.md']);
 });
+
+test('chapter scans reuse driver pages but re-resolve outlines and invalidate on file changes',async()=>{
+ let driverChecks=0;
+ const C=methodClass('library/BodySearch.ts','TranslationIndex',['findRareTerms','scoreMatch','scoreFilesFromTermsCache','hashConcepts'],
+  {...u,...score,...chapter,...planner,DebugLogger,pickLinearSource:()=> 'L1',LINEAR_L1_MAX_FILES_DEFAULT:60,
+   checkConceptsCoverage:(text,cs)=>{if(cs.length===1 && cs[0].source==='rare' && text.endsWith('\n\n'))driverChecks++;return u.checkConceptsCoverage(text,cs);}});
+ const p=new C(),pages=new Map([[1,{ru:'rare',en:''}],[2,{ru:'platelets',en:''}]]);
+ Object.assign(p,{plugin:{settings:{}},queryCache:new Map(),fileTermsGen:1,MAX_QUERY_CACHE:50,
+  fileTermsCache:new Map([['book',new Set(['rare','platelets'])]]),getBodySearchCache:()=>null,
+  getAllTransPaths:()=>['book'],buildFileTermsForCandidates:async()=>{},parseFile:async()=>({pdfPath:'book.pdf',pages})});
+ const rare={source:'rare',terms:['rare'],class:'species',isMain:false},lab={source:'platelets',terms:['platelets'],class:'laboratory',isMain:true};
+ const memo=new Map(),opts={minConcepts:2,forceLinear:true,driverPagesMemo:memo,matchScope:'chapter',hardConceptIdx:[0,1],driverConceptIdx:0};
+ assert.equal((await p.findRareTerms([rare,lab],{...opts,resolveChapter:async()=>({from:1,to:2,verified:true})})).length,1);
+ const firstChecks=driverChecks;assert.equal(firstChecks,2);
+ assert.equal((await p.findRareTerms([rare,lab],{...opts,resolveChapter:async()=>({from:1,to:1,verified:true})})).length,0);
+ assert.equal(driverChecks,firstChecks);
+ p.fileTermsGen++;pages.set(1,{ru:'unrelated',en:''});
+ assert.equal((await p.findRareTerms([rare,lab],{...opts,resolveChapter:async()=>({from:1,to:2,verified:true})})).length,0);
+ assert.equal(driverChecks,firstChecks+2);
+});

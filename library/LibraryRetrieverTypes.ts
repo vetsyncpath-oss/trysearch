@@ -559,6 +559,8 @@ export interface LibraryGatherOptions {
     execution?: import('./SearchExecution').SearchExecution;
     /** @internal True only while the parent queue actually runs in background. */
     backgroundParentPass?: boolean;
+    /** @internal A rescue round whose parent queue has a resumable shelf owner. */
+    allowRescueContinuation?: boolean;
     maxHits?: number;
     resolvePdf?: boolean;
     extraTerms?: string[];

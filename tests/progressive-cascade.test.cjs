@@ -21,7 +21,7 @@ test('a partial first answer returns before body waves and rescue, which update 
   cursor: { ...cursor, cursorId: 'recovery', shelf: [row('better')] } };
  const host = { shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [] };
  const extended = new LibraryExtendedPass(host);
- let scheduled, rounds = 0, rescueCalls = 0, waveCalls = 0;
+ let scheduled, rounds = 0, rescueCalls = 0, waveCalls = 0, parentResumes = 0;
  extended.maybeLaunchDeferredBodySearch = (qs, bundle) => { scheduled = { qs, bundle, task: qs.deferredBodySearch }; };
  extended.maybeLaunchDeferredExtendedPass = () => {};
  const retriever = new Retriever();
@@ -33,13 +33,22 @@ test('a partial first answer returns before body waves and rescue, which update 
    rounds++; qs.resolvedConcepts = [concept];
    qs.roleTelemetry = { tokens: [{ token: 'острая', role: 'modifier-adj', covered: true },
     { token: 'задержка', role: 'head', covered: true }, { token: 'мочи', role: 'head', covered: true }], anchor: {} };
-   if (opts.rescueRound) { assert.equal(opts.backgroundParentPass, true); return better; }
-   qs.deferredBodySearch = async function* () { waveCalls++; yield [row('wave')]; };
+   if (opts.rescueRound) {
+    assert.equal(opts.backgroundParentPass,false);assert.equal(opts.allowRescueContinuation,true);
+    qs.parentBodyContinuation={concepts:[concept],scoreTokens:[],opts,
+     hasPending:()=>parentResumes<2,resume:async mode=>{assert.deepEqual(mode,{maxTurns:1});parentResumes++;
+      return [{filePath:'parent'+parentResumes,heading:'Задержка мочи',score:1}];}};
+    return better;
+   }
+   qs.deferredBodySearch = async function* () { for (let i=0;i<4;i++) { waveCalls++; yield [row(i?'later'+i:'wave')]; } };
    return first;
   },
   rescue: new LibraryRescueStage({ plugin: {}, aliasState: null, recordRescueOutcome() {} }, { llmCall: async () => {
+   assert.equal(waveCalls,1,'recovery must not wait for the entire body queue');
    rescueCalls++; return JSON.stringify({ queries: ['acute urinary retention'], aliases: [] });
   } }),
+  deep:{gatherDeep:async()=>{const path='parent'+parentResumes;return {...better,hits:[hit(path,'Острая задержка мочи у собак.')],
+   cursor:{...better.cursor,outlinePath:path,bookName:path,shelf:[row(path)]}};}},
  });
  const delivered = await retriever.gather('острая задержка мочи', { deepMode: true });
  assert.equal(delivered.hits[0].filePath, 'first'); assert.equal(delivered.hits[0].retrievalQuality.status, 'partial');
@@ -48,10 +57,11 @@ test('a partial first answer returns before body waves and rescue, which update 
  assert.match(summary.asGroundingText(delivered), /Частично соответствующий источник\. Не подтверждены условия: острый/);
  assert.equal(waveCalls, 0); assert.equal(rescueCalls, 0); assert.equal(rounds, 1); assert.ok(scheduled);
  await extended.runDeferredBodySearch(scheduled.qs, delivered, delivered.cursor, scheduled.task);
- assert.equal(waveCalls, 1); assert.equal(rescueCalls, 1); assert.equal(rounds, 2);
+ assert.equal(waveCalls, 4); assert.equal(rescueCalls, 1); assert.equal(rounds, 2);assert.equal(parentResumes,2);
  assert.equal(delivered.hits[0].filePath, 'first');
  assert.ok(delivered.cursor.shelf.some(entry => entry.outlinePath === 'wave'));
  assert.ok(delivered.cursor.shelf.some(entry => entry.outlinePath === 'better'));
+ assert.ok(delivered.cursor.shelf.some(entry => entry.outlinePath === 'parent2'));
 });
 
 test('an empty body result resumes unfinished parents synchronously rather than losing the only answer', async () => {

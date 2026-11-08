@@ -286,13 +286,16 @@ export class LibraryUIController {
                     this.showWholeChapterContextMenu(fakeEvent, msgId);
                 }
             }, 500);
-        });
+        }, { passive: true });
         wholeChapterBtn.addEventListener('touchend', () => {
             if (wcTouchTimer) { clearTimeout(wcTouchTimer); wcTouchTimer = null; }
-        });
+        }, { passive: true });
+        wholeChapterBtn.addEventListener('touchcancel', () => {
+            if (wcTouchTimer) { clearTimeout(wcTouchTimer); wcTouchTimer = null; }
+        }, { passive: true });
         wholeChapterBtn.addEventListener('touchmove', () => {
             if (wcTouchTimer) { clearTimeout(wcTouchTimer); wcTouchTimer = null; }
-        });
+        }, { passive: true });
 
         // [FIX 2] Кнопка "Обновить границы главы" убрана — recomputeChapterRange
         // вызывается автоматически в gatherChapterSummary/stepInBook (PR-11).
@@ -387,13 +390,16 @@ export class LibraryUIController {
                     this.view.showEnrichPresetMenu(msgId, fakeEvent);
                 }
             }, 500);
-        });
+        }, { passive: true });
         enrichBtn.addEventListener('touchend', () => {
             if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
-        });
+        }, { passive: true });
+        enrichBtn.addEventListener('touchcancel', () => {
+            if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
+        }, { passive: true });
         enrichBtn.addEventListener('touchmove', () => {
             if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
-        });
+        }, { passive: true });
 
         // Pin — original 'pin'/'pin-off' icons, .ai-lib-pill-btn class (key fix).
         // [RESTORED] Original pin/pin-off icons + original --nai-tonal-pin color.
@@ -1570,6 +1576,20 @@ export class LibraryUIController {
                     event.stopPropagation();
                     visibleCount += pageSize;
                     renderList();
+                };
+            }
+            const retriever = this.view.plugin?.libraryRetriever;
+            const continuation = retriever?.deferredBodyStatus?.(footer.cursor?.cursorId);
+            if (continuation) {
+                const resume = listContainer.createEl('button', {
+                    cls: 'ai-lib-shelf-show-more ai-lib-shelf-resume-search',
+                    text: continuation === 'running' ? 'Поиск дополнительных источников…' : 'Найти ещё источники',
+                    attr: { type: 'button' },
+                });
+                resume.disabled = continuation === 'running';
+                resume.onclick = (event: MouseEvent) => {
+                    event.stopPropagation();
+                    if (retriever.resumeDeferredBodySearch?.(footer.cursor?.cursorId)) renderList();
                 };
             }
             listContainer.scrollTop = previousScrollTop;

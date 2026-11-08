@@ -44,6 +44,8 @@ export interface ShelfNavigator {
     getLastExpansionFor(cursorId: string | number | undefined): { addedCount: number; shelf: ShelfEntry[] } | null;
     readonly activeExpansionCursorId: string | number | undefined;
     onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number) => void): () => void;
+    deferredBodyStatus?(cursorId?: string): 'running' | 'paused' | undefined;
+    resumeDeferredBodySearch?(cursorId?: string): boolean;
 }
 
 /** Чтение внутри главы, сводки, grounding-текст. */

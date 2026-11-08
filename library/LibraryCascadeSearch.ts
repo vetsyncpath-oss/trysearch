@@ -122,6 +122,7 @@ export class LibraryCascadeSearch {
             const sent = new Set(phase1SearchTerms);
             DebugLogger.lib?.info?.('Phase 1: provider retrieval seed', {
                 retrievalMode, driver: plan?.driver?.concept.source ?? null,
+                providerSeed: plan?.phase1SearchTerms?.[0] ?? null,
                 requiredConcepts: plan?.R_hard.map(p => p.concept.source) ?? [],
                 seedTerms: phase1SearchTerms,
                 additionalTermsExcluded: [...new Set(additionalTerms.map(t => t.toLowerCase()))]

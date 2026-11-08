@@ -40,8 +40,12 @@ export interface QueryState {
     parentPageTextMemo?: { entries: Map<string, { text: string | undefined; bytes: number; current: () => boolean }>; bytes: number };
     /** Per-request linear page results. Shared with rescue, never shared across requests. */
     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
+    /** Driver-page positions are outline-independent; chapter bounds are always re-resolved. */
+    bodyDriverPagesMemo?: Map<string, Map<string, number[]>>;
     /** Supplemental linear search, continued after a verified foreground hit. */
     deferredBodySearch?: () => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
+    /** Indexed candidates deferred after the first useful source; query-local. */
+    deferredBodyIndexedPaths?: string[];
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;

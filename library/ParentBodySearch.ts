@@ -349,14 +349,16 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     const lookahead = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundLookahead;
     // Only the public deep-search route can attach an unfinished parent queue
     // to its shelf or complete it synchronously when no answer is available.
-    // Isolated rescue rounds and explicit book/full passes lack that contract.
-    const progressive = !fullPass && opts.deepMode === true && opts.rescueRound !== true && !opts.forceBook;
+    // Isolated rescue rounds lack that contract; a shelf-owned recovery round
+    // explicitly supplies it and may therefore retain its remaining queue.
+    const progressive = !fullPass && opts.deepMode === true
+        && (opts.rescueRound !== true || opts.allowRescueContinuation === true) && !opts.forceBook;
     let result = await run(target, lookahead, fullPass,
         fullPass ? Infinity : progressive ? PARENT_BODY_LIMITS.deepForegroundTurns : PARENT_BODY_LIMITS.candidates);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.
     while (fullPass && !result && pending(fullPass)) result = await run(target, lookahead, fullPass);
-    const capped = () => [...routes.values()].some(route => route && route.done
+    const capped = () => [...routes.values()].some(route => route && route.done && route.current()
         && route.candidate.originalBodyEvidence?.status === 'partial'
         && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
         && (!route.available || route.available.some(p => !route.proof.has(p))));
@@ -380,7 +382,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 const maxTurns = Number.isFinite(mode?.maxTurns) && mode!.maxTurns! > 0
                     ? Math.floor(mode!.maxTurns!) : Infinity;
                 return run(Infinity, Infinity, true, maxTurns);
-            }, hasPending: () => pending() > 0 || ranked.length < allRoutes.length,
+            }, hasPending: () => pending() > 0 || ranked.length < allRoutes.length || capped(),
             getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
         };
     }

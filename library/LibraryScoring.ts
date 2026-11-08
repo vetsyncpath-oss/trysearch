@@ -1173,6 +1173,16 @@ export function extractSpeciesMentioned(text: string): Set<string> {
     return out;
 }
 
+/** Infer a parent animal for a specific breed without making that breed an alias
+ * of the generic animal. This is used only for conflict detection: a mention of
+ * a dog must never by itself satisfy a query for a particular spaniel. */
+export function inferQuerySpecies(concept: { source?: string; terms?: string[]; parents?: string[] }): Set<string> {
+    const text = [concept.source ?? '', ...(concept.terms ?? []), ...(concept.parents ?? [])].join(' ');
+    const found = extractSpeciesMentioned(text);
+    if (/(?:^|[^\p{L}\p{N}])(?:spaniels?|спаниел[\p{L}]*)(?=$|[^\p{L}\p{N}])/iu.test(text)) found.add('dog');
+    return found;
+}
+
 /** Множитель за видовое НЕСООТВЕТСТВИЕ заголовка запросу (см. ниже). */
 export const SPECIES_MISMATCH_PENALTY = 0.3;
 
@@ -1232,7 +1242,7 @@ export function computeSpeciesMismatchPenalty(
     const querySpecies = new Set<string>();
     for (const c of concepts) {
         if (c.class !== 'species') continue;
-        for (const s of extractSpeciesMentioned((c.terms ?? []).join(' '))) querySpecies.add(s);
+        for (const s of inferQuerySpecies(c)) querySpecies.add(s);
     }
     const neutral: SpeciesMismatchResult = { penalty: 1, querySpecies: [...querySpecies], headingSpecies: [], mismatch: false };
     if (querySpecies.size === 0) return neutral;

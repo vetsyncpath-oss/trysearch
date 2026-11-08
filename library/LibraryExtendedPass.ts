@@ -5,6 +5,7 @@ import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
+import { newCursorId } from './LibraryRetrieverTypes';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
 //  (S3): fallback-цепочка при 0 результатах, раунд родителей, explosion,
@@ -125,6 +126,91 @@ function mergeExtendedCandidates(primary: Candidate[], extra: Candidate[]): Cand
 
 export class LibraryExtendedPass {
     constructor(public readonly host: LibraryRetriever) {}
+
+    /** Live continuation state stays outside serializable / structured-cloned cursors. */
+    private bodyContinuations = new Map<string, {
+        qs: QueryState; bundle: LibraryBundle; cursor: NonNullable<LibraryBundle['cursor']>;
+        iterator: AsyncIterator<ShelfEntry[]>; running: boolean; done: boolean; autoPending: boolean; detach?: () => void;
+    }>();
+
+    public deferredBodyStatus(cursorId?: string): 'running' | 'paused' | undefined {
+        const state = cursorId ? this.bodyContinuations.get(cursorId) : undefined;
+        return state && !state.qs.execution?.signal.aborted ? state.running ? 'running' : 'paused' : undefined;
+    }
+
+    public resumeDeferredBodySearch(cursorId?: string): boolean {
+        const state = cursorId ? this.bodyContinuations.get(cursorId) : undefined;
+        if (!state || state.running || state.qs.execution?.signal.aborted || state.bundle.cursor !== state.cursor) return false;
+        state.autoPending = false;
+        void this.driveDeferredBodySearch(state, false);
+        return true;
+    }
+
+    private notifyBodyContinuation(cursor: NonNullable<LibraryBundle['cursor']>): void {
+        this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
+        for (const cb of this.host.expansionReadyCallbacks) {
+            try { cb(cursor, 0); } catch { /* an observer cannot stop the search */ }
+        }
+    }
+
+    private hasSufficientBodySources(cursor: NonNullable<LibraryBundle['cursor']>, bundle?: LibraryBundle): boolean {
+        if (bundle?.hits?.length && !bundle.hits.some(hit => hit.retrievalQuality?.status === 'direct')) return false;
+        const supported = cursor.shelf.filter(row => !row.needsSourceCheck
+            && row.retrievalQuality?.status === 'direct' && (row.retrievalQuality.proximity?.level ?? 0) >= 2);
+        const sources = new Set(supported.map(row => row.transFilePath || row.pdfLinktext || row.outlinePath).filter(Boolean));
+        return supported.length >= 5 && sources.size >= 3;
+    }
+
+    private async driveDeferredBodySearch(state: {
+        qs: QueryState; bundle: LibraryBundle; cursor: NonNullable<LibraryBundle['cursor']>;
+        iterator: AsyncIterator<ShelfEntry[]>; running: boolean; done: boolean; autoPending: boolean; detach?: () => void;
+    }, automatic: boolean): Promise<void> {
+        const { qs, bundle, cursor, iterator } = state;
+        if (state.running || qs.execution?.signal.aborted || bundle.cursor !== cursor) return;
+        state.running = true;
+        this.notifyBodyContinuation(cursor);
+        const start = Date.now();
+        let waves = 0;
+        let reason = 'wave-budget';
+        try {
+            const self = this;
+            await this.runDeferredBodySearch(qs, bundle, cursor, async function* () {
+                // An adequately supported initial shelf needs no automatic L1 scan.
+                if (automatic && self.hasSufficientBodySources(cursor, bundle)) { reason = 'sufficient-sources'; return; }
+                for (let wave = 0; wave < 2; wave++) {
+                    qs.execution?.check();
+                    if (bundle.cursor !== cursor) return;
+                    const next = await iterator.next();
+                    if (cursor.cursorId && self.bodyContinuations.get(cursor.cursorId) !== state) return;
+                    if (next.done) { state.done = true; reason = 'complete'; return; }
+                    waves++;
+                    yield next.value;
+                    if (automatic && self.hasSufficientBodySources(cursor, bundle)) { reason = 'sufficient-sources'; return; }
+                    if (Date.now() - start >= 2500) { reason = 'time-budget'; return; }
+                    // Give scroll and navigation a chance between waves.
+                    if (qs.execution) await qs.execution.yield();
+                }
+            });
+        } catch (error) {
+            if (!isSearchCancelled(error)) {
+                state.done = true;
+                bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
+            }
+        } finally {
+            state.running = false;
+            if (state.done || qs.execution?.signal.aborted || bundle.cursor !== cursor) {
+                if (cursor.cursorId && this.bodyContinuations.get(cursor.cursorId) === state) this.bodyContinuations.delete(cursor.cursorId);
+                state.detach?.();
+            }
+            if (!qs.execution?.signal.aborted) DebugLogger.lib?.info?.('deferred body search: continuation', {
+                cursorId: cursor.cursorId, automatic, reason, waves, shelfCount: cursor.shelf.length,
+                remainingFiles: qs.searchIncomplete?.remaining,
+                elapsedMs: Date.now() - start,
+            });
+            if (!qs.execution?.signal.aborted && bundle.cursor === cursor) this.notifyBodyContinuation(cursor);
+        }
+    }
 
     private async executeDomainScopedBodySearch(
         concepts: Concept[],
@@ -1884,19 +1970,33 @@ export class LibraryExtendedPass {
         const cursor = bundle?.cursor;
         if (!task || !bundle || !cursor || !Array.isArray(cursor.shelf) || qs.execution?.signal.aborted) return;
         qs.deferredBodySearch = undefined;
+        const id = cursor.cursorId ?? (cursor.cursorId = newCursorId());
+        const old = this.bodyContinuations.get(id);
+        old?.detach?.();
+        const state = { qs, bundle, cursor, iterator: task()[Symbol.asyncIterator](), running: false, done: false, autoPending: true, detach: undefined as (() => void) | undefined };
+        this.bodyContinuations.set(id, state);
+        const abort = () => {
+            if (this.bodyContinuations.get(id) === state) this.bodyContinuations.delete(id);
+            state.detach?.();
+            if (!state.running) void state.iterator.return?.().catch(() => {});
+        };
+        qs.execution?.signal.addEventListener('abort', abort, { once: true });
+        state.detach = () => qs.execution?.signal.removeEventListener('abort', abort);
+        while (this.bodyContinuations.size > 8) {
+            const oldest = [...this.bodyContinuations].find(([, item]) => item !== state && !item.running);
+            if (!oldest) break;
+            this.bodyContinuations.delete(oldest[0]); oldest[1].detach?.();
+            void oldest[1].iterator.return?.().catch(() => {});
+        }
         const schedule = (attempt: number): void => {
             scheduleSearchTask(qs.execution, () => {
-                if (bundle.cursor !== cursor) return;
+                if (bundle.cursor !== cursor || this.bodyContinuations.get(id) !== state || !state.autoPending) return;
                 if (this.llmBusy() && attempt < DEFERRED_PASS_IDLE_RETRY_CAP) {
                     schedule(attempt + 1);
                     return;
                 }
-                void this.runDeferredBodySearch(qs, bundle, cursor, task).catch(error => {
-                    if (!isSearchCancelled(error)) {
-                        bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
-                        DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
-                    }
-                });
+                state.autoPending = false;
+                void this.driveDeferredBodySearch(state, true);
             }, attempt ? DEFERRED_PASS_IDLE_RETRY_MS : DEFERRED_PASS_START_DELAY_MS);
         };
         schedule(0);
@@ -1943,7 +2043,6 @@ export class LibraryExtendedPass {
             }
             const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
             if (!added.length && !updated) continue;
-            totalAdded += added.length; totalUpdated += updated;
             const selected = cursor.shelf[cursor.currentIndex];
             cursor.shelf.push(...added);
             // Scale linear and indexed lanes against their GLOBAL maxima,
@@ -1959,13 +2058,35 @@ export class LibraryExtendedPass {
             // Preserve the selected entry and the already delivered hit.
             cursor.shelf.sort((a, b) => compareEvidencePriority(a, b)
                 || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+            // This is a global shelf limit, applied after merging every wave.
+            // Keep navigation/selection stable even if the shelf was already larger.
+            const pinned = cursor.shelf.filter(row => row === selected || row.selected || row.visited);
+            const keep = new Set(pinned);
+            const directCount = cursor.shelf.filter(row => !row.needsSourceCheck && row.retrievalQuality?.status === 'direct').length;
+            const specificSpecies = new Set((cursor.searchRequirements ?? []).filter(r => r.species && r.terms.some(t =>
+                (t.match(/[\p{L}\p{N}]+/gu) ?? []).length >= 2)).map(r => r.source));
+            const topicOnly = (row: ShelfEntry) => row.retrievalQuality?.status === 'partial'
+                && row.retrievalQuality.missing?.some(source => specificSpecies.has(source));
+            let partialCount = pinned.filter(topicOnly).length;
+            const cap = Math.max(24, pinned.length);
+            for (const row of cursor.shelf) {
+                if (keep.has(row) || keep.size >= cap) continue;
+                if (topicOnly(row)) {
+                    if (partialCount >= (directCount ? 3 : 5)) continue;
+                    partialCount++;
+                }
+                keep.add(row);
+            }
+            cursor.shelf.splice(0, cursor.shelf.length, ...cursor.shelf.filter(row => keep.has(row)));
             if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
-            this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
-            DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
+            const keptAdded = added.filter(row => keep.has(row)).length;
+            totalAdded += keptAdded; totalUpdated += updated;
+            this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: keptAdded, shelf: cursor.shelf, at: Date.now() };
+            DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: keptAdded, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
                 if (bundle.cursor !== cursor) return { added: totalAdded, updated: totalUpdated };
-                try { cb(cursor, added.length); } catch { qs.execution?.check(); }
+                try { cb(cursor, keptAdded); } catch { qs.execution?.check(); }
             }
         }
         return { added: totalAdded, updated: totalUpdated };

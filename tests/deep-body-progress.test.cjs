@@ -18,6 +18,7 @@ function contour(extractedText = 'needle') {
   bundle.cursor = { cursorId: 'c', shelf: [], currentIndex: 0 }; return bundle;
  };
  p.bodyBuildShelf = async matches => ({ shelf: matches.map(m => ({ outlinePath: m.transFilePath, bookName: m.transFilePath, heading: 'needle', score: m.score })) });
+ p.emergencyIdfRerank = async () => {};
  return { p, counts };
 }
 
@@ -26,10 +27,12 @@ test('a verified first body hit releases supplemental linear search to the shelf
  const result = await p.tryBodyFallback([concept], { deepMode: true }, { hits: [], source: 'none' }, [], qs);
  assert.equal(result.hits.length, 1); assert.equal(counts.linear, 0); assert.equal(typeof qs.deferredBodySearch, 'function');
  const batches = []; for await (const shelf of qs.deferredBodySearch()) batches.push(...shelf);
- assert.equal(counts.linear, 1); assert.deepEqual(batches.map(s => s.outlinePath), ['a.md', 'b.md']);
+ // The indexed result was already delivered; only the independent linear hit
+ // needs to be added again in the continuation.
+ assert.equal(counts.linear, 1); assert.deepEqual(batches.map(s => s.outlinePath), ['b.md']);
 });
 
-test('background search covers the scope in separate waves rather than stopping after the first 20 files', async () => {
+test('the complete continuation retains all files in five-file waves', async () => {
  const { p } = contour(), paths = Array.from({ length: 45 }, (_, i) => `f${i}.translations.md`), batches = [];
  p.host.translationIndex.getAllTransPathsSync = () => paths;
  p.host.plugin.bodySearchCache.searchBatch = async files => ({ matches: [match(files[0], 1)], conceptHitMask: [true] });
@@ -37,7 +40,7 @@ test('background search covers the scope in separate waves rather than stopping 
  const qs = { se: { bodyLinearFallbackEnabled: true }, execution: new SearchExecution() };
  await p.tryBodyFallback([concept], { deepMode: true }, { hits: [], source: 'none' }, [], qs);
  let waves = 0; for await (const _shelf of qs.deferredBodySearch()) waves++;
- assert.equal(waves, 3); assert.deepEqual(batches.map(b => b.length), [20, 20, 5]);
+ assert.equal(waves, 16); assert.deepEqual(batches.map(b => b.length), Array(9).fill(5));
  assert.deepEqual(new Set(batches.flat()), new Set(paths));
 });
 
@@ -50,7 +53,7 @@ test('force deep delivers an indexed first result and checks the rest in bounded
  const result = await p.tryBodyFallback([concept], { deepMode: true, forceBodySearch: true }, { hits: [], source: 'none' }, [], qs);
  assert.equal(result.hits.length,1);assert.equal(counts.linear,0);assert.equal(typeof qs.deferredBodySearch,'function');
  for await (const _ of qs.deferredBodySearch()) {}
- assert.deepEqual(scopes.map(s=>s.length),[20,20,5]);
+ assert.deepEqual(scopes.map(s=>s.length),Array(9).fill(5));
 });
 
 test('a completed linear continuation clears only its initial budget warning', async () => {
@@ -70,21 +73,48 @@ test('a disabled linear supplement cannot claim the remaining files were verifie
  assert.equal(result.searchIncomplete,initial);assert.equal(qs.searchIncomplete,initial);
 });
 
-test('the first body result resolves at most 20 indexed files and the rest reach the shelf', async () => {
+test('the first body result resolves at most 10 indexed files and the rest reach the shelf', async () => {
  const { p } = contour(), paths = Array.from({ length: 45 }, (_, i) => `f${i}.translations.md`);
- const matches = paths.map(path => match(path, 1)); let firstWave;
+ const matches = paths.map(path => match(path, 1)); let firstWave,linearCalls=0;const cacheScopes=[];
  p.host.translationIndex.getAllTransPathsSync = () => paths;
- p.host.plugin.bodySearchCache.searchBatch = async files => ({ matches: matches.filter(m => files.includes(m.transFilePath)), conceptHitMask: [true] });
- p.host.translationIndex.findRareTerms = async () => [];
+ p.host.plugin.bodySearchCache.searchBatch = async files => {cacheScopes.push([...files]);return { matches: matches.filter(m => files.includes(m.transFilePath)), conceptHitMask: [true] };};
+ p.host.translationIndex.findRareTerms = async () => {linearCalls++;return [];};
  p.gatherDeepFromBodyMatches = async (found, _opts, bundle) => {
   firstWave = found.map(m => m.transFilePath); bundle.hits = [{ filePath: 'f0', heading: 'needle', text: 'needle', pdfPage: 1 }];
   bundle.cursor = { cursorId: 'c', shelf: [], currentIndex: 0 }; return bundle;
  };
  const qs = { se: { bodyLinearFallbackEnabled: true }, execution: new SearchExecution() };
  await p.tryBodyFallback([concept], { deepMode: true }, { hits: [], source: 'none' }, [], qs);
- assert.deepEqual(firstWave, paths.slice(0, 20));
- const emitted = []; for await (const shelf of qs.deferredBodySearch()) emitted.push(...shelf.map(e => e.outlinePath));
- assert.ok(paths.slice(20).every(path => emitted.includes(path)));
+ assert.deepEqual(firstWave, paths.slice(0, 10));
+ assert.deepEqual(cacheScopes,[paths.slice(0,10)]);
+ const iterator=qs.deferredBodySearch()[Symbol.asyncIterator](),first=await iterator.next();
+ assert.deepEqual(first.value.map(e=>e.outlinePath),paths.slice(10,15));assert.equal(linearCalls,0);
+ const emitted = [...first.value.map(e=>e.outlinePath)];for await (const shelf of {[Symbol.asyncIterator]:()=>iterator}) emitted.push(...shelf.map(e => e.outlinePath));
+ assert.ok(paths.slice(10).every(path => emitted.includes(path)));
+ assert.equal(new Set(cacheScopes.flat()).size,45);assert.equal(cacheScopes.flat().length,45);
+});
+
+test('an unusable initial indexed hit does not hide sources in later files', async () => {
+ const {p}=contour(),paths=Array.from({length:15},(_,i)=>`f${i}.translations.md`),scopes=[];
+ p.host.translationIndex.getAllTransPathsSync=()=>paths;
+ p.host.plugin.bodySearchCache.searchBatch=async files=>{
+  scopes.push([...files]);
+  return {matches:files.map((path,i)=>({...match(path,1),snippet:path===paths[12]?'needle':'unrelated'})),conceptHitMask:[true]};
+ };
+ const qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution()};
+ const found=await p.acquireBodyMatches([concept],{deepMode:true},qs,undefined,true);
+ assert.deepEqual(scopes.map(s=>s.length),[10,15]);
+ assert.ok(found.some(m=>m.transFilePath===paths[12]));
+ assert.equal(qs.deferredBodyIndexedPaths,undefined);
+});
+
+test('a hyphenated unindexed breed remains the linear chapter driver', async () => {
+ const {p}=contour(),breed={source:'кавалер-кинг-чарльз-спаниель',terms:['cavalier king charles spaniel'],class:'species',isMain:false},
+  lab={source:'тромбоциты',terms:['platelets'],class:'laboratory',isMain:true};
+ let options;p.host.plugin.settings.bodySearchCacheEnabled=false;
+ p.host.translationIndex.findRareTerms=async(_cs,opts)=>{options=opts;return [];};
+ await p.acquireBodyMatches([breed,lab],{}, {se:{}});
+ assert.equal(options.matchScope,'chapter');assert.equal(options.driverConceptIdx,0);
 });
 
 test('unconfirmed extracted text keeps the supplemental search synchronous', async () => {

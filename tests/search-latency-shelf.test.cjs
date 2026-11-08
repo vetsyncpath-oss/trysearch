@@ -81,6 +81,31 @@ test('cold L1 builds vocabulary only inside the requested domain before spending
  await p.buildFileTermsForCandidates([concepts[0]],1,['book.translations.md']);
  assert.deepEqual(reads,['book.translations.md']);assert.ok(p.fileTermsCache.has('book.translations.md'));
 });
+test('cooperative vocabulary parsing is reused by the page scan',async()=>{
+ const C=methodClass('library/BodySearch.ts','TranslationIndex',
+  ['buildFileTermsForCandidates','parsePagesCooperatively','hashContentCooperatively','parsePageSection','parseFile','parseFileInner'],
+  {...u,DebugLogger,TFile,LINEAR_L1_MAX_FILES_DEFAULT:48,internToken:(_v,t)=>t});
+ const p=new C(),file=new TFile('book.translations.md');let reads=0,yields=0;
+ const content=Array.from({length:12},(_,i)=>`## Page ${i+1}\nСтраница ${i+1}: vomiting`).join('\n');
+ Object.assign(p,{fileTermsGen:1,fileTermsCache:new Map(),fileHashes:new Map(),tokenVocabulary:new Map(),
+  parsedPagesCache:new Map(),cacheOrder:[],MAX_PARSED_CACHE:10,inflightParses:new Map(),
+  getAllTransPaths:()=>[file.path],extractPdfPath:()=> 'book.pdf',
+  app:{vault:{getAbstractFileByPath:()=>file,cachedRead:async()=>{reads++;return content;}}}});
+ const execution={check(){},needsYield:()=>true,yield:async()=>{yields++;}};
+ await p.buildFileTermsForCandidates([concepts[0]],1,[file.path],execution);
+ const parsed=await p.parseFile(file.path);
+ assert.equal(reads,1);assert.equal(parsed.pages.size,12);assert.ok(yields>=12);
+});
+test('cooperative hashing preserves cyrb53 across Unicode boundaries and can stop on invalidation',async()=>{
+ const C=methodClass('library/BodySearch.ts','TranslationIndex',['hashContentCooperatively'],u),p=new C();
+ const text='a'.repeat(65535)+'😀'+'Ж'.repeat(150000);
+ let yields=0;
+ const execution={check(){},needsYield:()=>true,yield:async()=>{yields++;}};
+ assert.equal(await p.hashContentCooperatively(text,execution),u.cyrb53(text));assert.ok(yields>=2);
+ let current=true;
+ const stale={check(){},needsYield:()=>true,yield:async()=>{current=false;}};
+ assert.equal(await p.hashContentCooperatively(text,stale,()=>current),null);
+});
 test('terminal fallback reads only library sources and stops at its candidate budget',async()=>{
  const C=methodClass('library/LibraryObsidianFallback.ts','LibraryObsidianFallback',['obsidianScanMarkdownFiles'],{...u,DebugLogger});
  const p=new C(),reads=[],files=[new TFile('Private/diary.md'),...Array.from({length:25},(_,i)=>new TFile('Library/'+i+'.md'))];
