@@ -261,3 +261,26 @@ test('matching file counts do not let a later scan clear an earlier warning of u
  for await (const _ of qs.deferredBodySearch()) {}
  assert.deepEqual(qs.searchIncomplete,initial);assert.deepEqual(result.searchIncomplete,initial);
 });
+
+test('Force Deep ranks all indexed files before returning the first answer',async()=>{
+ const {p}=contour(),paths=Array.from({length:25},(_,i)=>`book-${i}.translations.md`),scopes=[];let resolvedCount=0;
+ const concepts=[{source:'ретикулоциты',terms:['ретикулоциты'],class:'laboratory',isMain:true,weight:2,synonyms:[]},
+  {source:'кролики',terms:['кролики'],class:'species',isMain:false,weight:1,synonyms:[]}];
+ p.host.translationIndex.getAllTransPathsSync=()=>paths;
+ p.host.plugin.bodySearchCache.searchBatch=async files=>{
+  scopes.push([...files]);
+  const matches=files.map((path,i)=>({transFilePath:path,pdfPath:path+'.pdf',page:1,
+   snippet:'Ретикулоциты у кроликов',perConcept:[true,true],score:path===paths[22]?100:1})).sort((a,b)=>b.score-a.score);
+  return {matches,conceptHitMask:[true,true]};
+ };
+ p.gatherDeepFromBodyMatches=async(found,_opts,bundle)=>{
+  resolvedCount=found.length;
+  const top=found[0];bundle.hits=[{filePath:top.transFilePath,heading:'Гематология',text:top.snippet,pdfPage:1}];
+  bundle.cursor={cursorId:'c',shelf:[],currentIndex:0};return bundle;
+ };
+ const qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution()};
+ const result=await p.tryBodyFallback(concepts,{deepMode:true,forceBodySearch:true},{hits:[],source:'none'},[],qs);
+ assert.deepEqual(scopes,[paths]);assert.equal(result.hits[0].filePath,paths[22]);
+ assert.equal(resolvedCount,paths.length);
+ assert.equal(qs.deferredBodyIndexedPaths,undefined);
+});

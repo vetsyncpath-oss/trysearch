@@ -320,10 +320,9 @@ export class LibraryBodyContour {
         const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
         if (bodyMatches.length === 0) return null;
 
-        // The cache may return hundreds of pages. Resolve the first 10 ranked
-        // source files before opening the rest; keep every remaining indexed
-        // match for the background shelf. This changes ordering, not scope.
-        const firstFiles = new Set(qs.bodyLinearDeferred
+        // An ordinary progressive search resolves up to 10 source files first.
+        // Force Deep ranks the full indexed result set before choosing an answer.
+        const firstFiles = new Set(qs.bodyLinearDeferred && opts.forceBodySearch !== true
             ? [...new Set(bodyMatches.map(m => m.transFilePath))].slice(0, 10) : []);
         const firstMatches = firstFiles.size ? bodyMatches.filter(m => firstFiles.has(m.transFilePath)) : bodyMatches;
         const remainingMatches = firstFiles.size ? bodyMatches.filter(m => !firstFiles.has(m.transFilePath)) : [];
@@ -657,13 +656,14 @@ export class LibraryBodyContour {
                     const deferredAllowed = opts.deferredExtendedPass !== undefined
                         ? opts.deferredExtendedPass === true : qs.se.deferredExtendedPass !== false;
                     const stageIndexed = allowDeferredSupplement && deferredAllowed && opts.deepMode === true
-                        && opts.rescueRound !== true && !opts.forceBook && !!qs.execution
+                        && opts.forceBodySearch !== true && opts.rescueRound !== true && !opts.forceBook && !!qs.execution
                         && qs.se.bodyLinearFallbackEnabled !== false && transPaths.length > 10;
                     let scannedPaths = transPaths;
                     let batch: any;
                     if (stageIndexed) {
-                        // Do not wait for every indexed book once an actionable
-                        // first batch exists. The remainder stays in the queue.
+                        // Ordinary progressive search may return an early match.
+                        // Explicit Force Deep must rank the complete indexed set
+                        // before choosing the text that enters the first answer.
                         for (let offset = 0; offset < transPaths.length; offset += 10) {
                             scannedPaths = transPaths.slice(offset, offset + 10);
                             batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(scannedPaths, concepts, bodySearchOpts));
@@ -1124,7 +1124,13 @@ export class LibraryBodyContour {
                 hit.proximityContext = proximityContext;
         }
         for (const support of evidence?.pages ?? []) {
-            if (bundle.hits.some(h => h.pdfName === source.pdfLinktext && h.pdfPage === support.page)) continue;
+            if (!support.snippet?.trim()) continue;
+            // A hit on the right page may be clipped or come from a different
+            // outline. It represents this proof only when the actual snippet is
+            // present under the same source and chapter identity.
+            if (bundle.hits.some(h => h.filePath === source.outlinePath && h.heading === source.heading
+                && h.pdfName === source.pdfLinktext && h.pdfPage === support.page
+                && h.text?.includes(support.snippet))) continue;
             bundle.hits.push({
                 noteName: source.bookName, filePath: source.outlinePath, heading: source.heading, headingRaw: source.headingRaw,
                 proximityContext, text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,

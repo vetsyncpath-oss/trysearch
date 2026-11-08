@@ -95,7 +95,7 @@ test('evidence verification rejects a file invalidated during the text read',asy
 });
 test('support context retains distinct page citations without duplicating an existing hit',()=>{
  const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['appendChapterSupport'],{}),p=new C();p.host={makeCiteWithAlias:(pdf,page)=>`${pdf}#page=${page}`};
- const bundle={hits:[{pdfName:'book.pdf',pdfPage:2,text:'Кролики'}]},e={from:1,to:3,perConcept:[true,true],pages:[{page:1,snippet:'Ретикулоциты',perConcept:[true,false]},{page:2,snippet:'Кролики',perConcept:[false,true]}]};
+ const bundle={hits:[{filePath:'outline.md',heading:'Глава',pdfName:'book.pdf',pdfPage:2,text:'Кролики'}]},e={from:1,to:3,perConcept:[true,true],pages:[{page:1,snippet:'Ретикулоциты',perConcept:[true,false]},{page:2,snippet:'Кролики',perConcept:[false,true]}]};
  p.appendChapterSupport(bundle,e,{bookName:'Book',outlinePath:'outline.md',heading:'Глава',pdfLinktext:'book.pdf'});
  assert.equal(bundle.hits.length,2);assert.equal(bundle.hits[1].rawCite,'book.pdf#page=1');assert.equal(bundle.hits[1].text,'Ретикулоциты');
 });
@@ -134,3 +134,39 @@ for(const method of ['bodyCheckPass','a1TermPagesCitizenship']){
   }
  });
 }
+
+test('split body evidence survives final validation when the anchor page is clipped differently',()=>{
+ const quality=load('library/RetrievalQuality');
+ const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['appendChapterSupport']);
+ const p=new C();p.host={makeCiteWithAlias:(pdf,page)=>`${pdf}#page=${page}`};
+ const e={from:1,to:3,verified:true,perConcept:[true,true],pages:[
+  {page:1,snippet:'Ретикулоциты в периферической крови.',perConcept:[true,false]},
+  {page:2,snippet:'…Показатели у кроликов варьируют…',perConcept:[false,true]},
+ ]};
+ const first={filePath:'outline.md',noteName:'Book',heading:'Гематология',source:'pdf',pdfName:'book.pdf',pdfPage:2,
+  text:'Показатели у кроликов варьируют.'};
+ const bundle={source:'library',hits:[first],alternatives:[]};
+ p.appendChapterSupport(bundle,e,{bookName:'Book',outlinePath:'outline.md',heading:'Гематология',pdfLinktext:'book.pdf'});
+ quality.completeSearchBundle(bundle,concepts,{});
+ assert.ok(bundle.hits.some(h=>h.pdfPage===1&&h.text.includes('Ретикулоциты')));
+ assert.ok(bundle.hits.some(h=>h.pdfPage===2&&h.text===e.pages[1].snippet));
+ assert.ok(bundle.hits.every(h=>h.retrievalQuality.status==='direct'));
+ assert.ok(bundle.hits.filter(h=>h!==first).every(h=>h.rawCite===`book.pdf#page=${h.pdfPage}`));
+});
+
+test('a page from another outline does not stand in for this chapter’s proof',()=>{
+ const quality=load('library/RetrievalQuality');
+ const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['appendChapterSupport']);
+ const p=new C();p.host={makeCiteWithAlias:(pdf,page)=>`${pdf}#page=${page}`};
+ const e={from:1,to:2,verified:true,perConcept:[true,true],pages:[
+  {page:1,snippet:'Ретикулоциты.',perConcept:[true,false]},
+  {page:2,snippet:'Кролики.',perConcept:[false,true]},
+ ]};
+ const bundle={source:'library',alternatives:[],hits:[{filePath:'different.md',noteName:'Other',heading:'Other',source:'pdf',pdfName:'book.pdf',pdfPage:1,text:'Ретикулоциты.'},
+  {filePath:'outline.md',noteName:'Book',heading:'Глава',source:'pdf',pdfName:'book.pdf',pdfPage:2,text:'Кролики.'}]};
+ p.appendChapterSupport(bundle,e,{bookName:'Book',outlinePath:'outline.md',heading:'Глава',pdfLinktext:'book.pdf'});
+ quality.validateSearchBundle(bundle,concepts,{});
+ assert.ok(bundle.hits.some(h=>h.filePath==='outline.md'&&h.pdfPage===1));
+ assert.ok(bundle.hits.some(h=>h.filePath==='outline.md'&&h.pdfPage===2));
+ assert.ok(bundle.hits.every(h=>h.retrievalQuality.status==='direct'));
+});
