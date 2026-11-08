@@ -109,3 +109,18 @@ test('an answer with a shelf schedules unfinished parents instead of awaiting th
  await retriever.gather('term', { deepMode: true });
  assert.equal(resumes, 0); assert.equal(launches, 1);
 });
+
+test('a provisional title that fails deep extraction still runs recovery', async () => {
+ const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather','finalizeQueryQuality'],{DebugLogger,TFile,isLowConfidenceMainAnchor:()=>false,freshSearchBundle});
+ const concept={source:'needle',terms:['needle'],class:'nosology',isMain:true,synonyms:[]};let attempts=0;
+ const recovered={source:'library',note:null,alternatives:[],hits:[{filePath:'b',noteName:'b',heading:'needle',text:'needle in body',source:'pdf',pdfName:'b.pdf',pdfPage:2}]};
+ const retriever=new Retriever();Object.assign(retriever,{
+  searchExecutions:new SearchExecutionRegistry(),_activeGathers:0,beginTrace:()=>null,endTrace:()=>{},
+  getChapterRange:async()=>null,
+  getSearchEngineSnapshot:()=>({rescueEnabled:false,obsidianTerminalFallbackEnabled:false}),
+  gatherInner:async(_input,_opts,qs)=>{qs.resolvedConcepts=[concept];qs.provisionalCandidateFirst={scoreTokens:['needle']};return {source:'none',note:null,hits:[],alternatives:[]};},
+  extendedPass:{runQueryFallbackChain:async(_cs,_opts,_bundle,tokens)=>{attempts++;assert.deepEqual(tokens,['needle']);return {extendedCandidates:[],bodyBundle:recovered};},maybeLaunchDeferredExtendedPass:()=>{}},
+ });
+ const result=await retriever.gather('needle',{deepMode:true});assert.equal(attempts,1);assert.equal(result.hits[0].filePath,'b');
+ assert.equal(result.hits[0].retrievalQuality.status,'direct');
+});

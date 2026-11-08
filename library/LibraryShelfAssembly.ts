@@ -1,4 +1,4 @@
-import { assessRetrieval, evidenceHeading, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle, compareEvidencePriority } from './RetrievalQuality';
+import { assessRetrieval, deliveredProximityContext, evidenceHeading, searchRequirements, qualityRank, resultKey, isShelfAlternative, validateSearchBundle, compareEvidencePriority } from './RetrievalQuality';
 // ============================================================================
 //  LibraryShelfAssembly.ts — сборка полки (этап S4 конвейера gather).
 //
@@ -24,6 +24,8 @@ import { assessRetrieval, evidenceHeading, searchRequirements, qualityRank, resu
 // ============================================================================
 
 import { TFile } from 'obsidian';
+import { awaitSearch } from './SearchExecution';
+import type { SearchExecution } from './SearchExecution';
 import { findTranslationPluginFast } from '../PluginDiscovery';
 import { DebugLogger } from '../DebugLogger';
 import { extractPdfWikilink } from '../TextUtils';
@@ -97,6 +99,7 @@ export class LibraryShelfAssembly {
             .flatMap(c => [...extractSpeciesMentioned(c.terms.join(' '))]));
         // Bounded refill; one delivered fragment per book remains the default.
         for (const c of [...selected, ...unselected].slice(0, targetHits + 12)) {
+            qs?.execution?.check();
             if (bundle.hits.length >= targetHits) break;
             if (deliveredBooks.has(resultKey(c.filePath, c.heading, c.headingRaw))) continue;
             let hit: LibraryHit | null = null;
@@ -108,14 +111,16 @@ export class LibraryShelfAssembly {
                     rawCite: this.host.makeCiteWithAlias(proof.pdfPath, proof.page) };
             }
             if (resolvePdf && !hit) {
-                const link = await this.host.extractPdfLink(c.filePath, c.heading, c.headingRaw, contentCache);
+                const link = await awaitSearch(qs?.execution, () => this.host.extractPdfLink(c.filePath, c.heading, c.headingRaw, contentCache));
                 if (link) {
-                    const chap = await this.resolveChapterRelevantPages(c.filePath, link, scoreTokens, contentCache);
+                    const chap = await awaitSearch(qs?.execution, () => this.resolveChapterRelevantPages(c.filePath, link, scoreTokens, contentCache, qs?.execution));
                     if (chap) {
+                        const page = chap.pickedPages[0] ?? link.page;
                         hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
-                            text: chap.text, source: 'pdf', pdfName: link.linktext, pdfPage: chap.pickedPages[0], rawCite: link.raw };
+                            text: chap.text, source: 'pdf', pdfName: link.linktext, pdfPage: page,
+                            rawCite: this.host.makeCiteWithAlias(link.linktext, page) };
                     } else {
-                        const pageText = await this.host.resolvePdfPage(c.filePath, link.linktext, link.page);
+                        const pageText = await awaitSearch(qs?.execution, () => this.host.resolvePdfPage(c.filePath, link.linktext, link.page));
                         if (pageText) {
                             hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
                                 text: this.host.clip(pageText, this.host.PDF_PAGE_MAX_CHARS),
@@ -129,10 +134,10 @@ export class LibraryShelfAssembly {
                 if (deliveredNotes.has(c.filePath)) continue;
                 const noteBundle: LibraryBundle = { note: null, source: 'none', hits: [] };
                 const limit = this.host.plugin?.settings?.libraryPageMaxChars ?? this.host.DEEP_PAGE_DEFAULT_MAX_CHARS ?? 50000;
-                await this.host.bodyContour.appendOutlineNoteFallback(noteBundle, {
+                await awaitSearch(qs?.execution, () => this.host.bodyContour.appendOutlineNoteFallback(noteBundle, {
                     outlinePath: c.filePath, bookName: c.noteName, heading: c.heading,
                     headingRaw: c.headingRaw, score: c.score,
-                }, null, limit);
+                }, null, limit));
                 hit = noteBundle.hits[0] ?? null;
             }
 
@@ -149,7 +154,7 @@ export class LibraryShelfAssembly {
             // с чужим контентом. Текст обрезается до SECTION_MAX_CHARS (1200) —
             // LLM получает хотя бы саммари из заметки.
             if (!hit) {
-                const noteContent = await this.host.obsidianFallback.extractNoteContent(c.filePath, contentCache);
+                const noteContent = await awaitSearch(qs?.execution, () => this.host.obsidianFallback.extractNoteContent(c.filePath, contentCache));
                 if (noteContent) {
                     hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
                         text: this.host.clip(noteContent, this.host.SECTION_MAX_CHARS), source: 'section' };
@@ -185,7 +190,7 @@ export class LibraryShelfAssembly {
                 } else {
                     hit.retrievalQuality = assessRetrieval(evidenceHeading(hit.heading, hit.headingChain, hit.source === 'section' && hit.markdownSectionVerified === true), hit.text, requirements,
                         qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
-                        hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                        deliveredProximityContext(hit));
                 }
                 if (isShelfAlternative(hit.retrievalQuality, requirements)) {
                     partialHits.push(hit);
@@ -205,6 +210,7 @@ export class LibraryShelfAssembly {
             else DebugLogger.lib.info('resolved hit unavailable', { heading: c.heading, filePath: c.filePath, reason: 'empty-extraction' });
         }
 
+        qs?.execution?.check();
         if (!bundle.hits.length && partialHits.length) {
             partialHits.sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
                 || (b.retrievalQuality!.proximity?.level ?? 0) - (a.retrievalQuality!.proximity?.level ?? 0));
@@ -226,6 +232,7 @@ export class LibraryShelfAssembly {
     public async resolveChapterRelevantPages(
         outlinePath: string, link: { linktext: string; page: number },
         scoreTokens: string[], cache: Map<string, string>,
+        execution?: SearchExecution,
     ): Promise<{ text: string; pickedPages: number[] } | null> {
         return resolveChapterRelevantPagesHelper(
             this.host.app, this.host.plugin, this.host.pdfHelper, this.host.pdfResolutionState,
@@ -234,7 +241,7 @@ export class LibraryShelfAssembly {
                 maxChapterSpan: this.host.MAX_CHAPTER_SPAN,
                 relevantPagesK: this.host.RELEVANT_PAGES_K,
                 pdfPageMaxChars: this.host.PDF_PAGE_MAX_CHARS,
-            },
+            }, execution,
         );
     }
 

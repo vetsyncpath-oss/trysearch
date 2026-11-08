@@ -1,5 +1,5 @@
 import { DebugLogger } from '../DebugLogger';
-import { assessRetrieval, searchRequirements, resultKey, completeSearchBundle, type SearchRequirement } from './RetrievalQuality';
+import { assessRetrieval, deliveredProximityContext, searchRequirements, resultKey, completeSearchBundle, type SearchRequirement } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
 // Bounded query-local rescue. Trigger: missing required evidence or fewer than
 // the target number of distinct verified alternatives. JSON proposals expand
@@ -129,7 +129,7 @@ export function computeCoverageScore(bundle: LibraryBundle, telemetry: QueryRole
     if (!bundle?.hits?.length) return 0;
     if (requirements?.length) {
         return Math.max(...bundle.hits.map(hit => {
-            const proof = assessRetrieval(hit.heading, hit.text, requirements, '', hit.proximityContext ?? (hit.pdfPage ? {pages:[{page:hit.pdfPage,text:hit.text}]} : undefined));
+            const proof = assessRetrieval(hit.heading, hit.text, requirements, '', deliveredProximityContext(hit, bundle.hits));
             return proof.status === 'incidental' ? 0 : proof.matched.length / Math.max(1, proof.matched.length + proof.missing.length);
         }));
     }

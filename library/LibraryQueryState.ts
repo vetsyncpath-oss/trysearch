@@ -50,6 +50,8 @@ export interface QueryState {
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;
     searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
+    /** A matching title was scheduled for extraction before the broad fallback. */
+    provisionalCandidateFirst?: { scoreTokens: string[] };
     maxDeliveredHits?: number;
     rescueAliases?: Record<string, string[]>;
     supplementalBundle?: import('./LibraryRetrieverTypes').LibraryBundle;

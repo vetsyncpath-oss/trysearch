@@ -2664,6 +2664,12 @@ export class LibraryCandidateCollector {
         // Capture alternatives before fallback can replace or return the primary pool.
         qs.shelfCandidates = dedupCandidatesByShelfKey([...candidates, ...(qs.shelfCandidates ?? [])].filter(sourceExists)).slice(0, 96);
         const supportedCount = supportedResultCount(candidates);
+        // Extract an exact title candidate first; its title is not evidence and
+        // must not be counted as a supported result. If extraction fails, the
+        // ordinary/deep paths still run recovery after validation.
+        const provisional = supportedCount === 0 && candidates.some(c => c.queryEvidence === 'topic'
+            && c.retrievalQuality?.reason === 'heading-only' && !c.retrievalQuality.missing.length);
+        if (provisional) qs.provisionalCandidateFirst = { scoreTokens };
         const sourceCount = supportedSourceCount(candidates);
         const minSources = Math.min(3, minCandidates);
         // Diversity is an asynchronous enrichment objective, never a reason to
@@ -2680,7 +2686,8 @@ export class LibraryCandidateCollector {
         });
         const trigger = resolveExtendedPassTrigger({
             deferredEnabled,
-            candidatesCount: diversityShortfall ? Math.min(supportedCount, minCandidates - 1) : supportedCount,
+            candidatesCount: diversityShortfall ? Math.min(supportedCount, minCandidates - 1)
+                : provisional ? Math.max(1, minCandidates) : supportedCount,
             // Blocking fallback repairs missing answers; optional shelf refill
             // may run deferred but must not delay an already supported result.
             minCandidates: deferredEnabled ? minCandidates : 1,

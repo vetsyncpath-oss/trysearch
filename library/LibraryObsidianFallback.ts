@@ -310,7 +310,7 @@ export class LibraryObsidianFallback {
                         })) matchedConcepts++;
                     }
                     if (matchedConcepts === 0) continue;
-                    const retrievalQuality = assessRetrieval(headingContext, section.text, requirements, query);
+                    const retrievalQuality = assessRetrieval(headingContext, section.text, requirements, query, undefined, true);
                     if (retrievalQuality.status !== 'direct') { rejectedLocalEvidence++; continue; }
                     const excerpt = retrievalQuality.evidence || section.text.slice(0, 1200).trim();
                     candidates.push({

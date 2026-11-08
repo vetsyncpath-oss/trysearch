@@ -1,4 +1,5 @@
 import { DebugLogger } from '../DebugLogger';
+import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 import { conceptPages, stripPdfWikilinks } from '../TextUtils';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { getTranslationDocumentStore } from '../pdf/TranslationDocumentStore';
@@ -275,9 +276,9 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             return !route || !route.done || (candidate.originalBodyEvidence?.status !== 'not-found'
                 && candidate.originalBodyEvidence?.status !== 'confirmed');
         }).length;
-        if (qs.searchIncomplete?.reason === 'parent-incomplete') qs.searchIncomplete = undefined;
-        if (remaining && !qs.searchIncomplete)
-            qs.searchIncomplete = { reason: 'parent-incomplete', total: allRoutes.length, remaining };
+        qs.searchIncomplete = removeIncompleteReasons(qs.searchIncomplete, ['parent-incomplete']);
+        if (remaining) qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+            { reason: 'parent-incomplete', total: allRoutes.length, remaining });
     };
     const run = async (target: number, lookahead = Infinity, includeReported = false, maxSteps = Infinity): Promise<Candidate[] | null> => {
         const passStarted = Date.now();

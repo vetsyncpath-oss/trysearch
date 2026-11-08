@@ -51,6 +51,7 @@ import { MentionsRetriever } from './MentionsRetriever';
 import { LibraryRetriever } from './library/LibraryRetriever';
 import type { LibraryCursor, LibrarySearchPath } from './library/LibraryRetriever';  // [C1] для типизации resolveLibraryVariable; [Ф1] единый union
 import { checkSearchSignal, isSearchCancelled } from './library/SearchExecution';
+import { searchIncompleteNotice } from './library/SearchIncomplete';
 // [SEARCH-V2 / Ф0] Настройки поискового движка (Док. 5, Часть V) + верификационный каркас.
 import type { SearchEngineSettings } from './types';
 import { resolveSearchEngineSettings } from './types';
@@ -64,6 +65,7 @@ import { BodySearchCache } from './library/BodySearchCache';
 // [SAVED-CHATS] Manually saved chat sessions with 3-day TTL.
 import { ChatSavesManager } from './chat/ChatSavesManager';
 import { PdfTranslationHelper } from './pdf/PdfTranslationHelper';
+import { disposeTranslationDocumentStore } from './pdf/TranslationDocumentStore';
 import { ContextAssembler } from './chat/ContextAssembler';
 import { NoteSemanticManager } from './NoteSemanticManager';
 import { ReferenceStore } from './ReferenceStore';
@@ -288,19 +290,11 @@ export default class NoteAIAssistantPlugin extends Plugin {
         if (!lr?.gather) return { text: '' };
 
         const q = (rawQuestion || '').trim();
-        // [C-2 FIX] Используем rawQuestion, НЕ finalUserText (без template).
-        // Если rawQuestion пустой — используем anchorFile как TFile (gather принимает TFile).
-        // [H-1 FIX / ВОЛНА 5] — уже НЕ TFile: см. gatherInput ниже (basename).
+        // Query text takes precedence; a file-only query keeps its exact identity.
         if (!q && !anchorFile) return { text: '' };
 
         try {
-            // [H-1 FIX / ВОЛНА 5] TFile больше не передаётся в gather (контракт
-            // сужен — gather(TFile) теперь явная ошибка): пустой вопрос + якорь →
-            // basename заметки как строковый запрос (раньше: TFile → молча
-            // пустой бандл всегда). Плейсхолдеры {{library}} с якорем начинают
-            // работать по basename (фактически вариант 1 ВП-4 без guard —
-            // фильтр мусорных имён — вопрос ВП-4 за владельцем).
-            const gatherInput: string = q || (anchorFile ? anchorFile.basename : '');
+            const gatherInput: string | TFile = q || anchorFile!;
             // [v8/FIX-A] Раньше здесь был ХАРДКОД pageMaxChars: 50000 —
             // настройка libraryPageMaxChars из Settings игнорировалась.
             // Теперь берём из settings (с fallback 50000 для обратной совместимости).
@@ -320,15 +314,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 cursor: opts.cursor,
             });
             checkSearchSignal(opts.signal);
-            if (bundle?.searchIncomplete) {
-                new Notice(bundle.searchIncomplete.reason === 'provider-timeout'
-                    ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
-                    : bundle.searchIncomplete.reason === 'provider-error'
-                    ? 'Поиск по оглавлениям завершился с ошибкой; найденные источники могут быть неполными.'
-                    : bundle.searchIncomplete.reason === 'parent-incomplete'
-                    ? 'Часть глав, найденных через родительские понятия, не удалось полностью проверить; результаты могут быть неполными.'
-                    : 'Поиск по переводам охватил не все доступные файлы. Повторите поиск после завершения индексации.', 6000);
-            }
+            const incompleteNotice = searchIncompleteNotice(bundle?.searchIncomplete);
+            if (incompleteNotice) new Notice(incompleteNotice, 6000);
             if (bundle && (bundle.source !== 'none' || (bundle.cursor?.shelfOnly && bundle.cursor.shelf.length > 0))) {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.
@@ -366,10 +353,13 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 {
                     const bundlePages = (bundle as any).pages || (bundle as any).hits || [];
                     const pageCount = Array.isArray(bundlePages) ? bundlePages.length : 'unknown';
-                    const rawTextBeforeFormat = JSON.stringify(bundle).length;
+                    // A bundle can contain live Obsidian objects with cycles;
+                    // diagnostics must not serialize them or affect retrieval.
+                    const rawTextBeforeFormat = (bundle.hits ?? []).reduce(
+                        (total, hit) => total + (typeof hit.text === 'string' ? hit.text.length : 0), 0);
                     console.log(
                         `%c[Library] gather result: ${pageCount} pages, ` +
-                        `raw bundle size=${rawTextBeforeFormat} chars, ` +
+                        `retrieved text=${rawTextBeforeFormat} chars, ` +
                         `pageMaxChars=${pageMaxChars}, ` +
                         `contextMaxChars=${maxChars}, ` +
                         `provider=${this.settings.apiProvider} ` +
@@ -1184,6 +1174,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
     async onunload() {
         console.log('🔌 Note AI Assistant plugin unloaded');
 
+        this.libraryRetriever?.cancelSearch();
+
         // [VAM] Гвард — ПЕРВОЙ операцией выгрузки (гайд §4.5): гасит опрос и
         // подписки, чтобы события системы больше не будили выгружаемый плагин
         // (и чтобы quiesceForVam не стартовал во время teardown).
@@ -1217,6 +1209,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
         } catch (e) {
             console.warn('[BodySearchCache V2] unload failed:', e);
         }
+        try { disposeTranslationDocumentStore((this as any).app); }
+        catch (e) { console.warn('[TranslationDocumentStore] unload failed:', e); }
 
         // [FIX P1-9/P3-38 / OVERHAUL] Flush miss-report коллектора при выгрузке:
         // дебаунс 10 с не успевал сработать — до 10 с записей (промахи/rescue/

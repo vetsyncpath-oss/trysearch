@@ -112,12 +112,6 @@ export async function resolveChatVariables(
                 `cursor=${result.cursor ? 'YES' : 'no'}, searchPath=${result.searchPath || 'n/a'}`,
                 'color:#fa4; font-weight:bold;'
             );
-            if (result.text && result.text.length > 0) {
-                console.log(
-                    `%c[ChatView] library text LAST 200 chars:\n"${result.text.slice(-200)}"`,
-                    'color:#fa4;'
-                );
-            }
         } finally {
             searchNotice.hide();
         }

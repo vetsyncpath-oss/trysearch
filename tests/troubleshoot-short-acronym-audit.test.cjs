@@ -8,7 +8,8 @@ test('explicit two-character acronyms remain in the plan, provider seed and fina
  const plan=planner.buildSearchPlan([ct],null);
  assert.equal(plan.R_hard.length,1);assert.deepEqual(new Set(plan.phase1SearchTerms),new Set(['кт','ct']));
  const req=q.searchRequirements([ct],{plan});assert.equal(req.length,1);
- assert.equal(q.assessRetrieval('CT','Diagnostic imaging',req).status,'direct');
+ assert.equal(q.assessRetrieval('CT','Diagnostic imaging',req).status,'partial');
+ assert.equal(q.assessRetrieval('CT','CT diagnostic imaging',req).status,'direct');
  assert.notEqual(q.assessRetrieval('CAT','Unrelated text',req).status,'direct');
  const ordinary={...ct,source:'aa',terms:['aa'],abbreviations:[]};
  assert.equal(planner.buildSearchPlan([ordinary],null).R.length,0);

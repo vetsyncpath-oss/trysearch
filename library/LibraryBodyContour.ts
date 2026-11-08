@@ -1,5 +1,6 @@
-import { assessRetrieval, searchRequirements, isShelfAlternative, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
+import { assessRetrieval, deliveredProximityContext, searchRequirements, isShelfAlternative, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
+import { mergeSearchIncomplete, removeIncompleteReasons, searchIncompleteDetails } from './SearchIncomplete';
 import { translationScopePredicate } from './LibrarySearchScope';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -319,10 +320,9 @@ export class LibraryBodyContour {
         const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
         if (bodyMatches.length === 0) return null;
 
-        // The cache may return hundreds of pages. Resolve the first 10 ranked
-        // source files before opening the rest; keep every remaining indexed
-        // match for the background shelf. This changes ordering, not scope.
-        const firstFiles = new Set(qs.bodyLinearDeferred
+        // An ordinary progressive search resolves up to 10 source files first.
+        // Force Deep ranks the full indexed result set before choosing an answer.
+        const firstFiles = new Set(qs.bodyLinearDeferred && opts.forceBodySearch !== true
             ? [...new Set(bodyMatches.map(m => m.transFilePath))].slice(0, 10) : []);
         const firstMatches = firstFiles.size ? bodyMatches.filter(m => firstFiles.has(m.transFilePath)) : bodyMatches;
         const remainingMatches = firstFiles.size ? bodyMatches.filter(m => !firstFiles.has(m.transFilePath)) : [];
@@ -347,7 +347,7 @@ export class LibraryBodyContour {
         // Snippets alone, conflicts, and unrelated pages never qualify.
         const usable = result.hits.some(hit => {
             const quality = assessRetrieval('', hit.text, requirements, query,
-                hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                deliveredProximityContext(hit, result.hits));
             return quality.status === 'direct' || isShelfAlternative(quality, requirements);
         });
         if (!result.cursor || !usable) {
@@ -357,9 +357,16 @@ export class LibraryBodyContour {
         }
         const plannedPaths = [...new Set<string>(this.host.translationIndex.getAllTransPathsSync())]
             .filter(translationScopePredicate(domainScope?.scopeFiles));
+        // An earlier warning may refer to a different source scope even when
+        // both scopes happen to have the same number of files.
+        const earlierReasons = new Set([...searchIncompleteDetails(qs.searchIncomplete),
+            ...searchIncompleteDetails(result.searchIncomplete)].map(detail => detail.reason));
+        const earlierLinear = searchIncompleteDetails(mergeSearchIncomplete(qs.searchIncomplete, result.searchIncomplete))
+            .filter(detail => detail.reason === 'linear-files');
         if (plannedPaths.length && qs.se.bodyLinearFallbackEnabled !== false) {
-            qs.searchIncomplete ??= { reason: 'linear-files', total: plannedPaths.length, remaining: plannedPaths.length };
-            result.searchIncomplete ??= qs.searchIncomplete;
+            qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                { reason: 'linear-files', total: plannedPaths.length, remaining: plannedPaths.length });
+            result.searchIncomplete = mergeSearchIncomplete(result.searchIncomplete, qs.searchIncomplete);
         }
         const self = this;
         qs.deferredBodySearch = async function* () {
@@ -410,9 +417,12 @@ export class LibraryBodyContour {
                 qs.execution?.check();
                 const scope = wave ? { ...domainScope, scopeFiles: wave } : domainScope;
                 const all = await awaitSearch(qs.execution, () => self.acquireBodyMatches(concepts, opts, bgQs, scope, false, true));
-                if (bgQs.searchIncomplete) result.searchIncomplete = bgQs.searchIncomplete;
-                if (originalIncomplete?.reason === 'linear-files' && originalIncomplete.total === paths.length)
-                    originalIncomplete.remaining = Math.max(0, paths.length - (waveIndex + 1) * 5);
+                if (bgQs.searchIncomplete) result.searchIncomplete = mergeSearchIncomplete(result.searchIncomplete, bgQs.searchIncomplete);
+                for (const status of [qs.searchIncomplete, result.searchIncomplete]) {
+                    const linear = status?.reason === 'linear-files' ? status : status?.additional?.find(x => x.reason === 'linear-files');
+                    if (!earlierReasons.has('linear-files') && linear?.total === paths.length)
+                        linear.remaining = Math.max(0, paths.length - (waveIndex + 1) * 5);
+                }
                 if (!all.length) { yield []; continue; }
                 const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
                 const built = await awaitSearch(qs.execution, () => self.bodyBuildShelf(all, scoreTokens, concepts, {
@@ -424,10 +434,12 @@ export class LibraryBodyContour {
                 }));
                 yield built.shelf;
             }
-            if (paths.length && !bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete
-                && (originalIncomplete.reason === 'linear-files' || originalIncomplete.reason === 'unindexed-files')) {
-                if (qs.searchIncomplete === originalIncomplete) qs.searchIncomplete = undefined;
-                if (result.searchIncomplete === originalIncomplete) result.searchIncomplete = undefined;
+            if (paths.length && !bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete) {
+                // Clear only the warning created by this continuation. A
+                // previous warning has no file identity and cannot safely be
+                // attributed to this scan by comparing counts alone.
+                qs.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(qs.searchIncomplete, ['linear-files']), ...earlierLinear);
+                result.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(result.searchIncomplete, ['linear-files']), ...earlierLinear);
             }
         };
         return result;
@@ -488,8 +500,7 @@ export class LibraryBodyContour {
             linearScanMemo: qs.bodyLinearScanMemo ??= new Map(),
             driverPagesMemo: qs.bodyDriverPagesMemo ??= new Map(),
             onIncomplete: (detail: NonNullable<LibraryBundle['searchIncomplete']>) => {
-                if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
-                    qs.searchIncomplete = detail;
+                qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, detail);
             },
             maxResults: maxHits * 5,
             // Also bound phase 2 on a warm file-terms cache. Without this,
@@ -645,13 +656,14 @@ export class LibraryBodyContour {
                     const deferredAllowed = opts.deferredExtendedPass !== undefined
                         ? opts.deferredExtendedPass === true : qs.se.deferredExtendedPass !== false;
                     const stageIndexed = allowDeferredSupplement && deferredAllowed && opts.deepMode === true
-                        && opts.rescueRound !== true && !opts.forceBook && !!qs.execution
+                        && opts.forceBodySearch !== true && opts.rescueRound !== true && !opts.forceBook && !!qs.execution
                         && qs.se.bodyLinearFallbackEnabled !== false && transPaths.length > 10;
                     let scannedPaths = transPaths;
                     let batch: any;
                     if (stageIndexed) {
-                        // Do not wait for every indexed book once an actionable
-                        // first batch exists. The remainder stays in the queue.
+                        // Ordinary progressive search may return an early match.
+                        // Explicit Force Deep must rank the complete indexed set
+                        // before choosing the text that enters the first answer.
                         for (let offset = 0; offset < transPaths.length; offset += 10) {
                             scannedPaths = transPaths.slice(offset, offset + 10);
                             batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(scannedPaths, concepts, bodySearchOpts));
@@ -818,7 +830,8 @@ export class LibraryBodyContour {
                             qs.trace?.pass('linearStemSupplement');
                         } catch (error) {
                             qs.execution?.check();
-                            qs.searchIncomplete ??= { reason: 'linear-files', total: transPaths.length, remaining: transPaths.length };
+                            qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                                { reason: 'linear-files', total: transPaths.length, remaining: transPaths.length });
                             DebugLogger.lib?.warn?.('Supplemental linear body search failed', { error: String(error) });
                         }
                     }
@@ -1111,7 +1124,13 @@ export class LibraryBodyContour {
                 hit.proximityContext = proximityContext;
         }
         for (const support of evidence?.pages ?? []) {
-            if (bundle.hits.some(h => h.pdfName === source.pdfLinktext && h.pdfPage === support.page)) continue;
+            if (!support.snippet?.trim()) continue;
+            // A hit on the right page may be clipped or come from a different
+            // outline. It represents this proof only when the actual snippet is
+            // present under the same source and chapter identity.
+            if (bundle.hits.some(h => h.filePath === source.outlinePath && h.heading === source.heading
+                && h.pdfName === source.pdfLinktext && h.pdfPage === support.page
+                && h.text?.includes(support.snippet))) continue;
             bundle.hits.push({
                 noteName: source.bookName, filePath: source.outlinePath, heading: source.heading, headingRaw: source.headingRaw,
                 proximityContext, text: support.snippet, source: 'section', pdfName: source.pdfLinktext, pdfPage: support.page,

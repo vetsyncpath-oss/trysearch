@@ -528,6 +528,7 @@ export class PdfTranslationHelper {
         libraryHeading?: string,
         skipSemantic: boolean = false,
         execution?: SearchExecution,
+        strict: boolean = false,
     ): Promise<Map<number, string>> {
         execution?.check();
         if (!pages?.length) return new Map();
@@ -567,7 +568,9 @@ export class PdfTranslationHelper {
                 throw e;
             }
             this.logDebug('getTranslationForPages failed:', e);
-            return out;
+            if (strict) throw e;
+            // Never present a prefix of a failed extraction as complete.
+            return new Map();
           }
         }
         throw new StaleTranslationDocumentError();

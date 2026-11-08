@@ -244,7 +244,7 @@ export function parseEnrichProposal(
     }
 
     if (!jsonStr) {
-        console.warn('[enrich] No JSON found in response. Raw (first 2000 chars):', raw.slice(0, 2000));
+        console.warn('[enrich] No JSON found in response.', { responseChars: raw.length });
         return null;
     }
 
@@ -267,15 +267,14 @@ export function parseEnrichProposal(
             // [FIX] Стратегия field-by-field extraction — последнее средство
             parsed = extractFieldsManually(jsonStr);
             if (!parsed) {
-                console.warn('[enrich] Failed to parse JSON. Raw (first 2000 chars):', raw.slice(0, 2000));
-                console.warn('[enrich] Extracted JSON string (first 2000 chars):', jsonStr.slice(0, 2000));
+                console.warn('[enrich] Failed to parse JSON.', { responseChars: raw.length, jsonChars: jsonStr.length });
                 return null;
             }
         }
     }
 
     if (!parsed || typeof parsed !== 'object') {
-        console.warn('[enrich] Parsed is not object. Raw (first 1000 chars):', raw.slice(0, 1000));
+        console.warn('[enrich] Parsed response is not an object.', { responseChars: raw.length });
         return null;
     }
 

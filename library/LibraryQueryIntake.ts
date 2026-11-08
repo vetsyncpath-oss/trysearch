@@ -119,7 +119,7 @@ export class LibraryQueryIntake {
         const resolvePdf = opts.resolvePdf !== false;
         const wBook = opts.wBook ?? 1.0;
 
-        const note: TFile | null = input instanceof TFile ? input : await awaitSearch(qs.execution, () => this.host.resolveNote(input));
+        const note: TFile | null = opts.resolvedInputNote ?? (input instanceof TFile ? input : await awaitSearch(qs.execution, () => this.host.resolveNote(input)));
         const noteTags = note ? this.host.readTags(note) : [];
 
         // [ANCHOR-ALIASES] Читаем aliases заметки-якоря ДО построения концептов:

@@ -56,13 +56,13 @@ test('force deep delivers an indexed first result and checks the rest in bounded
  assert.deepEqual(scopes.map(s=>s.length),Array(9).fill(5));
 });
 
-test('a completed linear continuation clears only its initial budget warning', async () => {
+test('a completed smaller linear continuation retains an earlier wider budget warning', async () => {
  const {p}=contour(), qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution()};
  const initial={reason:'linear-files',total:10,remaining:8};qs.searchIncomplete=initial;
  const result=await p.tryBodyFallback([concept],{deepMode:true},{hits:[],source:'none',searchIncomplete:initial},[],qs);
- assert.equal(result.searchIncomplete,initial);
+ assert.deepEqual(result.searchIncomplete,initial);
  for await (const _ of qs.deferredBodySearch()) {}
- assert.equal(qs.searchIncomplete,undefined);assert.equal(result.searchIncomplete,undefined);
+ assert.deepEqual(qs.searchIncomplete,initial);assert.deepEqual(result.searchIncomplete,initial);
 });
 
 test('a disabled linear supplement cannot claim the remaining files were verified', async () => {
@@ -242,4 +242,45 @@ test('cancelling a background search prevents subsequent waves from updating the
   execution.cancel(); yield [{ outlinePath: 'b', heading: 'B', score: 2 }];
  }), { name: 'AbortError' });
  assert.deepEqual(cursor.shelf.map(e => e.outlinePath), ['a']);
+});
+
+test('a completed continuation clears its own warning but preserves provider timeout', async () => {
+ const {p}=contour(), timeout={reason:'provider-timeout',total:1,remaining:1};
+ const qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution(),searchIncomplete:timeout};
+ const result=await p.tryBodyFallback([concept],{deepMode:true},{hits:[],source:'none',searchIncomplete:timeout},[],qs);
+ assert.equal(result.searchIncomplete.reason,'provider-timeout');
+ assert.equal(result.searchIncomplete.additional[0].reason,'linear-files');
+ for await (const _ of qs.deferredBodySearch()) {}
+ assert.deepEqual(qs.searchIncomplete,timeout);assert.deepEqual(result.searchIncomplete,timeout);
+});
+
+test('matching file counts do not let a later scan clear an earlier warning of unknown scope', async () => {
+ const {p}=contour(), initial={reason:'linear-files',total:2,remaining:1};
+ const qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution(),searchIncomplete:initial};
+ const result=await p.tryBodyFallback([concept],{deepMode:true},{hits:[],source:'none',searchIncomplete:initial},[],qs);
+ for await (const _ of qs.deferredBodySearch()) {}
+ assert.deepEqual(qs.searchIncomplete,initial);assert.deepEqual(result.searchIncomplete,initial);
+});
+
+test('Force Deep ranks all indexed files before returning the first answer',async()=>{
+ const {p}=contour(),paths=Array.from({length:25},(_,i)=>`book-${i}.translations.md`),scopes=[];let resolvedCount=0;
+ const concepts=[{source:'ретикулоциты',terms:['ретикулоциты'],class:'laboratory',isMain:true,weight:2,synonyms:[]},
+  {source:'кролики',terms:['кролики'],class:'species',isMain:false,weight:1,synonyms:[]}];
+ p.host.translationIndex.getAllTransPathsSync=()=>paths;
+ p.host.plugin.bodySearchCache.searchBatch=async files=>{
+  scopes.push([...files]);
+  const matches=files.map((path,i)=>({transFilePath:path,pdfPath:path+'.pdf',page:1,
+   snippet:'Ретикулоциты у кроликов',perConcept:[true,true],score:path===paths[22]?100:1})).sort((a,b)=>b.score-a.score);
+  return {matches,conceptHitMask:[true,true]};
+ };
+ p.gatherDeepFromBodyMatches=async(found,_opts,bundle)=>{
+  resolvedCount=found.length;
+  const top=found[0];bundle.hits=[{filePath:top.transFilePath,heading:'Гематология',text:top.snippet,pdfPage:1}];
+  bundle.cursor={cursorId:'c',shelf:[],currentIndex:0};return bundle;
+ };
+ const qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution()};
+ const result=await p.tryBodyFallback(concepts,{deepMode:true,forceBodySearch:true},{hits:[],source:'none'},[],qs);
+ assert.deepEqual(scopes,[paths]);assert.equal(result.hits[0].filePath,paths[22]);
+ assert.equal(resolvedCount,paths.length);
+ assert.equal(qs.deferredBodyIndexedPaths,undefined);
 });
