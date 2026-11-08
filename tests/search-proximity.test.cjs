@@ -46,7 +46,7 @@ test('soft aspect aliases influence proximity without excluding the disease chap
  const cs=[{source:'трихобластома',terms:['trichoblastoma','hair germ tumor'],class:'nosology',isMain:true},{source:'морфология',terms:['morphology','histologic appearance'],class:'subsubject',isMain:false}];const r=q.searchRequirements(cs);
  const near=q.assessRetrieval('Tumor','hair germ tumor histologic appearance',r);
  const only=q.assessRetrieval('Trichoblastoma','General information',r);
- assert.equal(near.proximity.tier,'phrase');assert.equal(only.status,'direct');assert.ok(q.qualityRank(near)>q.qualityRank(only));
+ assert.equal(near.proximity.tier,'phrase');assert.equal(only.status,'partial');assert.ok(q.qualityRank(near)>q.qualityRank(only));
 });
 test('proximity cannot override explicit species or direction conflicts',()=>{
  const r=q.searchRequirements([{source:'повышение',terms:['increased'],isMain:true,class:'laboratory'},{source:'ГГТ',terms:['GGT'],class:'laboratory'}]);
@@ -74,10 +74,10 @@ test('page and verified chapter evidence retain separate page boundaries',()=>{
  const unknown=scoreProximity('','',cs,{pages:[{page:1,text:'erythropoietin'},{page:2,text:'anemia'}],chapter:{from:1,to:2,verified:false}});
  assert.equal(page.tier,'page');assert.equal(chapter.tier,'chapter');assert.equal(unknown.tier,'partial');assert.ok(page.level>chapter.level);
 });
-test('final validation retains bounded chapter coverage and cloneable evidence',()=>{
- const hit={filePath:'Papich.md',noteName:'Papich',heading:'Treatment',text:'erythropoietin',source:'pdf',pdfName:'Papich.pdf',pdfPage:363,proximityContext:chapter};
- const bundle=q.validateSearchBundle({hits:[hit],source:'library'},concepts,{});
- assert.equal(bundle.hits.length,1);assert.equal(hit.retrievalQuality.proximity.tier,'chapter');assert.doesNotThrow(()=>structuredClone(bundle));
+test('final validation retains bounded chapter coverage when all supporting pages are delivered',()=>{
+ const hits=chapter.pages.map(p=>({filePath:'Papich.md',noteName:'Papich',heading:'Treatment',text:p.text,source:'pdf',pdfName:'Papich.pdf',pdfPage:p.page,proximityContext:chapter}));
+ const bundle=q.validateSearchBundle({hits,source:'library'},concepts,{});
+ assert.equal(bundle.hits.length,2);assert.ok(hits.every(hit=>hit.retrievalQuality.proximity.tier==='chapter'));assert.doesNotThrow(()=>structuredClone(bundle));
 });
 test('shelf ranking applies proximity before raw score and remaps current entry',()=>{
  const near=q.assessRetrieval('Treatment','erythropoietin anemia',requirements);

@@ -310,7 +310,7 @@ ${contextLog}
                         );
                         const logEntry = await this.buildLogEntry(result.trim(), settings);
                         contextLog = this.appendToLog(contextLog, logEntry, contextLogMaxChars);
-                        console.log(`[BatchManager] Context log updated (${contextLog.length} chars):`, contextLog);
+                        console.log(`[BatchManager] Context log updated (${contextLog.length} chars).`);
                     }
                 }
             }

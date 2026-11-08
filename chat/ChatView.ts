@@ -89,6 +89,7 @@ import {
 } from '../library/LibraryCore';
 import { DebugLogger } from '../DebugLogger';
 import { checkSearchSignal, isSearchCancelled } from '../library/SearchExecution';
+import { searchIncompleteNotice } from '../library/SearchIncomplete';
 // [REFACTOR] normalizePromptModuleConfig is still used by the
 // assembleTagRoutedSystemMessage wrapper to read promptModuleConfig
 // from settings before forwarding to the pure helper.
@@ -2471,7 +2472,6 @@ export class ChatView extends ItemView {
 
             DebugLogger.chat?.debug?.('[v9-topics] handleGenerateTopics: response received', {
                 responseLength: response?.length ?? 0,
-                responsePreview: typeof response === 'string' ? response.slice(0, 200) : '(non-string)',
             });
 
             if (!response || typeof response !== 'string') {
@@ -5462,12 +5462,8 @@ export class ChatView extends ItemView {
         };
         const assembled = await this.contextAssembler.assemble(state);
         checkSearchSignal(signal);
-        if (assembled.searchIncomplete) {
-            const reason = assembled.searchIncomplete.reason;
-            new Notice(reason === 'provider-timeout' || reason === 'provider-error'
-                ? 'Не удалось полностью проверить оглавления; результаты поиска могут быть неполными.'
-                : 'Проверены не все доступные источники; результаты поиска могут быть неполными.', 6000);
-        }
+        const incompleteNotice = searchIncompleteNotice(assembled.searchIncomplete);
+        if (incompleteNotice) new Notice(incompleteNotice, 6000);
 
         // [P0-FIX-20] Notice при переходе на body search или Obsidian search.
         // Раньше Notice показывался только для {{library}} placeholder path

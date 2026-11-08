@@ -475,7 +475,7 @@ export class GoldenRunner {
                     const t0 = Date.now();
                     // deferredExtendedPass: false — фоновая мутация полки
                     // недетерминирована по таймингам, в sweep-замер не входит.
-                    const bundle = await retriever.gather(q.query, { deepMode: true, collectTrace: true, deferredExtendedPass: false });
+                    const bundle = await retriever.gather(q.query, { deepMode: true, collectTrace: true, deferredExtendedPass: false, cancellationKey: 'golden-runner' });
                     const ms = Date.now() - t0;
                     const shelf: Array<{ heading: string; bookName: string }> =
                         (bundle?.cursor?.shelf ?? []).map((s: any) => ({
@@ -646,6 +646,7 @@ export class GoldenRunner {
                 deepMode: true,
                 collectTrace: true,
                 deferredExtendedPass: false,
+                cancellationKey: 'golden-runner',
             });
         } catch (e) {
             error = e instanceof Error ? e.message : String(e);
@@ -833,19 +834,20 @@ export class GoldenRunner {
         const t0 = measured ? performance.now() : 0;
 
         if (entry === 'gather') {
-            const bundle = await retriever.gather(q.input, { collectTrace: measured, deferredExtendedPass: false });
+            const bundle = await retriever.gather(q.input, { collectTrace: measured, deferredExtendedPass: false, cancellationKey: 'golden-runner' });
             if (!measured) return {};
             return { entry: this.latticeEntryFromBundle(q, 'gather', bundle, t0) };
         }
 
         // continue / in-chapter: seed-gather берёт курсор
-        const seed = await retriever.gather(q.input, { collectTrace: false, deferredExtendedPass: false });
+        const seed = await retriever.gather(q.input, { collectTrace: false, deferredExtendedPass: false, cancellationKey: 'golden-runner' });
         const cursor = seed?.cursor;
         if (!cursor) return { skipReason: 'seed-gather не вернул курсор' };
 
         if (entry === 'continue') {
             const bundle = await retriever.gather(q.input, {
                 collectTrace: measured, deferredExtendedPass: false,
+                cancellationKey: 'golden-runner',
                 cursor, deep: { direction: 1 },
             });
             if (!measured) return {};
@@ -933,7 +935,7 @@ export class GoldenRunner {
         queries: ResolvedGoldenQuery[],
     ): Promise<DeferredPhantomCheck> {
         const traceKey = async (q: ResolvedGoldenQuery): Promise<string | null> => {
-            const bundle = await retriever.gather(q.input, { collectTrace: true, deferredExtendedPass: false });
+            const bundle = await retriever.gather(q.input, { collectTrace: true, deferredExtendedPass: false, cancellationKey: 'golden-runner' });
             const trace = bundle?.trace ?? retriever.lastTrace ?? null;
             return trace ? stableSnapshotKey({ id: q.id, trace }) : null;
         };
@@ -946,7 +948,7 @@ export class GoldenRunner {
         let trigger: ResolvedGoldenQuery | null = null;
         for (const q of queries.slice(0, 10)) {
             if (q === probe) continue;
-            const bundle = await retriever.gather(q.input, { collectTrace: true, deferredExtendedPass: true });
+            const bundle = await retriever.gather(q.input, { collectTrace: true, deferredExtendedPass: true, cancellationKey: 'golden-runner' });
             const trace = bundle?.trace ?? retriever.lastTrace ?? null;
             // [FIX M2.5 / OVERHAUL] Ожидание ДО проверки, а не после:
             // _activeExpansionCursorId ставится ТОЛЬКО внутри раундов
@@ -996,6 +998,7 @@ export class GoldenRunner {
         // полки мутирует курсор ПОСЛЕ возврата gather — снапшоты прогонов
         // зависели бы от таймингов.
         opts.deferredExtendedPass = false;
+        opts.cancellationKey = 'golden-runner';
 
         const t0 = performance.now();
         let bundle: LibraryBundle | null = null;

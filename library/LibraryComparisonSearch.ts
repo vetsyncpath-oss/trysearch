@@ -1,4 +1,5 @@
 import { awaitSearch } from './SearchExecution';
+import { mergeSearchIncomplete } from './SearchIncomplete';
 // ============================================================================
 //  LibraryComparisonSearch.ts — [ВОЛНА 18-d / COMPARISON-ROUNDS] Обособленный
 //  пайплайн сравнения: «разница между X и Y» → ДВА почти параллельных раунда
@@ -159,8 +160,7 @@ export class LibraryComparisonSearch {
             (value): value is NonNullable<QueryState['searchIncomplete']> => !!value,
         );
         for (const detail of incomplete) {
-            if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
-                qs.searchIncomplete = detail;
+            qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, detail);
         }
 
         const merged = this.mergeRoundBundles(rel, qs, bundleA, bundleB);
@@ -213,8 +213,8 @@ export class LibraryComparisonSearch {
             ctx.api, ctx.note, ctx.tokens, ctx.noteAliases, ctx.noteSearchTerms,
             opts, round.concepts, input, qs,
         ));
-        if (searchTimedOut) qs.searchIncomplete = { reason: 'provider-timeout', total: 1, remaining: 1 };
-        else if (searchFailed || searchPartialFailure) qs.searchIncomplete = { reason: 'provider-error', total: 1, remaining: 1 };
+        if (searchTimedOut) qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'provider-timeout', total: 1, remaining: 1 });
+        else if (searchFailed || searchPartialFailure) qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'provider-error', total: 1, remaining: 1 });
         if (shouldReturn) return bundle;
 
         // Each participant owns its QueryState, so a missing heading result can

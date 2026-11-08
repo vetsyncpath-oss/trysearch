@@ -1,3 +1,4 @@
+import { awaitSearch, isSearchCancelled, type SearchExecution } from './SearchExecution';
 // ============================================================================
 //  LibraryPdfResolution.ts
 //
@@ -632,8 +633,10 @@ export async function resolveChapterRelevantPages(
     scoreTokens: string[],
     cache: Map<string, string>,
     constants: { maxChapterSpan: number; relevantPagesK: number; pdfPageMaxChars: number },
+    execution?: SearchExecution,
 ): Promise<{ text: string; pickedPages: number[] } | null> {
     try {
+        execution?.check();
         if (!pdfHelper.isAvailable()) {
             pdfHelper.reconnect();
             if (!pdfHelper.isAvailable()) return null;
@@ -642,22 +645,22 @@ export async function resolveChapterRelevantPages(
         const pdfFile = resolvePdfFileCached(app, plugin, pdfResolutionState, link.linktext, outlinePath);
         if (!(pdfFile instanceof TFile)) return null;
 
-        const transFile = await pdfHelper.findTranslationFile(pdfFile);
+        const transFile = await pdfHelper.findTranslationFile(pdfFile, execution);
         if (!transFile) return null;
 
-        const range = await chapterPageRange(app, outlinePath, link, cache, undefined, constants.maxChapterSpan);
+        const range = await awaitSearch(execution, () => chapterPageRange(app, outlinePath, link, cache, undefined, constants.maxChapterSpan));
         let from = range?.from ?? link.page;
         let to   = range?.toInclusive ?? (link.page + constants.maxChapterSpan);
         if (to < from) to = from;
         if (to - from > constants.maxChapterSpan) to = from + constants.maxChapterSpan;
 
-        const availArr = await pdfHelper.getAvailablePages(transFile);
+        const availArr = await pdfHelper.getAvailablePages(transFile, execution);
         const avail = new Set(availArr);
         const wanted: number[] = [];
         for (let p = from; p <= to; p++) if (avail.size === 0 || avail.has(p)) wanted.push(p);
         if (wanted.length === 0) return null;
 
-        const pageText = await pdfHelper.getTranslationForPages(transFile, wanted, pdfFile);
+        const pageText = await pdfHelper.getTranslationForPages(transFile, wanted, pdfFile, undefined, false, execution);
         if (pageText.size === 0) return null;
 
         const picked = pickRelevantPages(pageText, scoreTokens, constants.relevantPagesK);
@@ -667,7 +670,7 @@ export async function resolveChapterRelevantPages(
             .map(p => `[стр. ${p}]\n${clip(pageText.get(p) || '', constants.pdfPageMaxChars)}`)
             .join('\n\n');
         return { text, pickedPages: picked };
-    } catch { return null; }
+    } catch (error) { if (isSearchCancelled(error)) throw error; execution?.check(); return null; }
 }
 
 /**

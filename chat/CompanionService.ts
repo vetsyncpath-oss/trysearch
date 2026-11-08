@@ -284,10 +284,8 @@ export class CompanionService {
             if ((this.plugin as any).isMobile) return null;
             const lr: Retriever = this.plugin.libraryRetriever;  // [Э3.3 / 3.x] сегрегация + R-3
             if (!lr?.available?.()) return null;
-            // [H-1 FIX / ВОЛНА 5] gather(TFile) больше не поддерживается (явная
-            // ошибка, контракт сужен): передаём basename — конвейер работает
-            // как для строки (раньше: TFile → молча пустой бандл всегда).
-            const bundle = await lr.gather(file.basename, { maxHits: 3 });
+            // A background companion request must not cancel foreground search.
+            const bundle = await lr.gather(file, { maxHits: 3, cancellationKey: 'companion' });
             if (!bundle || !bundle.hits?.length) return null;
             // [Stage 4 / P2-3.1 / Q15] Логика случайного hit'а сохранена
             // (Q15: разнообразие важнее top-match). Только текст фиксы —

@@ -347,7 +347,7 @@ export class LexicalSweepRunner {
             // deferredExtendedPass: false — фоновая мутация полки
             // недетерминирована по таймингам; sweep-замер обязан быть
             // воспроизводимым (синхронная семантика как в GoldenRunner).
-            bundle = await retriever.gather(kase.query, { deepMode: true, collectTrace: true, deferredExtendedPass: false }) as LibraryBundle;
+            bundle = await retriever.gather(kase.query, { deepMode: true, collectTrace: true, deferredExtendedPass: false, cancellationKey: 'lexical-sweep' }) as LibraryBundle;
         } catch (e) {
             error = e instanceof Error ? e.message : String(e);
         }

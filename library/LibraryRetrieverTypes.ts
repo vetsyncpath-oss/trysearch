@@ -69,9 +69,20 @@ export interface LibraryHit {
     tags?: string[];
 }
 
+export interface SearchIncompleteDetail {
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete' | 'translation-error';
+    total: number;
+    remaining: number;
+}
+
+export interface SearchIncomplete extends SearchIncompleteDetail {
+    /** Other independent reasons why this search is incomplete. */
+    additional?: SearchIncompleteDetail[];
+}
+
 export interface LibraryBundle {
     /** At least one body-search pass left part of its scope unchecked. */
-    searchIncomplete?: { reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete'; total: number; remaining: number };
+    searchIncomplete?: SearchIncomplete;
     /** The two original participants; the instruction is added only at formatting time. */
     comparisonParticipants?: [string, string];
     qualityDiagnostics?: {
@@ -557,6 +568,8 @@ export interface LibraryGatherOptions {
     cancellationKey?: string;
     /** @internal Shared lifecycle propagated to round/helper calls. */
     execution?: import('./SearchExecution').SearchExecution;
+    /** @internal Exact file when the query was derived from a TFile. */
+    resolvedInputNote?: TFile;
     /** @internal True only while the parent queue actually runs in background. */
     backgroundParentPass?: boolean;
     /** @internal A rescue round whose parent queue has a resumable shelf owner. */

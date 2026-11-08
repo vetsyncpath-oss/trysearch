@@ -6,6 +6,7 @@ interface DocumentApp {
         getAbstractFileByPath(path: string): unknown;
         cachedRead(file: DocumentFile): Promise<string>;
         on(event: string, callback: (file: { path: string }, oldPath?: string) => void): unknown;
+        offref?(ref: any): void;
     };
 }
 
@@ -36,27 +37,30 @@ export class TranslationDocumentStore {
         valid: boolean; promise: Promise<TranslationDocument> }>();
     private retainedBytes = 0;
     private eventVersion = 0;
+    private disposed = false;
+    private listenerRefs: unknown[] = [];
     // Detached tokens keep query/shelf guards from pinning whole document snapshots.
     private evidenceVersions = new Map<string, { valid: boolean }>();
     private counters = { reads: 0, hits: 0, joins: 0, viewBuilds: 0, evictions: 0, stale: 0 };
 
     constructor(private app: DocumentApp, private maxBytes = 24 * 1024 * 1024,
         private maxDocuments = 16) {
-        // Lifetime is the vault lifetime: a WeakMap singleton installs these once.
+        // The singleton belongs to this plugin instance and releases its refs
+        // on unload, including during an Obsidian hot reload.
         const vault = app.vault;
-        vault.on('modify', file => this.invalidate(file.path));
-        vault.on('delete', file => this.invalidate(file.path));
-        vault.on('create', file => this.invalidate(file.path));
-        vault.on('rename', (file, oldPath) => {
+        this.listenerRefs.push(vault.on('modify', file => this.invalidate(file.path)));
+        this.listenerRefs.push(vault.on('delete', file => this.invalidate(file.path)));
+        this.listenerRefs.push(vault.on('create', file => this.invalidate(file.path)));
+        this.listenerRefs.push(vault.on('rename', (file, oldPath) => {
             if (oldPath) this.invalidate(oldPath);
             this.invalidate(file.path);
-        });
+        }));
     }
 
     isCurrent(doc: TranslationDocument): boolean {
         // Evicted snapshots may still be held by a caller. Conservatively reject
         // those after any invalidation; retained snapshots use per-path validity.
-        return doc.valid && (this.documents.get(doc.path) === doc || doc.eventVersion === this.eventVersion) && this.matches(doc.file, doc.path, doc.mtime, doc.size);
+        return !this.disposed && doc.valid && (this.documents.get(doc.path) === doc || doc.eventVersion === this.eventVersion) && this.matches(doc.file, doc.path, doc.mtime, doc.size);
     }
 
     /** Guard derived query evidence without triggering another document read. */
@@ -80,6 +84,7 @@ export class TranslationDocumentStore {
 
     get(file: DocumentFile, signal?: AbortSignal): Promise<TranslationDocument> {
         checkSearchSignal(signal);
+        if (this.disposed) throw new StaleTranslationDocumentError();
         return waitForSearch(this.getShared(file), signal);
     }
 
@@ -160,6 +165,18 @@ export class TranslationDocumentStore {
         for (const path of new Set([...this.documents.keys(), ...this.pending.keys()])) this.invalidate(path);
     }
 
+    dispose(): void {
+        if (this.disposed) return;
+        this.disposed = true;
+        this.clear();
+        for (const ref of this.listenerRefs) {
+            if (ref != null) {
+                try { this.app.vault.offref?.(ref); } catch { /* continue releasing the other listeners */ }
+            }
+        }
+        this.listenerRefs = [];
+    }
+
     trimToPaths(paths: ReadonlySet<string>): number {
         let count = 0;
         for (const path of this.documents.keys()) {
@@ -191,4 +208,11 @@ export function getTranslationDocumentStore(app: DocumentApp): TranslationDocume
     let store = stores.get(app.vault);
     if (!store) stores.set(app.vault, store = new TranslationDocumentStore(app));
     return store;
+}
+
+export function disposeTranslationDocumentStore(app: DocumentApp): void {
+    const store = stores.get(app.vault);
+    if (!store) return;
+    stores.delete(app.vault);
+    store.dispose();
 }

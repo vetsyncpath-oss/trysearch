@@ -148,3 +148,10 @@ test('body index rebuild cannot commit a snapshot modified during asynchronous i
  const task=body.rebuildFileInner(f.file.path);await entered.promise;f.emit('modify',f.file);release.resolve();
  assert.equal(await task,null);assert.equal(body.cache.files.size,0);
 });
+
+test('page extraction errors do not return a silently partial batch, and strict callers can see the error',async()=>{
+ const f=fixture(),{h}=helper(f);
+ h.extractTextFromOverlays=ov=>{if(ov[0].text==='морфология')throw Error('overlay failed');return ov[0].text;};
+ const partial=await h.getTranslationForPages(f.file,[1,2],f.pdf);assert.equal(partial.size,0);
+ await assert.rejects(h.getTranslationForPages(f.file,[1,2],f.pdf,undefined,false,undefined,true),/overlay failed/);
+});

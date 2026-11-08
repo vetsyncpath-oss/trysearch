@@ -415,6 +415,8 @@ export class BodySearchCache {
 
     private buildInProgress: boolean = false;
     private buildAbortController: AbortController | null = null;
+    private buildCompletion: Promise<void> | null = null;
+    private unloaded = false;
 
     /** In-flight rebuild dedup — concurrent rebuildFile(path) share one Promise. */
     private inflightRebuilds: Map<string, Promise<FileCacheEntry | null>> = new Map();
@@ -430,8 +432,8 @@ export class BodySearchCache {
      * предотвращает I/O contention и CPU spikes при массовых изменениях
      * (например, bulk import .translations.md файлов).
      *
-     * Если path уже в-flight (inflightRebuilds.has(path)) — пропускаем
-     * (rebuildFile сам сделает Promise-dedup).
+     * Для path с выполняющимся rebuild ждём его завершения: инвалидированное
+     * во время старого rebuild изменение должно получить новый проход.
      *
      * Если rebuild падает — path НЕ возвращается в queue (логируем error,
      * пользователь может нажать "Rebuild" вручную).
@@ -1173,7 +1175,7 @@ export class BodySearchCache {
      * @returns          FileCacheEntry or null if file not found / build failed.
      */
     async rebuildFile(transPath: string): Promise<FileCacheEntry | null> {
-        if (!this.cache) await this.load();
+        if (this.unloaded) return null;
 
         // Promise-dedup: if rebuild already in-flight for this path, share Promise
         const inflight = this.inflightRebuilds.get(transPath);
@@ -1182,13 +1184,17 @@ export class BodySearchCache {
             return inflight;
         }
 
-        const promise = this.rebuildFileInner(transPath);
+        const promise = (async () => {
+            if (!this.cache) await this.load();
+            if (this.unloaded) return null;
+            return this.rebuildFileInner(transPath);
+        })();
         this.inflightRebuilds.set(transPath, promise);
 
         try {
             return await promise;
         } finally {
-            this.inflightRebuilds.delete(transPath);
+            if (this.inflightRebuilds.get(transPath) === promise) this.inflightRebuilds.delete(transPath);
         }
     }
 
@@ -1234,7 +1240,8 @@ export class BodySearchCache {
 
         try {
             const entry = await this.buildFileIndex(transPath, content, pagesMap);
-            if (!getTranslationDocumentStore(this.app).isCurrent(document)) return null;
+            if (this.unloaded || startGen !== this.cacheGen || startEpoch !== this.getFileEpoch(transPath)
+                || !getTranslationDocumentStore(this.app).isCurrent(document)) return null;
             if (!entry) {
                 // Build failed (no pages parsed) — remove from cache
                 // [Ф2a / Р2-1] dfCorpus: вычесть вклад старой записи (если была).
@@ -1328,12 +1335,15 @@ export class BodySearchCache {
      * @param onProgress  Optional progress callback for UI.
      */
     async rebuildAll(onProgress?: (progress: BuildProgress) => void): Promise<void> {
+        if (this.unloaded) return;
         if (this.buildInProgress) {
             DebugLogger.cache?.warn?.('rebuildAll: build already in progress, skipping', {});
             return;
         }
 
         this.buildInProgress = true;
+        let finishBuild!: () => void;
+        this.buildCompletion = new Promise<void>(resolve => { finishBuild = resolve; });
         this.buildAbortController = new AbortController();
         this.onProgress = onProgress;
 
@@ -1401,6 +1411,8 @@ export class BodySearchCache {
                     });
                 }
 
+                if (this.unloaded || this.buildAbortController.signal.aborted) break;
+
                 progress.processed++;
 
                 // Periodic save
@@ -1416,6 +1428,7 @@ export class BodySearchCache {
                 }
             }
 
+            if (this.unloaded || this.buildAbortController.signal.aborted) return;
             // Check dictionary version — if changed, rebuild termPages
             const currentDictVersion = this.dictionaryVersion ?? '';
             if (this.cache!.dictionaryVersion !== currentDictVersion) {
@@ -1424,6 +1437,7 @@ export class BodySearchCache {
                     current: currentDictVersion,
                 });
                 await this.rebuildTermPages();
+                if (this.unloaded || this.buildAbortController.signal.aborted) return;
                 this.cache!.dictionaryVersion = currentDictVersion;
             }
 
@@ -1459,6 +1473,8 @@ export class BodySearchCache {
             this.buildInProgress = false;
             this.buildAbortController = null;
             this.onProgress = undefined;
+            finishBuild();
+            this.buildCompletion = null;
             endGroup?.();
         }
     }
@@ -2564,6 +2580,7 @@ export class BodySearchCache {
         };
 
         const armListeners = (): void => {
+            if (this.unloaded) return;
             try {
                 register(this.app.vault.on('create', (file: TFile) => onUpsert(file, 'create')));
                 register(this.app.vault.on('modify', (file: TFile) => onUpsert(file, 'modify')));
@@ -2609,6 +2626,9 @@ export class BodySearchCache {
      *      dirty (awaited — caller in onUnload already awaits).
      */
     async unload(): Promise<void> {
+        this.unloaded = true;
+        this.cacheGen++;
+        this.buildAbortController?.abort();
         try {
             this.unsubscribeFromInvalidation();
         } catch (e) {
@@ -2630,8 +2650,17 @@ export class BodySearchCache {
             window.clearTimeout(this.saveTimer);
             this.saveTimer = null;
         }
+        // An old build/save can be between two awaits when unload starts.
+        // Wait for it before taking the final snapshot, otherwise it can write
+        // stale data or leave a newer dirty snapshot unsaved.
+        if (this.buildCompletion) await this.buildCompletion;
+        await Promise.allSettled([...this.inflightRebuilds.values()]);
+        if (this.savePromise) {
+            try { await this.savePromise; } catch { /* final dirty save may retry */ }
+        }
         if (this.dirty) {
-            await this.save();
+            this.dirty = false;
+            try { await this.save(); } catch (e) { this.dirty = true; throw e; }
         }
         this._vaultEventsBound = false;
         this._vaultEventsArmed = false; // [PHASE 1-FIX] full lifecycle reset
@@ -2888,7 +2917,7 @@ export class BodySearchCache {
      * @param transPath  Path to .translations.md file.
      */
     scheduleRebuild(transPath: string): void {
-        if (!transPath || !transPath.endsWith('.translations.md')) return;
+        if (this.unloaded || !transPath || !transPath.endsWith('.translations.md')) return;
 
         this.rebuildQueue.add(transPath);
 
@@ -2916,12 +2945,13 @@ export class BodySearchCache {
      *   2. Process in batches of REBUILD_BATCH_SIZE.
      *   3. Between batches — yield to UI (REBUILD_BATCH_DELAY_MS).
      *   4. For each path — call rebuildFile (Promise-dedup via inflightRebuilds).
-     *   5. Skip paths already in-flight.
+     *   5. Wait for a previous rebuild, then retry if invalidation made it stale.
      *   6. If rebuild fails — log error, continue (path NOT re-queued).
      *
      * Sequential (not parallel) — prevents I/O contention and CPU spikes.
      */
     private async processRebuildQueue(): Promise<void> {
+        if (this.unloaded) return;
         // Guard: if rebuild already in-flight, skip (next timer will pick up new paths)
         if (this.rebuildInFlight) {
             DebugLogger.cache?.trace?.('processRebuildQueue: already running, skipping', {
@@ -2952,14 +2982,16 @@ export class BodySearchCache {
                 const batch = paths.slice(i, i + REBUILD_BATCH_SIZE);
 
                 for (const path of batch) {
-                    // Skip if already in-flight (e.g., user triggered manual rebuild)
-                    if (this.inflightRebuilds.has(path)) {
-                        skipCount++;
-                        DebugLogger.cache?.trace?.('processRebuildQueue: skip in-flight', { path });
-                        continue;
-                    }
+                    if (this.unloaded) break;
 
                     try {
+                        const previous = this.inflightRebuilds.get(path);
+                        if (previous) {
+                            try { await previous; } catch { /* retry this invalidated path */ }
+                            if (this.inflightRebuilds.get(path) === previous) this.inflightRebuilds.delete(path);
+                            if (this.unloaded) break;
+                            if (this.hasIndexedFile(path)) { skipCount++; continue; }
+                        }
                         const entry = await this.rebuildFile(path);
                         if (entry) {
                             successCount++;
@@ -2978,13 +3010,13 @@ export class BodySearchCache {
                 }
 
                 // Yield to UI between batches (except after last batch)
-                if (i + REBUILD_BATCH_SIZE < paths.length) {
+                if (!this.unloaded && i + REBUILD_BATCH_SIZE < paths.length) {
                     await new Promise(resolve => setTimeout(resolve, REBUILD_BATCH_DELAY_MS));
                 }
             }
 
             // Save cache after batch processing (if any entries were rebuilt)
-            if (successCount > 0) {
+            if (!this.unloaded && successCount > 0) {
                 this.markDirty();
             }
 
@@ -2999,7 +3031,7 @@ export class BodySearchCache {
             this.rebuildInFlight = false;
 
             // If new paths were added during processing — schedule another run
-            if (this.rebuildQueue.size > 0) {
+            if (!this.unloaded && this.rebuildQueue.size > 0) {
                 DebugLogger.cache?.trace?.('processRebuildQueue: new paths added during processing, scheduling next run', {
                     newQueueSize: this.rebuildQueue.size,
                 });
@@ -3150,6 +3182,7 @@ export class BodySearchCache {
      */
     private markDirty(): void {
         this.dirty = true;
+        if (this.unloaded) return;
         if (this.saveTimer !== null) return; // already scheduled
         this.saveTimer = window.setTimeout(async () => {
             this.saveTimer = null;
@@ -3160,8 +3193,9 @@ export class BodySearchCache {
             if (this.savePromise) {
                 try { await this.savePromise; } catch { /* ignore */ }
                 // После завершения in-flight save, re-check dirty
-                if (!this.dirty) return;
+                if (this.unloaded || !this.dirty) return;
             }
+            if (this.unloaded) return;
             // [FIX C3.1 / OVERHAUL] dirty сбрасывается ДО await this.save().
             // Прежний порядок (save → dirty=false безусловно) оставлял окно
             // потери: мутация между снапшотом doSave и `dirty=false` поднимала

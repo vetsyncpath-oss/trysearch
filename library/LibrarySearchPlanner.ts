@@ -92,9 +92,10 @@ export function isSearchableConceptTerm(concept: { abbreviations?: readonly stri
 /** Stable semantic identity; plans do not depend on object identity. */
 export function searchConceptId(concept: Concept): string {
     return JSON.stringify([
-        foldYo(concept.source.toLowerCase()), concept.class, concept.isMain === true,
+        foldYo(concept.source.toLowerCase()), concept.class, concept.isMain === true, concept.isImplicit === true,
         [...(concept.abbreviations ?? [])].sort(),
         [...new Set(concept.terms.map(t => foldYo(t.toLowerCase().trim())))].sort(),
+        [...new Set((concept.synonyms ?? []).map(t => foldYo(t.toLowerCase().trim())))].sort(),
     ]);
 }
 

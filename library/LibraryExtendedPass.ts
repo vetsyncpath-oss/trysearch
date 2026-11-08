@@ -1,6 +1,7 @@
 import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
+import { mergeSearchIncomplete, removeIncompleteReasons, searchIncompleteDetails } from './SearchIncomplete';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
@@ -194,7 +195,7 @@ export class LibraryExtendedPass {
         } catch (error) {
             if (!isSearchCancelled(error)) {
                 state.done = true;
-                bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                bundle.searchIncomplete = mergeSearchIncomplete(bundle.searchIncomplete, { reason: 'linear-files', total: 1, remaining: 1 });
                 DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
             }
         } finally {
@@ -958,9 +959,9 @@ export class LibraryExtendedPass {
                 qs, // [Э3.1] состояние запроса (deferred: ctx.qs исходного)
                 trace, // [Э0.4 / U-8] трейс раунда параметром (в фоне — null, фантомов нет)
             ));
-            if (multi.searchTimedOut) originalQs.searchIncomplete ??= { reason: 'provider-timeout', total: 1, remaining: 1 };
+            if (multi.searchTimedOut) originalQs.searchIncomplete = mergeSearchIncomplete(originalQs.searchIncomplete, { reason: 'provider-timeout', total: 1, remaining: 1 });
             else if (multi.searchFailed || multi.searchPartialFailure)
-                originalQs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
+                originalQs.searchIncomplete = mergeSearchIncomplete(originalQs.searchIncomplete, { reason: 'provider-error', total: 1, remaining: 1 });
             if (multi.shouldReturn) {
                 // [FIX M2.9 / OVERHAUL] Дохлая развилка реализована честно:
                 // shouldReturn = «поискового пути нет, caller завершает»
@@ -974,7 +975,7 @@ export class LibraryExtendedPass {
             results = multi.results ?? [];
         } catch (e) {
             qs.execution?.check();
-            originalQs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
+            originalQs.searchIncomplete = mergeSearchIncomplete(originalQs.searchIncomplete, { reason: 'provider-error', total: 1, remaining: 1 });
             debug?.warn?.('[Ф3/HF13] раунд родителей: поиск упал (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -2428,9 +2429,10 @@ export class LibraryExtendedPass {
             if (continuation && bundle.cursor === cursor) {
                 const previous = bundle.searchIncomplete;
                 const current = continuation.getIncomplete ? continuation.getIncomplete() : qs.searchIncomplete;
-                if (previous?.reason === 'parent-incomplete' || (!previous && current?.reason === 'parent-incomplete')) {
-                    bundle.searchIncomplete = current;
-                    parentStatusChanged = JSON.stringify(previous) !== JSON.stringify(current);
+                const parent = searchIncompleteDetails(current).find(detail => detail.reason === 'parent-incomplete');
+                if (searchIncompleteDetails(previous).some(detail => detail.reason === 'parent-incomplete') || parent) {
+                    bundle.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(previous, ['parent-incomplete']), parent);
+                    parentStatusChanged = JSON.stringify(previous) !== JSON.stringify(bundle.searchIncomplete);
                 }
             }
             // [REGRESSION-FIX v3.1 / TOPICS-SHORT-CIRCUIT] Раунд родителей

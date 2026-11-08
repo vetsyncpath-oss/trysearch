@@ -6,7 +6,9 @@ import type { LibraryRetriever } from './LibraryRetriever';
 import { extractPdfWikilink } from '../TextUtils';
 import { assessRetrieval, evidenceHeading, searchRequirements } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
+import { mergeSearchIncomplete } from './SearchIncomplete';
 import { DebugLogger } from '../DebugLogger';
+import { isLikelyIndexPage, isLikelyReferences } from './BodySearchScoring';
 
 /** Index hits are addresses to verify, not proof. Never scan the vault here. */
 export async function verifyCandidatePages(host: LibraryRetriever, candidates: Candidate[], concepts: Concept[], qs: QueryState): Promise<void> {
@@ -14,11 +16,14 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
     const requirements = searchRequirements(concepts, qs);
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
     let attempted = 0;
+    let inspected = 0;
     for (const c of candidates) {
+        qs.execution?.check();
+        if (attempted >= 3 || inspected >= 30) break;
         if (c.retrievalQuality?.status === 'direct' || c.queryEvidence !== 'topic') continue;
         const link = extractPdfWikilink(c.headingRaw || c.heading);
         if (!link?.page) continue;
-        if (attempted++ >= 3) break;
+        inspected++;
         try {
             const pdf = host.resolvePdfFileCached(link.linktext, c.filePath);
             if (!pdf) continue;
@@ -27,12 +32,16 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
             const current = getTranslationDocumentStore(host.app).captureVersion(file);
             const hint = c.indexPageHints;
             const indexed = hint?.translationPath === file.path ? hint.pages.filter(p => p >= hint.from && p <= hint.to) : [];
-            const pages = [...new Set([...indexed, link.page])].slice(0, 3);
-            const texts = await awaitSearch(qs.execution, () => host.pdfHelper.getTranslationForPages(file, pages, pdf, host.headingForExtraction(c.heading), false, qs.execution));
+            // The outline anchor is an independent address, even when three
+            // index hints exist. Keep both hints and the anchor within the budget.
+            const pages = [...new Set(indexed)].filter(p => p !== link.page).slice(0, 2);
+            pages.push(link.page);
+            attempted++;
+            const texts = await awaitSearch(qs.execution, () => host.pdfHelper.getTranslationForPages(file, pages, pdf, host.headingForExtraction(c.heading), false, qs.execution, true));
             if (!current()) continue;
             for (const page of pages) {
                 const text = texts.get(page);
-                if (!text) continue;
+                if (!text || isLikelyIndexPage(text) || isLikelyReferences(text)) continue;
                 const quality = assessRetrieval(evidenceHeading(c.heading), text, requirements, query, { pages: [{ page, text }] });
                 DebugLogger.lib?.info?.('candidate page proof', { heading: c.heading, pdfPath: pdf.path, translationPath: file.path, page, chars: text.length, status: quality.status, missing: quality.missing });
                 if (quality.status !== 'direct') continue;
@@ -47,6 +56,7 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
             }
         } catch (error) {
             qs.execution?.check();
+            qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'translation-error', total: 1, remaining: 1 });
             DebugLogger.lib?.warn?.('candidate page proof unavailable', { heading: c.heading, error: String(error) });
         }
     }

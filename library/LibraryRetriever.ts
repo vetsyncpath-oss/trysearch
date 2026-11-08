@@ -1,5 +1,6 @@
-import { completeSearchBundle, freshSearchBundle, validateSearchBundle } from './RetrievalQuality';
+import { completeSearchBundle, freshSearchBundle, validateSearchBundle, resultKey } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch } from './SearchExecution';
+import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
 import { LibraryExtendedPass } from './LibraryExtendedPass';
@@ -1525,11 +1526,18 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         const cursor = bundle.cursor;
         const original = bundle;
         bundle = completeSearchBundle(bundle, qs.resolvedConcepts ?? [], qs);
-        if (bundle.hits.some(h => h.retrievalQuality?.status === 'direct') || !cursor) return bundle;
+        if (bundle.hits.some(h => h.retrievalQuality?.status === 'direct') || !cursor
+            || (bundle.hits.length > 0 && qs.deferredBodySearch)) return bundle;
         // A rejected top page must not hide other verified chapters already found.
         // Opening is bounded, shares cancellation, and is validated again on actual text.
         for (let index = 0; index < Math.min(3, cursor.shelf.length); index++) {
-            if (cursor.shelf[index].retrievalQuality?.status !== 'direct') continue;
+            const quality = cursor.shelf[index].retrievalQuality;
+            const row = cursor.shelf[index];
+            if (bundle.hits.some(hit => resultKey(hit.filePath, hit.heading, hit.headingRaw)
+                === resultKey(row.outlinePath, row.heading, row.headingRaw))) continue;
+            // A matching title is worth opening, but becomes a result only
+            // after its actual passage passes the same validation below.
+            if (quality?.status !== 'direct' && quality?.reason !== 'heading-only') continue;
             const next = await awaitSearch(qs.execution, () => this.cursorNav.gatherSwitchToShelfIndex(cursor, index, { execution: qs.execution }));
             const checked = completeSearchBundle(next, qs.resolvedConcepts ?? [], qs);
             DebugLogger.lib.info('quality refill', { target: cursor.shelf[index]?.heading, hits: checked.hits.length });
@@ -1556,6 +1564,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         // передающие строку (main.ts resolveLibraryVariable,
         // CompanionService.gatherLibraryFact), не затронуты.
         if (input instanceof TFile) {
+            opts = { ...opts, resolvedInputNote: input };
             const noteQuery: string = input.basename || input.name || input.path;
             DebugLogger.lib?.info?.('[LibraryRetriever] gather(TFile): вход мапится на basename '
                 + `(«${noteQuery}») — контракт TFile|string честен (C1.2/ВП-4)`);
@@ -1614,6 +1623,27 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 return initial;
             }
             let bundle0 = await this.finalizeQueryQuality(initial, qs);
+            if (opts.deepMode && qs.provisionalCandidateFirst && !qs.deferredBodySearch
+                && !opts.forceLibraryMode && !bundle0.hits.some(hit => hit.retrievalQuality?.status === 'direct')) {
+                // The provisional title did not produce a verified source.
+                // Do not let the fast path suppress the normal recovery chain.
+                const { scoreTokens } = qs.provisionalCandidateFirst;
+                qs.provisionalCandidateFirst = undefined;
+                const chain = await awaitSearch(execution, () => this.extendedPass.runQueryFallbackChain(
+                    qs.resolvedConcepts ?? [], opts, freshSearchBundle(bundle0), scoreTokens, 'deep-extraction-unresolved', qs,
+                    { baselineExplosion: true },
+                ));
+                if (chain.bodyBundle?.hits.length) {
+                    const recovered = await this.finalizeQueryQuality(chain.bodyBundle, qs);
+                    if (recovered.hits.some(hit => hit.retrievalQuality?.status === 'direct') || !bundle0.hits.length) bundle0 = recovered;
+                }
+                if (chain.extendedCandidates.length && !bundle0.hits.some(hit => hit.retrievalQuality?.status === 'direct')) {
+                    const recovered = await awaitSearch(execution, () => this.deep.gatherDeep(input, opts,
+                        chain.extendedCandidates, scoreTokens, [], freshSearchBundle(bundle0), qs.resolvedConcepts ?? [], qs));
+                    const checked = await this.finalizeQueryQuality(recovered, qs);
+                    if (checked.hits.some(hit => hit.retrievalQuality?.status === 'direct') || !bundle0.hits.length) bundle0 = checked;
+                }
+            }
             // A shortened parent pass must not be abandoned when body/other
             // channels fail to create a usable result and shelf. In that case
             // finish the same queue synchronously, then resolve its confirmed
@@ -1626,7 +1656,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 try {
                     const resumed = await awaitSearch(execution, () => continuation.resume({ synchronous: true }));
                     const incomplete = continuation.getIncomplete?.();
-                    if (qs.searchIncomplete?.reason === 'parent-incomplete') qs.searchIncomplete = incomplete;
+                    qs.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(qs.searchIncomplete, ['parent-incomplete']), incomplete);
                     if (resumed?.length) {
                         const recovered = await awaitSearch(execution, () => this.deep.gatherDeep(
                             input, opts, resumed, continuation.scoreTokens, [], freshSearchBundle(bundle0), continuation.concepts, qs));
@@ -1639,7 +1669,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     });
                 } catch (error) {
                     execution.check();
-                    qs.searchIncomplete ??= { reason: 'parent-incomplete', total: 1, remaining: 1 };
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'parent-incomplete', total: 1, remaining: 1 });
                     DebugLogger.lib.warn('parents: synchronous continuation failed', { error: String(error) });
                 }
             }
@@ -1674,8 +1704,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     const failedBodyWave = (error: unknown) => {
                         qs.execution?.check();
                         bodyDone = true;
-                        qs.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
-                        bundle0.searchIncomplete ??= qs.searchIncomplete;
+                        qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'linear-files', total: 1, remaining: 1 });
+                        bundle0.searchIncomplete = mergeSearchIncomplete(bundle0.searchIncomplete, qs.searchIncomplete);
                         DebugLogger.lib.warn('progressive body waves failed', { error: String(error) });
                     };
                     try {
@@ -1736,7 +1766,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                                 }
                             } catch (error) {
                                 qs.execution?.check();
-                                bundle0.searchIncomplete ??= { reason: 'parent-incomplete', total: 1, remaining: 1 };
+                                bundle0.searchIncomplete = mergeSearchIncomplete(bundle0.searchIncomplete, { reason: 'parent-incomplete', total: 1, remaining: 1 });
                                 DebugLogger.lib.warn('progressive rescue parents failed', { error: String(error) });
                             }
                         }
@@ -1902,7 +1932,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             }
             execution.check();
             bundle = await this.finalizeQueryQuality(bundle, qs);
-            if (qs.searchIncomplete) bundle.searchIncomplete = qs.searchIncomplete;
+            if (qs.searchIncomplete) bundle.searchIncomplete = mergeSearchIncomplete(bundle.searchIncomplete, qs.searchIncomplete);
             if (bundle.cursor?.resolvedHitShelf) {
                 const c = bundle.cursor;
                 const range = await awaitSearch(execution, () => this.getChapterRange(c.outlinePath, c.heading, c.currentPage, c.pdfLinktext));
@@ -1978,7 +2008,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (opts.cursor && opts.cursor.cursorVersion === LIBRARY_CURSOR_VERSION) {
                     return await awaitSearch(qs.execution, () => this.cursorNav.gatherContinue(opts.cursor, opts, { note: null, hits: [], source: 'none', alternatives: [] }));
                 }
-                if (!opts.cursor && !api) qs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
+                if (!opts.cursor && !api) qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'provider-error', total: 1, remaining: 1 });
                 return preBundle ?? { note: null, hits: [], source: 'none', alternatives: [] };
             }
 
@@ -2064,7 +2094,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // to discard independently available translated text and notes.
             if (!api) {
                 qs.trace?.pass('libraryProviderUnavailable');
-                qs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
+                qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'provider-error', total: 1, remaining: 1 });
                 const result = await awaitSearch(qs.execution, () => this.extendedPass.runBodyFallback(
                     concepts, opts, bundle, scoreTokens, 'library-provider-unavailable', qs,
                 ));
@@ -2114,7 +2144,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             qs.trace?.measure('multiPassSearch', tStMultiPass); // [PHASE 0 / G0]
             qs.trace?.funnel({ pluginResults: Array.isArray(results) ? results.length : 0 }); // [PHASE 0 / G0] воронка
             if (searchTimedOut) {
-                qs.searchIncomplete = { reason: 'provider-timeout', total: 1, remaining: 1 };
+                qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'provider-timeout', total: 1, remaining: 1 });
                 qs.trace?.pass('libraryProviderTimeout');
                 // Do not wait for more outline-provider calls after the first
                 // pass times out. Local body/notes may still serve the query.
@@ -2127,7 +2157,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 }
             }
             if ((searchFailed && !searchTimedOut) || searchPartialFailure) {
-                qs.searchIncomplete = { reason: 'provider-error', total: 1, remaining: 1 };
+                qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'provider-error', total: 1, remaining: 1 });
             }
             // [KM-10 / P0-d / Спринт 1 §3.1] Сбой плагина (searchFailed) — НЕ
             // терминал: концепты построены, кеш тела доступен. Первая ошибка в
@@ -2368,7 +2398,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     book: String(h.noteName ?? '').slice(0, 30),
                     source: h.source,
                     pdfPage: h.pdfPage,
-                    textPreview: String(h.text ?? '').slice(0, 80),
+                    textLength: String(h.text ?? '').length,
                 })),
                 alternatives: (bundle.alternatives ?? []).slice(0, 5).map(a => ({
                     heading: String(a.heading ?? '').slice(0, 50),

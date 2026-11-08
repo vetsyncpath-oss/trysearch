@@ -278,29 +278,6 @@ export function isLikelyReferences(pageText: string): boolean {
 }
 
 /**
- * Число вхождений терма в текст (точный substring, без учёта регистра).
- * Используется для TF.
- *
- * Нюанс: в отличие от coverage-фильтра вызывающего (стем-матчинг
- * checkConceptsCoverage), здесь ТОЧНОЕ вхождение подстроки — склонённая
- * форма RU-терма может не посчитаться (см. шапку файла).
- *
- * @param text  Текст (lowercase).
- * @param term  Терм (lowercase).
- * @returns     Число вхождений (кап MAX_POSITIONS_PER_TERM — производительность).
- */
-function countOccurrences(text: string, term: string): number {
-    if (!text || !term) return 0;
-    let count = 0;
-    let idx = text.indexOf(term);
-    while (idx !== -1 && count < MAX_POSITIONS_PER_TERM) {
-        count++;
-        idx = text.indexOf(term, idx + term.length);
-    }
-    return count;
-}
-
-/**
  * Все позиции терма в тексте (для расчёта близости).
  *
  * @param text  Текст (lowercase).

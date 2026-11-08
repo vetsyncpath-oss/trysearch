@@ -41,8 +41,8 @@ test('real parser and requirement gate retain seven chapter hits without full-bo
  const candidates=Array.from({length:7},(_,i)=>({filePath:'book'+i,heading:'Trichoblastoma',score:100-i,queryEvidence:'topic',matchKind:'heading'}));
  const result=await collector.filterAndFallbackCandidates(candidates,p.concepts,{deepMode:true},{note:null,hits:[],source:'none'},[],qs);
  assert.equal(result.candidates.length,7);assert.equal(fallbacks,0);
- assert.ok(result.candidates.every(c=>c.retrievalQuality.status==='direct'));
- const b=quality.completeSearchBundle({note:null,hits:[{filePath:'book0',noteName:'book0',heading:'Trichoblastoma',text:'Basaloid cells arranged in branching cords.',source:'pdf',pdfPage:1,pdfName:'book.pdf'}],source:'library'},p.concepts,qs);
+ assert.ok(result.candidates.every(c=>c.retrievalQuality.reason==='heading-only'));
+ const b=quality.completeSearchBundle({note:null,hits:[{filePath:'book0',noteName:'book0',heading:'Trichoblastoma',text:'Trichoblastoma has basaloid cells arranged in branching cords.',source:'pdf',pdfPage:1,pdfName:'book.pdf'}],source:'library'},p.concepts,qs);
  const {LibraryRescueStage}=load('library/LibraryRescueStage');
  const rescue=new LibraryRescueStage({plugin:{},recordRescueOutcome(){}},{llmCall:async()=>{llm++;throw Error('unnecessary rescue');}});
  await rescue.maybeRescue('трихобластома морфологическая картина',{},qs,b,async()=>{throw Error('second retrieval round');});

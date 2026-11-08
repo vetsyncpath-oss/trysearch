@@ -1,3 +1,4 @@
+import { searchIncompleteDetails } from './SearchIncomplete';
 // ============================================================================
 //  LibraryChapterSummary.ts — Сводки глав: загрузка нескольких глав полки,
 //  сводка текущей главы и сборка grounding-текста бандла.
@@ -747,12 +748,14 @@ export class LibraryChapterSummary {
 
         const parts: string[] = [];
         if (bundle.note) parts.push(`[Тема: «${bundle.note.basename}» — главы из литературы]`);
-        if (bundle.searchIncomplete) {
-            parts.push(bundle.searchIncomplete.reason === 'provider-timeout'
+        for (const incomplete of searchIncompleteDetails(bundle.searchIncomplete)) {
+            parts.push(incomplete.reason === 'provider-timeout'
                 ? '[Поиск по оглавлениям не ответил вовремя; найденные источники могут быть неполными.]'
-                : bundle.searchIncomplete.reason === 'provider-error'
+                : incomplete.reason === 'provider-error'
                 ? '[Поиск по оглавлениям завершился с ошибкой; найденные источники могут быть неполными.]'
-                : bundle.searchIncomplete.reason === 'parent-incomplete'
+                : incomplete.reason === 'translation-error'
+                ? '[Некоторые переводы не удалось прочитать; их страницы не проверены.]'
+                : incomplete.reason === 'parent-incomplete'
                 ? '[Часть глав, найденных через родительские понятия, не удалось полностью проверить; отсутствие других результатов не подтверждено.]'
                 : '[При поиске по переводам проверены не все доступные файлы; отсутствие других результатов не подтверждено.]');
         }
@@ -784,6 +787,7 @@ export class LibraryChapterSummary {
             const q = h.retrievalQuality;
             const partial = q?.reason === 'species-conflict' ? 'Слабый источник: указан другой вид; не используйте его как подтверждение запроса.\n'
                 : q?.reason === 'opposite-direction' ? 'Слабый источник: направление показателя противоречит запросу.\n'
+                : q?.reason === 'heading-only' ? 'Тема указана в заголовке; соответствие самого фрагмента не подтверждено.\n'
                 : q?.status === 'partial' ? `Частично соответствующий источник. Не подтверждены условия: ${q.missing.join(', ')}.\n`
                 : q?.status === 'incidental' ? 'Слабый источник: тема упомянута косвенно, её соответствие не подтверждено.\n'
                 : q?.status === 'unverified' ? 'Слабый источник: соответствие запросу не подтверждено; проверьте содержание самостоятельно.\n' : '';
@@ -793,7 +797,23 @@ export class LibraryChapterSummary {
             const noteContext = h.outlineNoteFallback
                 ? `[Заметка без перевода PDF — используется содержимое outline-заметки. Разделы заметки могут описывать разные темы${h.outlineEvidenceHeading ? `; подтверждённый раздел: «${h.outlineEvidenceHeading}»` : ''}.]\n`
                 : '';
-            parts.push(`${partial}${aspects}▸ ${cleanHeading}${tableTag} — ${cite}:\n${noteContext}${h.text}`);
+            // Ordinary PDF retrieval can return several individually marked
+            // pages in one hit. Each page needs its own citation in the prompt.
+            const pageMarkers = h.source === 'pdf' && h.pdfName
+                ? [...h.text.matchAll(/^\[стр\.\s*(\d+)\]\s*$/gm)] : [];
+            if (pageMarkers.length > 1 && pageMarkers[0].index === 0) {
+                for (let i = 0; i < pageMarkers.length; i++) {
+                    const marker = pageMarkers[i];
+                    const page = Number(marker[1]);
+                    const text = h.text.slice(marker.index! + marker[0].length,
+                        pageMarkers[i + 1]?.index ?? h.text.length).trim();
+                    if (!text || !Number.isInteger(page) || page < 1) continue;
+                    const pageCite = this.host.makeCiteWithAlias(h.pdfName!, page);
+                    parts.push(`${partial}${aspects}▸ ${cleanHeading}${tableTag} — ${pageCite}:\n${noteContext}${text}`);
+                }
+            } else {
+                parts.push(`${partial}${aspects}▸ ${cleanHeading}${tableTag} — ${cite}:\n${noteContext}${h.text}`);
+            }
         }
 
         // Cross-book references: другие книги полки (не текущая) с match по

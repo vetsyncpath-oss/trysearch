@@ -298,6 +298,7 @@ export function splitPhraseWords(s: string): string[] {
 interface PhraseScan {
     hay: string;
     words: string[];
+    starts: number[];
     stems: (string | undefined)[];
     breakBefore: boolean[];
 }
@@ -328,7 +329,7 @@ function getPhraseScan(haystack: string): PhraseScan {
     const words = tokens.map(t => t[0]);
     const breakBefore = tokens.map((t, i) => i > 0 && /[.!?;:。！？]|\n\s*\n/.test(
         normalized.slice(tokens[i - 1].index! + tokens[i - 1][0].length, t.index)));
-    const scan: PhraseScan = { hay: haystack, words, stems: new Array(words.length), breakBefore };
+    const scan: PhraseScan = { hay: haystack, words, starts: tokens.map(t => t.index!), stems: new Array(words.length), breakBefore };
     phraseScanCache.unshift(scan);
     if (phraseScanCache.length > 2) phraseScanCache.length = 2;
     return scan;
@@ -558,6 +559,48 @@ export function searchAliasCount(text: string, alias: string, abbreviations: rea
         if (!tokenChar(haystack[at - 1]) && !tokenChar(haystack[from])) count++;
     }
     return count;
+}
+
+/** Positions for collision checks, using the same phrase and inflection rules
+ * as searchAliasCount. The caller can abandon ambiguous, very common aliases
+ * when the bounded result reaches maxCount. */
+export function searchAliasSpans(text: string, alias: string, abbreviations: readonly string[] = [], maxCount = 64): Array<[number, number]> {
+    const needle = foldYo(alias.toLowerCase().trim());
+    if (!text || !needle || maxCount <= 0) return [];
+    const exact = abbreviations.some(a => foldYo(a.toLowerCase()) === needle)
+        || (/^[a-zа-я0-9]{1,3}$/.test(needle) || /[0-9]/.test(needle));
+    const result: Array<[number, number]> = [];
+    if (exact) {
+        const haystack = foldYo(text.toLowerCase());
+        const tokenChar = (c: string | undefined) => !!c && /[\p{L}\p{N}_]/u.test(c);
+        let from = 0;
+        while (result.length < maxCount) {
+            const at = haystack.indexOf(needle, from);
+            if (at < 0) break;
+            from = at + needle.length;
+            if (!tokenChar(haystack[at - 1]) && !tokenChar(haystack[from])) result.push([at, from]);
+        }
+        return result;
+    }
+    const aliasWords = splitPhraseWords(needle), scan = getPhraseScan(text);
+    if (aliasWords.length >= 2) {
+        const stems = aliasWords.map(stemRuLight), n = aliasWords.length;
+        for (let i = 0; i + n <= scan.words.length && result.length < maxCount; i++) {
+            let matches = true;
+            for (let j = 0; j < n; j++) {
+                if ((j > 0 && scan.breakBefore[i + j]) || !phraseWordMatches(aliasWords[j], stems[j], scan, i + j)) {
+                    matches = false; break;
+                }
+            }
+            if (matches) result.push([scan.starts[i], scan.starts[i + n - 1] + scan.words[i + n - 1].length]);
+        }
+    } else {
+        for (let i = 0; i < scan.words.length && result.length < maxCount; i++) {
+            const word = scan.words[i];
+            if (searchAliasCount(word, needle, abbreviations, 1)) result.push([scan.starts[i], scan.starts[i] + word.length]);
+        }
+    }
+    return result;
 }
 
 /** Canonical posting key for supported RU inflections and regular EN plurals.

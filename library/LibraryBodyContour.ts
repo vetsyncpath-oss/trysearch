@@ -1,5 +1,6 @@
-import { assessRetrieval, searchRequirements, isShelfAlternative, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
+import { assessRetrieval, deliveredProximityContext, searchRequirements, isShelfAlternative, qualityRank, selectShelfEntries, shelfProximityContext } from './RetrievalQuality';
 import { awaitSearch } from './SearchExecution';
+import { mergeSearchIncomplete, removeIncompleteReasons, searchIncompleteDetails } from './SearchIncomplete';
 import { translationScopePredicate } from './LibrarySearchScope';
 import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
 import { inspectSearchEvidence, domainAdjustedConcentration } from './SearchEvidence';
@@ -347,7 +348,7 @@ export class LibraryBodyContour {
         // Snippets alone, conflicts, and unrelated pages never qualify.
         const usable = result.hits.some(hit => {
             const quality = assessRetrieval('', hit.text, requirements, query,
-                hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+                deliveredProximityContext(hit, result.hits));
             return quality.status === 'direct' || isShelfAlternative(quality, requirements);
         });
         if (!result.cursor || !usable) {
@@ -357,9 +358,16 @@ export class LibraryBodyContour {
         }
         const plannedPaths = [...new Set<string>(this.host.translationIndex.getAllTransPathsSync())]
             .filter(translationScopePredicate(domainScope?.scopeFiles));
+        // An earlier warning may refer to a different source scope even when
+        // both scopes happen to have the same number of files.
+        const earlierReasons = new Set([...searchIncompleteDetails(qs.searchIncomplete),
+            ...searchIncompleteDetails(result.searchIncomplete)].map(detail => detail.reason));
+        const earlierLinear = searchIncompleteDetails(mergeSearchIncomplete(qs.searchIncomplete, result.searchIncomplete))
+            .filter(detail => detail.reason === 'linear-files');
         if (plannedPaths.length && qs.se.bodyLinearFallbackEnabled !== false) {
-            qs.searchIncomplete ??= { reason: 'linear-files', total: plannedPaths.length, remaining: plannedPaths.length };
-            result.searchIncomplete ??= qs.searchIncomplete;
+            qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                { reason: 'linear-files', total: plannedPaths.length, remaining: plannedPaths.length });
+            result.searchIncomplete = mergeSearchIncomplete(result.searchIncomplete, qs.searchIncomplete);
         }
         const self = this;
         qs.deferredBodySearch = async function* () {
@@ -410,9 +418,12 @@ export class LibraryBodyContour {
                 qs.execution?.check();
                 const scope = wave ? { ...domainScope, scopeFiles: wave } : domainScope;
                 const all = await awaitSearch(qs.execution, () => self.acquireBodyMatches(concepts, opts, bgQs, scope, false, true));
-                if (bgQs.searchIncomplete) result.searchIncomplete = bgQs.searchIncomplete;
-                if (originalIncomplete?.reason === 'linear-files' && originalIncomplete.total === paths.length)
-                    originalIncomplete.remaining = Math.max(0, paths.length - (waveIndex + 1) * 5);
+                if (bgQs.searchIncomplete) result.searchIncomplete = mergeSearchIncomplete(result.searchIncomplete, bgQs.searchIncomplete);
+                for (const status of [qs.searchIncomplete, result.searchIncomplete]) {
+                    const linear = status?.reason === 'linear-files' ? status : status?.additional?.find(x => x.reason === 'linear-files');
+                    if (!earlierReasons.has('linear-files') && linear?.total === paths.length)
+                        linear.remaining = Math.max(0, paths.length - (waveIndex + 1) * 5);
+                }
                 if (!all.length) { yield []; continue; }
                 const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
                 const built = await awaitSearch(qs.execution, () => self.bodyBuildShelf(all, scoreTokens, concepts, {
@@ -424,10 +435,12 @@ export class LibraryBodyContour {
                 }));
                 yield built.shelf;
             }
-            if (paths.length && !bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete
-                && (originalIncomplete.reason === 'linear-files' || originalIncomplete.reason === 'unindexed-files')) {
-                if (qs.searchIncomplete === originalIncomplete) qs.searchIncomplete = undefined;
-                if (result.searchIncomplete === originalIncomplete) result.searchIncomplete = undefined;
+            if (paths.length && !bgQs.searchIncomplete && qs.se.bodyLinearFallbackEnabled !== false && originalIncomplete) {
+                // Clear only the warning created by this continuation. A
+                // previous warning has no file identity and cannot safely be
+                // attributed to this scan by comparing counts alone.
+                qs.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(qs.searchIncomplete, ['linear-files']), ...earlierLinear);
+                result.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(result.searchIncomplete, ['linear-files']), ...earlierLinear);
             }
         };
         return result;
@@ -488,8 +501,7 @@ export class LibraryBodyContour {
             linearScanMemo: qs.bodyLinearScanMemo ??= new Map(),
             driverPagesMemo: qs.bodyDriverPagesMemo ??= new Map(),
             onIncomplete: (detail: NonNullable<LibraryBundle['searchIncomplete']>) => {
-                if (!qs.searchIncomplete || detail.remaining > qs.searchIncomplete.remaining)
-                    qs.searchIncomplete = detail;
+                qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, detail);
             },
             maxResults: maxHits * 5,
             // Also bound phase 2 on a warm file-terms cache. Without this,
@@ -818,7 +830,8 @@ export class LibraryBodyContour {
                             qs.trace?.pass('linearStemSupplement');
                         } catch (error) {
                             qs.execution?.check();
-                            qs.searchIncomplete ??= { reason: 'linear-files', total: transPaths.length, remaining: transPaths.length };
+                            qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                                { reason: 'linear-files', total: transPaths.length, remaining: transPaths.length });
                             DebugLogger.lib?.warn?.('Supplemental linear body search failed', { error: String(error) });
                         }
                     }
