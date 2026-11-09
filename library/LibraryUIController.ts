@@ -53,6 +53,7 @@ export interface LibraryUIView {
     handleLibraryPrevPage(msgId: string): Promise<void>;
     toggleShelfSelection(msgId: string, index: number): void;
     clearShelfSelection(msgId: string): void;
+    prepareBookSearch(outlinePath: string, bookName: string): void;
     forceNewTopic(): void;
     /**
      * [STICKY-MODE] Прямое переключение режима липкости курсора (sticky ↔ mobile).
@@ -1486,12 +1487,22 @@ export class LibraryUIController {
             });
 
             // Рендеринг по книгам.
-            for (const [, group] of byBook) {
+            const renderBookHeader = (parent: any, outlinePath: string, bookName: string) => {
+                const header = parent.createDiv({ cls: 'ai-lib-shelf-book-header' });
+                header.createDiv({ cls: 'ai-lib-shelf-book-name', text: `📖 ${bookName}` });
+                if (!outlinePath) return;
+                const button = header.createEl('button', { cls: 'ai-lib-shelf-book-search',
+                    text: 'Поискать в книге', attr: { type: 'button', title: `Поиск по всей книге «${bookName}»` } });
+                button.onclick = (event: MouseEvent) => {
+                    event.stopPropagation();
+                    this.view.prepareBookSearch(outlinePath, bookName);
+                    dropdown.remove();
+                    if (this.activeShelfDropdown?.dropdownEl === dropdown) this.activeShelfDropdown = null;
+                };
+            };
+            for (const [outlinePath, group] of byBook) {
                 const bookGroup = listContainer.createDiv({ cls: 'ai-lib-shelf-book-group' });
-                bookGroup.createDiv({
-                    cls: 'ai-lib-shelf-book-name',
-                    text: `📖 ${group.bookName}`,
-                });
+                renderBookHeader(bookGroup, outlinePath, group.bookName);
                 for (const { entry, index } of group.entries) {
                     this.renderShelfEntry(bookGroup, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
                 }
@@ -1549,12 +1560,9 @@ export class LibraryUIController {
                     }
                     byBookNoTrans.get(key)!.entries.push({ entry, index });
                 });
-                for (const [, group] of byBookNoTrans) {
+                for (const [outlinePath, group] of byBookNoTrans) {
                     const bookGroup = noTransSection.createDiv({ cls: 'ai-lib-shelf-book-group ai-lib-shelf-book-group-no-trans' });
-                    bookGroup.createDiv({
-                        cls: 'ai-lib-shelf-book-name',
-                        text: `📖 ${group.bookName}`,
-                    });
+                    renderBookHeader(bookGroup, outlinePath, group.bookName);
                     for (const { entry, index } of group.entries) {
                         this.renderShelfEntry(bookGroup, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
                     }

@@ -1878,7 +1878,8 @@ export class LibraryExtendedPass {
         }
 
         if (opts.forceBook && !opts.forceLibraryMode) {
-            const paths = await awaitSearch(qs.execution, () => this.resolveForcedBookTranslations(opts.forceBook!, qs.execution));
+            const paths = opts.bookSearch ? (opts.bookTranslationPaths ?? [])
+                : await awaitSearch(qs.execution, () => this.resolveForcedBookTranslations(opts.forceBook!, qs.execution));
             if (!paths.length) return null;
             const scoped = await awaitSearch(qs.execution, () => this.host.bodyContour.tryBodyFallback(
                 concepts, opts, bundle, scoreTokens, qs, { scopeFiles: paths },

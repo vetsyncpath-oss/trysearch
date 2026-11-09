@@ -70,7 +70,8 @@ export interface LibraryHit {
 }
 
 export interface SearchIncompleteDetail {
-    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete' | 'translation-error';
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete' | 'translation-error'
+        | 'book-missing-outline' | 'book-missing-pdf' | 'book-ambiguous-pdf' | 'book-no-translation' | 'book-unavailable';
     total: number;
     remaining: number;
 }
@@ -152,6 +153,8 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    /** This shelf belongs to one explicit, source-scoped book search. */
+    bookSearch?: boolean;
     /** Candidate shelf is available but no source has been opened yet. */
     shelfOnly?: boolean;
     comparisonParticipants?: [string, string];
@@ -454,8 +457,8 @@ export interface ShelfEntry {
     /**
      * [Ф2b / Р3-1] Концентрационный скор ЯКОРНОЙ страницы записи (CD;
      * диагностика/трейс — ранжирование по score = normalize(G)). Только при
-     * deepSearchConcentrationMode и только у кеш-движка (линейный фолбэк
-     * поле не пишет).
+     * deepSearchConcentrationMode; поиск в выбранной книге вычисляет этот
+     * же показатель и в линейном фолбэке.
      */
     cdScore?: number;
     /**
@@ -467,8 +470,9 @@ export interface ShelfEntry {
      * [KM-14 / P0-d / Спринт 1 §3.6] Запись порождена ЛИНЕЙНЫМ движком-
      * фолбэком (findRareTerms), а не кеш-движком v6: сырая шкала
      * (matchedConcepts × 10 + бонусы) несоизмерима с CD/G каскада, поэтому
-     * полка держит ДВЕ ПОЛОСЫ (каскадные G-якоря выше линейных записей —
-     * якорь главы не вытесняется сырым скором одной страницы, D-3).
+     * обычная полка держит ДВЕ ПОЛОСЫ (каскадные G-якоря выше линейных записей —
+     * якорь главы не вытесняется сырым скором одной страницы, D-3). В поиске
+     * одной книги обе полосы сравниваются по общему показателю концентрации.
      * Телеметрия: доля isLinear в топ-полке (debug-лог/GoldenRunner —
      * наблюдаемое, а не молчаливое понижение). Обратная совместимость
      * старых курсоров — версия не поднимается (опциональное поле).
@@ -582,6 +586,12 @@ export interface LibraryGatherOptions {
     anchorFile?: TFile | null;
     wBook?: number;
     forceBook?: string;
+    /** Search the entire explicitly selected source, never other books. */
+    bookSearch?: boolean;
+    /** @internal Verified exact translation paths for this book search. */
+    bookTranslationPaths?: string[];
+    /** @internal PDF identity checked against the selected outline. */
+    bookPdfPath?: string;
     deepMode?: boolean;
     deep?: LibraryDeepOptions;
     cursor?: LibraryCursor;

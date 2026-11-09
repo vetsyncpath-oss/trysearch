@@ -1,5 +1,6 @@
 import { completeSearchBundle, freshSearchBundle, validateSearchBundle, resultKey } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch } from './SearchExecution';
+import { collectBookHeadings, resolveBookTranslationScope } from './BookSearch';
 import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
@@ -1597,6 +1598,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         const qs: QueryState = {
             execution,
             forceBook: opts.forceBook,
+            bookSearch: opts.bookSearch === true,
             se: this.getSearchEngineSnapshot(),
             trace,
             domains: null,
@@ -1623,6 +1625,14 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 return initial;
             }
             let bundle0 = await this.finalizeQueryQuality(initial, qs);
+            if (opts.bookSearch) {
+                // A selected source is a hard boundary. The normal rescue,
+                // vault fallback and deferred expansion below search globally.
+                if (qs.searchIncomplete) bundle0.searchIncomplete = mergeSearchIncomplete(bundle0.searchIncomplete, qs.searchIncomplete);
+                execution.check();
+                this.endTrace(trace, bundle0);
+                return bundle0;
+            }
             if (opts.deepMode && qs.provisionalCandidateFirst && !qs.deferredBodySearch
                 && !opts.forceLibraryMode && !bundle0.hits.some(hit => hit.retrievalQuality?.status === 'direct')) {
                 // The provisional title did not produce a verified source.
@@ -2051,6 +2061,41 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             qs.trace?.setRoles(qs.roleTelemetry ?? undefined);
 
             this.prepareSearchPlan(concepts, qs);
+            if (opts.bookSearch) {
+                qs.trace?.pass('bookScopedSearch');
+                if (!opts.forceBook) {
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                        { reason: 'book-missing-outline', total: 1, remaining: 1 });
+                    return bundle;
+                }
+                // Explicit source searches are local and source-scoped. Headings
+                // are navigation candidates; translated pages provide evidence.
+                const scope = await resolveBookTranslationScope(this, opts.forceBook, qs.execution);
+                DebugLogger.lib?.info?.('book search scope resolved', { outlinePath: opts.forceBook, status: scope.status });
+                if ('pdfPath' in scope) {
+                    try {
+                        qs.shelfCandidates = await collectBookHeadings(this, opts.forceBook, concepts, qs, scope.pdfPath);
+                    } catch (error) {
+                        qs.execution?.check();
+                        qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                            { reason: 'book-unavailable', total: 1, remaining: 1 });
+                    }
+                }
+                if (scope.status !== 'ready') {
+                    const reason = scope.status === 'missing-outline' ? 'book-missing-outline'
+                        : scope.status === 'missing-pdf' ? 'book-missing-pdf'
+                        : scope.status === 'ambiguous-pdf' ? 'book-ambiguous-pdf'
+                        : scope.status === 'no-translation' ? 'book-no-translation' : 'book-unavailable';
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason, total: 1, remaining: 1 });
+                    return bundle;
+                }
+                const result = await awaitSearch(qs.execution, () => this.extendedPass.runBodyFallback(
+                    concepts, { ...opts, forceLibraryMode: false, forceBodySearch: true,
+                        bookTranslationPaths: scope.paths, bookPdfPath: scope.pdfPath },
+                    bundle, scoreTokens, 'book-search', qs,
+                ));
+                return result ?? bundle;
+            }
             // [Ф7 / III.8.1 — S0] Сигналы якорной заметки (A2: теги; A3: [[Book.pdf]]
             // outlinks). Активная заметка чаще всего нерелевантна запросу — бусты
             // мягкие, с потолком anchorBoostCap и трейсом источника (R1-митигация).

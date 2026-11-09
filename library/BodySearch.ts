@@ -1,5 +1,7 @@
 import { awaitSearch, mapSearchLimited } from './SearchExecution';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
+import { concentrationPageScore } from './LibraryBodySearchScoring';
+import type { CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  BodySearch.ts — линейный body-поиск + body-подтверждение deep-хитов.
 //
@@ -114,10 +116,9 @@ export interface BodyMatch {
     domainPriority?: boolean;
     /** [Ф2b / Р3-1] Концентрационный скор страницы (CD = gmean_main(d_c) ×
      *  gmean_add(d_a + ε_a) × ln(1 + Σ TF_c); плотность TF/КБ, стем-подсчёт).
-     *  Заполняется ТОЛЬКО в BodySearchCache.searchInFiles при включённом
-     *  флаге deepSearchConcentrationMode (тексты страниц уже прочитаны — ноль
-     *  дополнительного I/O); линейный движок-фолбэк поле не пишет (деградация
-     *  полки на прежний скоринг). Потребитель — bodyBuildShelf: сортировка
+     *  Заполняется в BodySearchCache.searchInFiles при включённом
+     *  deepSearchConcentrationMode и в линейном поиске выбранной книги.
+     *  Потребитель — bodyBuildShelf: сортировка
      *  внутри глав по CD, агрегат G = max CD × (1 + ln(1 + coPages)). */
     cdScore?: number;
     /** [Ф2b / Р3-1] Длина страницы в КБ (база плотности cdScore; диагностика
@@ -180,6 +181,10 @@ export interface SearchOptions extends ChapterSearchOptions {
     onIncomplete?: (detail: { reason: 'unindexed-files' | 'linear-files'; total: number; remaining: number }) => void;
     /** Если передан — body search только в этих файлах (domain-скоуп). */
     scopeFiles?: string[];
+    /** Exact translation paths for an explicitly selected source. */
+    exactScopeFiles?: string[];
+    /** Explicit one-book search keeps all matching pages and ranks by concentration. */
+    bookSearch?: boolean;
     /** [Ф2b] Концентрационный режим (deepSearchConcentrationMode): считать
      *  cdScore/lenKb для каждой кандидатной страницы + пер-файловый отбор
      *  (30 страниц/файл по BM25 — recall-канал Р7-1) вместо глобального
@@ -920,8 +925,10 @@ export class TranslationIndex {
         maxFiles: number,
         scopeFiles?: readonly string[],
         execution?: SearchOptions['execution'],
+        exactScopeFiles?: readonly string[],
     ): Promise<void> {
-        const allPaths = this.getAllTransPaths().filter(translationScopePredicate(scopeFiles));
+        const allPaths = exactScopeFiles ? [...new Set(exactScopeFiles)]
+            : this.getAllTransPaths().filter(translationScopePredicate(scopeFiles));
         if (allPaths.length === 0) return;
         const myGen = this.fileTermsGen;
 
@@ -1012,12 +1019,14 @@ export class TranslationIndex {
         concepts: ReadonlyArray<{ terms: string[]; abbreviations?: string[] }>,
         fileScores: Map<string, number>,
         scopeFiles?: readonly string[],
+        exactScopeFiles?: readonly string[],
     ): void {
         // This cache knows file-level vocabulary, not positions. A synthetic
         // posting page is only a recall-preserving candidate filter; phase 2
         // still verifies phrase adjacency and all required concepts on real text.
         const candidatePage = [1];
-        const inScope = translationScopePredicate(scopeFiles);
+        const exact = exactScopeFiles ? new Set(exactScopeFiles) : null;
+        const inScope = exact ? (path: string) => exact.has(path) : translationScopePredicate(scopeFiles);
         for (const [path, tokens] of this.fileTermsCache) {
             if (!inScope(path)) continue;
             const postings = new Map<string, number[]>();
@@ -1139,6 +1148,11 @@ export class TranslationIndex {
             filesCount: bodySearchCache ? (bodySearchCache as any).getStats?.()?.filesCount
                 ?? (bodySearchCache as any).filesCount ?? 0 : 0,
         };
+        let bookDfSnapshot: CorpusStatistics | null = null;
+        if (opts.bookSearch && opts.concentrationMode && cacheState.enabled) {
+            try { bookDfSnapshot = (bodySearchCache as any)?.getDfCorpus?.() ?? null; }
+            catch { opts.execution?.check(); }
+        }
         // A forced full pass cannot use partial exact-term postings as a
         // complete file filter: an inflected match in another file may be
         // absent even when the same concept has a posting elsewhere.
@@ -1169,8 +1183,8 @@ export class TranslationIndex {
             DebugLogger.lib?.warn?.('findRareTerms: files remain unchecked or unreadable', detail);
             try { opts.onIncomplete?.(detail); } catch { /* telemetry cannot break search */ }
         };
-        const allScopedPaths = typeof this.getAllTransPaths === 'function'
-            ? this.getAllTransPaths().filter(translationScopePredicate(opts.scopeFiles)) : [];
+        const allScopedPaths = opts.exactScopeFiles ?? (typeof this.getAllTransPaths === 'function'
+            ? this.getAllTransPaths().filter(translationScopePredicate(opts.scopeFiles)) : []);
         const l0MissingConcepts: Array<{ terms: string[] }> = [];
         if (linearSource === 'L0' && bodySearchCache
             && typeof (bodySearchCache as any).filesWithTerm === 'function') {
@@ -1218,7 +1232,8 @@ export class TranslationIndex {
                 ? opts.maxFilesToScan! : LINEAR_L1_MAX_FILES_DEFAULT);
             const beforeL1 = this.fileTermsCache.size;
             if (unknown.length) {
-                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, l1Budget, unknown, opts.execution));
+                await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts, l1Budget, unknown, opts.execution,
+                    opts.exactScopeFiles ? unknown : undefined));
             }
             const usedL1 = Math.max(0, this.fileTermsCache.size - beforeL1);
             const remainingBudget = Math.max(0, l1Budget - usedL1);
@@ -1227,15 +1242,15 @@ export class TranslationIndex {
                     missing: l0MissingConcepts.map(c => c.terms[0]?.slice(0, 30)),
                 });
                 if (remainingBudget > 0) {
-                    await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, remainingBudget, opts.scopeFiles, opts.execution));
+                    await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, remainingBudget, opts.scopeFiles, opts.execution, opts.exactScopeFiles));
                 }
-                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores, opts.scopeFiles);
+                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores, opts.scopeFiles, opts.exactScopeFiles);
             }
             if (unknown.length) {
                 // L0 missed these paths entirely. Recompute their score from
                 // all concepts, without double-counting l0MissingConcepts.
                 for (const path of unknown) fileScores.delete(path);
-                this.scoreFilesFromTermsCache(concepts, fileScores, unknown);
+                this.scoreFilesFromTermsCache(concepts, fileScores, unknown, opts.exactScopeFiles ? unknown : undefined);
                 reportIncomplete('unindexed-files', unknown);
             }
             if (l0MissingConcepts.length) reportIncomplete('linear-files', allScopedPaths);
@@ -1247,8 +1262,8 @@ export class TranslationIndex {
             // — только L2-warm-up (scheduleLinearWarmup, ниже).
             await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts,
                 opts.fullScan ? Number.MAX_SAFE_INTEGER : opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT,
-                opts.scopeFiles, opts.execution));
-            this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles);
+                opts.scopeFiles, opts.execution, opts.exactScopeFiles));
+            this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles, opts.exactScopeFiles);
             reportIncomplete('linear-files', allScopedPaths);
         }
 
@@ -1259,15 +1274,16 @@ export class TranslationIndex {
 
         // [DOMAIN] Если передан scopeFiles — фильтруем candidateFiles.
         let scopedCandidateFiles = candidateFiles;
-        if (opts.scopeFiles && opts.scopeFiles.length > 0) {
-            scopedCandidateFiles = candidateFiles.filter(translationScopePredicate(opts.scopeFiles));
+        if (opts.exactScopeFiles || (opts.scopeFiles && opts.scopeFiles.length > 0)) {
+            const exact = opts.exactScopeFiles ? new Set(opts.exactScopeFiles) : null;
+            scopedCandidateFiles = candidateFiles.filter(exact ? path => exact.has(path) : translationScopePredicate(opts.scopeFiles));
             // Фолбэка к НЕскоупным кандидатам НЕТ: если домен-скоуп нашёл
             // translation-файлы, но ни в одном нет терминов — возвращаем пусто
             // (не полный поиск по vault). Вызыватель (tryDomainThenBody-
             // Fallback) сделает полный body-поиск отдельным шагом — честное
             // domain-first поведение.
             DebugLogger.lib?.info?.('findRareTerms: domain scope filtering', {
-                scopeFiles: opts.scopeFiles.length,
+                scopeFiles: opts.exactScopeFiles?.length ?? opts.scopeFiles?.length ?? 0,
                 candidatesBefore: candidateFiles.length,
                 candidatesAfter: scopedCandidateFiles.length,
             });
@@ -1317,7 +1333,7 @@ export class TranslationIndex {
             opts.execution?.check();
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
-            if (!opts.fullScan && !chapterMode && matches.length >= maxResults * 5) {
+            if (!opts.bookSearch && !opts.fullScan && !chapterMode && matches.length >= maxResults * 5) {
                 incomplete = true;
                 try { opts.onIncomplete?.({ reason: 'linear-files', total: scopedCandidateFiles.length,
                     remaining: scopedCandidateFiles.length - fileIndex }); } catch { /* telemetry is best effort */ }
@@ -1329,7 +1345,7 @@ export class TranslationIndex {
             if (remembered) {
                 matches.push(...remembered.map(m => ({ ...m, perConcept: m.perConcept?.slice() })));
                 filesReused++;
-                if (opts.fullScan && matches.length > maxResults * 5) {
+                if (!opts.bookSearch && opts.fullScan && matches.length > maxResults * 5) {
                     matches.sort((a, b) => b.score - a.score);
                     matches.length = maxResults * 5;
                 }
@@ -1457,6 +1473,8 @@ export class TranslationIndex {
                 }
                 // [KH-7] скор — по полному набору (честная полнота страницы).
                 const score = this.scoreMatch(coverage, gateConcepts.length);
+                const cd = opts.bookSearch && opts.concentrationMode
+                    ? concentrationPageScore(combined, gateConcepts, bookDfSnapshot, { bookSearch: true }) : null;
 
                 matches.push({
                     transFilePath: path,
@@ -1466,6 +1484,8 @@ export class TranslationIndex {
                     matchedConcepts: coverage.matchedConcepts,
                     perConcept: coverage.perConcept,  // разбор мэтча — по концептам гейта (KH-7: полный набор при verify)
                     score,
+                    cdScore: cd?.cd,
+                    lenKb: cd?.lenKb,
                     // [KM-14 / P0-d] Маркер линейного происхождения: шкала
                     // (×10 + бонусы) несоизмерима с CD/G каскада — полки
                     // не смешиваются (bodyBuildShelf), телеметрия — доля
@@ -1483,8 +1503,8 @@ export class TranslationIndex {
             }
             if (chapterMode) {
                 const fileMatches = matches.splice(fileStart);
-                matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution)));
-            } else if (opts.fullScan && matches.length > maxResults * 5) {
+                matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution, opts.bookSearch === true)));
+            } else if (!opts.bookSearch && opts.fullScan && matches.length > maxResults * 5) {
                 // Scan the full corpus while keeping only the best bounded
                 // set; sorting is stable for equally scored matches.
                 matches.sort((a, b) => b.score - a.score);
@@ -1509,7 +1529,7 @@ export class TranslationIndex {
         });
 
         matches.sort((a, b) => b.score - a.score);
-        const top = matches.slice(0, maxResults);
+        const top = opts.bookSearch ? matches : matches.slice(0, maxResults);
 
         // [H-2 FIX / ВОЛНА 3] Храним pristine-снапшот (копии), мутации
         // вызывателя (бусты/сортировка/теги) не касаются записи кеша.
@@ -1582,7 +1602,8 @@ export class TranslationIndex {
             // per request and mutable; resolveChapter bypasses this cache.
             options: {
                 maxResults: opts.maxResults, minConcepts: opts.minConcepts,
-                maxFilesToScan: opts.maxFilesToScan, fullScan: opts.fullScan, forceLinear: opts.forceLinear, scopeFiles: opts.scopeFiles?.slice().sort(),
+                maxFilesToScan: opts.maxFilesToScan, fullScan: opts.fullScan, forceLinear: opts.forceLinear,
+                scopeFiles: opts.scopeFiles?.slice().sort(), exactScopeFiles: opts.exactScopeFiles?.slice().sort(), bookSearch: opts.bookSearch,
                 concentrationMode: opts.concentrationMode, verifyMinConcepts: opts.verifyMinConcepts,
                 verifyConcepts: describe(opts.verifyConcepts ?? []), hardConceptIdx: opts.hardConceptIdx,
                 driverConceptIdx: opts.driverConceptIdx, referencesPolicy: opts.referencesPolicy,
