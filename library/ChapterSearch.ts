@@ -10,6 +10,9 @@ export interface ChapterEvidence extends ChapterRange {
     coPageCount: number;
     bestPageScore: number;
     bestCdScore?: number;
+    /** Page identities allow independently searched lanes to merge counts. */
+    matchedPageNumbers?: number[];
+    coPageNumbers?: number[];
     pages: Array<{ page: number; perConcept: boolean[]; snippet: string }>;
 }
 export interface ChapterSearchOptions {
@@ -45,7 +48,7 @@ interface PageMatch { pdfPath: string; transFilePath: string; page: number; perC
 /** Applied per file, before page/result caps. Never synthesizes page-level coverage. */
 export async function collectChapterMatches<T extends PageMatch>(
     matches: T[], required: readonly number[], driver: number | undefined,
-    resolve: ChapterResolver, execution?: SearchExecution,
+    resolve: ChapterResolver, execution?: SearchExecution, recordPageNumbers = false,
 ): Promise<T[]> {
         execution?.check();
     const allPresent = (mask: readonly boolean[]) => required.length
@@ -120,11 +123,15 @@ export async function collectChapterMatches<T extends PageMatch>(
         }
         const bestPageScore = Math.max(...inChapter.map(m => m.score));
         const cdScores = inChapter.map(m => m.cdScore).filter((n): n is number => n !== undefined && Number.isFinite(n));
+        const matchedPages = inChapter.filter(m => required.length
+            ? required.some(i => m.perConcept?.[i]) : m.perConcept?.some(Boolean));
+        const coPages = inChapter.filter(m => allPresent(m.perConcept ?? []));
         output.push({ ...anchor, score: bestPageScore, chapterEvidence: {
             ...range, perConcept: covered,
-            matchedPageCount: inChapter.filter(m => required.length
-                ? required.some(i => m.perConcept?.[i]) : m.perConcept?.some(Boolean)).length,
-            coPageCount: inChapter.filter(m => allPresent(m.perConcept ?? [])).length,
+            matchedPageCount: matchedPages.length,
+            coPageCount: coPages.length,
+            matchedPageNumbers: recordPageNumbers ? matchedPages.map(m => m.page) : undefined,
+            coPageNumbers: recordPageNumbers ? coPages.map(m => m.page) : undefined,
             bestPageScore,
             bestCdScore: cdScores.length ? Math.max(...cdScores) : undefined,
             pages: selected.sort((a, b) => a.page - b.page).map(m => ({

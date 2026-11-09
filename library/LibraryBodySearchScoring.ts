@@ -120,9 +120,9 @@ export function cdEpsilonFor(conceptClass: string | undefined): number {
  *
  * Контракт вызова: страница УЖЕ прошла soft-AND фильтр (passesBodyConcept
  * Filter — все main присутствуют); функция не фильтрует, только оценивает.
- * Страница без main (edge: запрос из одних additional) → main-множитель 1
- * (пустое произведение), CD = gmean_add × ln(1 + 0) = 0 — осмысленно:
- * концентрации main нет, сортировка по additional-близости (деградация).
+ * Для поиска внутри выбранной книги запрос без main рассматривает его
+ * собственные концепты как опорные: запрос «кролики» должен ранжироваться
+ * по плотности слова, хотя классификатор относит его к additional/species.
  *
  * Плотности < 1e-9 клампятся (паритет эмулятора cd_score: gmean не зануляется
  * одним нулевым концептом — устойчивость к пропускам стем-матчера).
@@ -137,6 +137,7 @@ export function concentrationPageScore(
     textLower: string,
     concepts: readonly CdConceptLike[],
     dfc?: CdDfCorpusSnapshot | null,
+    opts?: { bookSearch?: boolean },
 ): CdPageScore {
     const lenKb = Math.max(1, textLower.length) / 1000;
     let mainTfSum = 0;
@@ -145,6 +146,7 @@ export function concentrationPageScore(
     let addProduct = 1;
     let addCount = 0;
     let addNoiseExcluded = 0;
+    const queryIsAnchor = opts?.bookSearch === true && !concepts.some(c => c.isMain === true);
 
     for (const c of concepts ?? []) {
         // TF концепта = max по алиасам (движковый паритет: BM25 scorePage
@@ -157,7 +159,7 @@ export function concentrationPageScore(
             if (t > tf) tf = t;
         }
 
-        if (c.isMain === true) {
+        if (c.isMain === true || queryIsAnchor) {
             mainCount++;
             mainTfSum += tf;
             // gmean_main: произведение плотностей (кламп 1e-9 — паритет

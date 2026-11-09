@@ -1598,6 +1598,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         const qs: QueryState = {
             execution,
             forceBook: opts.forceBook,
+            bookSearch: opts.bookSearch === true,
             se: this.getSearchEngineSnapshot(),
             trace,
             domains: null,

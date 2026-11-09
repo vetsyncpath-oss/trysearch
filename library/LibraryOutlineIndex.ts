@@ -1248,6 +1248,7 @@ export async function resolveConcentrationChapterForPdfPage(
     libraryApi: LibraryPluginLike | null,
     pdfPath: string,
     page: number,
+    selectedOutlinePath?: string,
 ): Promise<ConcentrationOutlineMatch | null> {
     if (!pdfPath || page == null || page < 1) return null;
 
@@ -1259,7 +1260,13 @@ export async function resolveConcentrationChapterForPdfPage(
     // — та же, что в resolveOutlineChapterDirect).
     const candidatePaths: string[] = [];
     const seen = new Set<string>();
-    if (libraryApi) {
+    if (selectedOutlinePath) {
+        // A selected book already supplies its outline identity. Looking up a
+        // global alternative can map the same PDF to a different note.
+        seen.add(selectedOutlinePath);
+        candidatePaths.push(selectedOutlinePath);
+    }
+    if (!selectedOutlinePath && libraryApi) {
         try {
             const outlinePath = await resolveOutlinePathForPdf(app, libraryApi, state, pdfPath);
             if (outlinePath && !seen.has(outlinePath)) {
@@ -1268,7 +1275,7 @@ export async function resolveConcentrationChapterForPdfPage(
             }
         } catch { /* non-fatal: индекс-путь ниже */ }
     }
-    try {
+    if (!selectedOutlinePath) try {
         const pdfToOutline = await ensurePdfToOutlineIndexBuilt(app, plugin, state);
         if (pdfToOutline && pdfToOutline.size > 0) {
             const cleanPdfPath = pdfPath

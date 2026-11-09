@@ -406,8 +406,23 @@ export function isShelfAlternative(q: RetrievalQuality | undefined, requirements
         : q.matched.length >= Math.ceil(required.length / 2);
 }
 
+/** Within one book, preserve relevance tiers and then use chapter concentration. */
+export function compareBookShelfEntries(a: ShelfEntry, b: ShelfEntry): number {
+    const tier = (e: ShelfEntry): number => {
+        const q = e.retrievalQuality;
+        if (q?.reason === 'species-conflict' || q?.reason === 'opposite-direction' || q?.status === 'incidental') return 0;
+        if (e.needsSourceCheck) return 1;
+        return q?.status === 'direct' ? 4 : q?.status === 'partial' ? 3 : 2;
+    };
+    const rank = (e: ShelfEntry): number => {
+        const value = e.chapterScore ?? e.cdScore ?? e.bodyRawScore ?? e.score;
+        return Number.isFinite(value) ? value : 0;
+    };
+    return tier(b) - tier(a) || rank(b) - rank(a);
+}
+
 /** Keep supported sources first; use real weaker candidates to fill up to five. */
-export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], capacity = 24): ShelfEntry[] {
+export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], capacity = 24, bookSearch = false): ShelfEntry[] {
     const byKey = new Map<string, ShelfEntry>();
     const evidenceTier = (e: ShelfEntry): number => {
         if (!e.needsSourceCheck && e.retrievalQuality?.status === 'direct') return 5;
@@ -422,9 +437,19 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         const key = resultKey(e.outlinePath, e.heading, e.headingRaw);
         const old = byKey.get(key);
         if (!old || evidenceTier(e) > evidenceTier(old)
-            || (evidenceTier(e) === evidenceTier(old) && compareEvidencePriority(e, old) < 0)) byKey.set(key, e);
+            || (evidenceTier(e) === evidenceTier(old) && (bookSearch
+                ? compareBookShelfEntries(e, old) < 0 : compareEvidencePriority(e, old) < 0))) byKey.set(key, e);
     }
     const distinct = [...byKey.values()];
+    if (bookSearch) {
+        for (const e of distinct) {
+            const supported = !e.needsSourceCheck && (e.retrievalQuality?.status === 'direct'
+                || isShelfAlternative(e.retrievalQuality, requirements));
+            e.isWeakAlternative = !supported;
+            if (e.retrievalQuality?.status !== 'direct') e.isTopMatch = false;
+        }
+        return distinct.sort(compareBookShelfEntries).slice(0, capacity);
+    }
     const direct = distinct.filter(e => !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
         .sort((a, b) => compareEvidencePriority(a, b) || b.score - a.score);
     // A specific breed plus a common topic can generate hundreds of generic
@@ -601,7 +626,8 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             const sectionHeading = evidenceHeading(entry.heading, entry.headingChain, entry.markdownSectionVerified === true);
             entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval(sectionHeading, support, scoped, query, shelfProximityContext(entry));
         }
-        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
+        const bookSearch = qs.bookSearch === true || bundle.cursor.bookSearch === true;
+        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements, bookSearch ? Infinity : 24, bookSearch);
         const currentIsOnShelf = () => !!current && bundle.cursor!.shelf.some(entry =>
             resultKey(entry.outlinePath, entry.heading, entry.headingRaw) === resultKey(current.outlinePath, current.heading, current.headingRaw));
         // Explicit navigation may target a partial source beyond the refill cap.
@@ -696,6 +722,7 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
         }
     }
     ensureHitShelf(bundle);
+    if (bundle.cursor && qs.bookSearch) bundle.cursor.bookSearch = true;
     const requirements = concepts.length ? searchRequirements(concepts, qs) : bundle.cursor?.searchRequirements ?? [];
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
     const candidateEntries: ShelfEntry[] = (qs.shelfCandidates ?? [])
@@ -720,13 +747,14 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
     // An unverified candidate list can still be useful when there is no answer.
     // It carries no source text and has no current chapter until the user opens one.
     if (!bundle.cursor && !bundle.hits.length && candidateEntries.length) {
-        const shelf = selectShelfEntries(candidateEntries, requirements);
+        const shelf = selectShelfEntries(candidateEntries, requirements, qs.bookSearch ? Infinity : 24, qs.bookSearch === true);
         if (shelf.length) bundle.cursor = {
             cursorId: `candidates-${Date.now()}-${++resolvedSequence}`, cursorVersion: LIBRARY_CURSOR_VERSION,
             outlinePath: '', pdfLinktext: '', pdfPath: '', chapterFrom: 0, chapterTo: 0,
             availablePages: [], currentPage: 0, rawCite: '', heading: '', bookName: '',
             shelf, currentIndex: -1, kind: 'book', shelfOnly: true, hasMoreInBook: false,
             searchPath: 'library', searchRequirements: requirements, originalQuery: query,
+            bookSearch: qs.bookSearch ? true : undefined,
         };
     }
     if (bundle.cursor) {
@@ -747,7 +775,8 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
             keys.add(key); bundle.cursor.shelf.push(entry);
         }
         const current = bundle.cursor.shelf[bundle.cursor.currentIndex];
-        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
+        const bookSearch = qs.bookSearch === true || bundle.cursor.bookSearch === true;
+        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements, bookSearch ? Infinity : 24, bookSearch);
         if (current) {
             bundle.cursor.currentIndex = bundle.cursor.shelf.indexOf(current);
             if (bundle.cursor.currentIndex < 0) bundle.cursor.currentIndex = bundle.cursor.shelf.findIndex(entry =>

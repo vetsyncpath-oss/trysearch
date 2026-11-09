@@ -153,6 +153,8 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    /** This shelf belongs to one explicit, source-scoped book search. */
+    bookSearch?: boolean;
     /** Candidate shelf is available but no source has been opened yet. */
     shelfOnly?: boolean;
     comparisonParticipants?: [string, string];
@@ -455,8 +457,8 @@ export interface ShelfEntry {
     /**
      * [Ф2b / Р3-1] Концентрационный скор ЯКОРНОЙ страницы записи (CD;
      * диагностика/трейс — ранжирование по score = normalize(G)). Только при
-     * deepSearchConcentrationMode и только у кеш-движка (линейный фолбэк
-     * поле не пишет).
+     * deepSearchConcentrationMode; поиск в выбранной книге вычисляет этот
+     * же показатель и в линейном фолбэке.
      */
     cdScore?: number;
     /**
@@ -468,8 +470,9 @@ export interface ShelfEntry {
      * [KM-14 / P0-d / Спринт 1 §3.6] Запись порождена ЛИНЕЙНЫМ движком-
      * фолбэком (findRareTerms), а не кеш-движком v6: сырая шкала
      * (matchedConcepts × 10 + бонусы) несоизмерима с CD/G каскада, поэтому
-     * полка держит ДВЕ ПОЛОСЫ (каскадные G-якоря выше линейных записей —
-     * якорь главы не вытесняется сырым скором одной страницы, D-3).
+     * обычная полка держит ДВЕ ПОЛОСЫ (каскадные G-якоря выше линейных записей —
+     * якорь главы не вытесняется сырым скором одной страницы, D-3). В поиске
+     * одной книги обе полосы сравниваются по общему показателю концентрации.
      * Телеметрия: доля isLinear в топ-полке (debug-лог/GoldenRunner —
      * наблюдаемое, а не молчаливое понижение). Обратная совместимость
      * старых курсоров — версия не поднимается (опциональное поле).

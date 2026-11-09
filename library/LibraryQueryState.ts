@@ -49,6 +49,8 @@ export interface QueryState {
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;
+    /** Preserve full selected-book results and concentration ordering. */
+    bookSearch?: boolean;
     searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
     /** A matching title was scheduled for extraction before the broad fallback. */
     provisionalCandidateFirst?: { scoreTokens: string[] };

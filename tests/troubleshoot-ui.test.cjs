@@ -68,6 +68,22 @@ test('large live shelves render in pages while filtering still searches all entr
   } finally { f.restore(); }
 });
 
+test('selected-book shelves expose all chapters through show more and the filter', () => {
+  const f = setupDropdown();
+  try {
+    f.live.cursor.bookSearch = true;
+    f.live.shelf = Array.from({ length: 45 }, (_, i) => f.entry(`Chapter ${i + 1}`, i + 1));
+    f.ui.activeShelfDropdown.renderList();
+    const list = f.dropdown.querySelector('.ai-lib-shelf-list-container');
+    assert.equal(list.all('rendered').length, 40);
+    const more = list.querySelector('.ai-lib-shelf-show-more');
+    assert.match(more.text, /5/); more.onclick({ stopPropagation() {} });
+    assert.equal(list.all('rendered').length, 45);
+    f.inputText('Chapter 45'); f.key('Enter');
+    assert.equal(f.switched().heading, 'Chapter 45');
+  } finally { f.restore(); }
+});
+
 test('background updates are coalesced, preserve scroll position and do not repaint a closed dropdown', () => {
   const f=setupDropdown();
   try {

@@ -1,5 +1,7 @@
 import { awaitSearch, mapSearchLimited } from './SearchExecution';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
+import { concentrationPageScore } from './LibraryBodySearchScoring';
+import type { CorpusStatistics } from './SearchStatistics';
 // ============================================================================
 //  BodySearch.ts — линейный body-поиск + body-подтверждение deep-хитов.
 //
@@ -114,10 +116,9 @@ export interface BodyMatch {
     domainPriority?: boolean;
     /** [Ф2b / Р3-1] Концентрационный скор страницы (CD = gmean_main(d_c) ×
      *  gmean_add(d_a + ε_a) × ln(1 + Σ TF_c); плотность TF/КБ, стем-подсчёт).
-     *  Заполняется ТОЛЬКО в BodySearchCache.searchInFiles при включённом
-     *  флаге deepSearchConcentrationMode (тексты страниц уже прочитаны — ноль
-     *  дополнительного I/O); линейный движок-фолбэк поле не пишет (деградация
-     *  полки на прежний скоринг). Потребитель — bodyBuildShelf: сортировка
+     *  Заполняется в BodySearchCache.searchInFiles при включённом
+     *  deepSearchConcentrationMode и в линейном поиске выбранной книги.
+     *  Потребитель — bodyBuildShelf: сортировка
      *  внутри глав по CD, агрегат G = max CD × (1 + ln(1 + coPages)). */
     cdScore?: number;
     /** [Ф2b / Р3-1] Длина страницы в КБ (база плотности cdScore; диагностика
@@ -182,6 +183,8 @@ export interface SearchOptions extends ChapterSearchOptions {
     scopeFiles?: string[];
     /** Exact translation paths for an explicitly selected source. */
     exactScopeFiles?: string[];
+    /** Explicit one-book search keeps all matching pages and ranks by concentration. */
+    bookSearch?: boolean;
     /** [Ф2b] Концентрационный режим (deepSearchConcentrationMode): считать
      *  cdScore/lenKb для каждой кандидатной страницы + пер-файловый отбор
      *  (30 страниц/файл по BM25 — recall-канал Р7-1) вместо глобального
@@ -1145,6 +1148,11 @@ export class TranslationIndex {
             filesCount: bodySearchCache ? (bodySearchCache as any).getStats?.()?.filesCount
                 ?? (bodySearchCache as any).filesCount ?? 0 : 0,
         };
+        let bookDfSnapshot: CorpusStatistics | null = null;
+        if (opts.bookSearch && opts.concentrationMode && cacheState.enabled) {
+            try { bookDfSnapshot = (bodySearchCache as any)?.getDfCorpus?.() ?? null; }
+            catch { opts.execution?.check(); }
+        }
         // A forced full pass cannot use partial exact-term postings as a
         // complete file filter: an inflected match in another file may be
         // absent even when the same concept has a posting elsewhere.
@@ -1325,7 +1333,7 @@ export class TranslationIndex {
             opts.execution?.check();
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
-            if (!opts.fullScan && !chapterMode && matches.length >= maxResults * 5) {
+            if (!opts.bookSearch && !opts.fullScan && !chapterMode && matches.length >= maxResults * 5) {
                 incomplete = true;
                 try { opts.onIncomplete?.({ reason: 'linear-files', total: scopedCandidateFiles.length,
                     remaining: scopedCandidateFiles.length - fileIndex }); } catch { /* telemetry is best effort */ }
@@ -1337,7 +1345,7 @@ export class TranslationIndex {
             if (remembered) {
                 matches.push(...remembered.map(m => ({ ...m, perConcept: m.perConcept?.slice() })));
                 filesReused++;
-                if (opts.fullScan && matches.length > maxResults * 5) {
+                if (!opts.bookSearch && opts.fullScan && matches.length > maxResults * 5) {
                     matches.sort((a, b) => b.score - a.score);
                     matches.length = maxResults * 5;
                 }
@@ -1465,6 +1473,8 @@ export class TranslationIndex {
                 }
                 // [KH-7] скор — по полному набору (честная полнота страницы).
                 const score = this.scoreMatch(coverage, gateConcepts.length);
+                const cd = opts.bookSearch && opts.concentrationMode
+                    ? concentrationPageScore(combined, gateConcepts, bookDfSnapshot, { bookSearch: true }) : null;
 
                 matches.push({
                     transFilePath: path,
@@ -1474,6 +1484,8 @@ export class TranslationIndex {
                     matchedConcepts: coverage.matchedConcepts,
                     perConcept: coverage.perConcept,  // разбор мэтча — по концептам гейта (KH-7: полный набор при verify)
                     score,
+                    cdScore: cd?.cd,
+                    lenKb: cd?.lenKb,
                     // [KM-14 / P0-d] Маркер линейного происхождения: шкала
                     // (×10 + бонусы) несоизмерима с CD/G каскада — полки
                     // не смешиваются (bodyBuildShelf), телеметрия — доля
@@ -1491,8 +1503,8 @@ export class TranslationIndex {
             }
             if (chapterMode) {
                 const fileMatches = matches.splice(fileStart);
-                matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution)));
-            } else if (opts.fullScan && matches.length > maxResults * 5) {
+                matches.push(...await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution, opts.bookSearch === true)));
+            } else if (!opts.bookSearch && opts.fullScan && matches.length > maxResults * 5) {
                 // Scan the full corpus while keeping only the best bounded
                 // set; sorting is stable for equally scored matches.
                 matches.sort((a, b) => b.score - a.score);
@@ -1517,7 +1529,7 @@ export class TranslationIndex {
         });
 
         matches.sort((a, b) => b.score - a.score);
-        const top = matches.slice(0, maxResults);
+        const top = opts.bookSearch ? matches : matches.slice(0, maxResults);
 
         // [H-2 FIX / ВОЛНА 3] Храним pristine-снапшот (копии), мутации
         // вызывателя (бусты/сортировка/теги) не касаются записи кеша.
@@ -1591,7 +1603,7 @@ export class TranslationIndex {
             options: {
                 maxResults: opts.maxResults, minConcepts: opts.minConcepts,
                 maxFilesToScan: opts.maxFilesToScan, fullScan: opts.fullScan, forceLinear: opts.forceLinear,
-                scopeFiles: opts.scopeFiles?.slice().sort(), exactScopeFiles: opts.exactScopeFiles?.slice().sort(),
+                scopeFiles: opts.scopeFiles?.slice().sort(), exactScopeFiles: opts.exactScopeFiles?.slice().sort(), bookSearch: opts.bookSearch,
                 concentrationMode: opts.concentrationMode, verifyMinConcepts: opts.verifyMinConcepts,
                 verifyConcepts: describe(opts.verifyConcepts ?? []), hardConceptIdx: opts.hardConceptIdx,
                 driverConceptIdx: opts.driverConceptIdx, referencesPolicy: opts.referencesPolicy,
