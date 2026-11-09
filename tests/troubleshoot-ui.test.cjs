@@ -98,6 +98,22 @@ test('the shelf can explicitly resume its own paused search and shows progress',
   } finally { f.restore(); }
 });
 
+test('book search button selects the exact grouped outline, including books without translations', () => {
+  const f = setupDropdown();
+  try {
+    const selected = [];
+    f.ui.view.prepareBookSearch = (path, name) => selected.push([path, name]);
+    f.live.shelf = [f.entry('Alpha', 1), { ...f.entry('Beta', 2), outlinePath: 'folder/other.md',
+      bookName: 'Other', hasTranslation: false }];
+    f.ui.activeShelfDropdown.renderList();
+    const buttons = f.dropdown.all('ai-lib-shelf-book-search');
+    assert.equal(buttons.length, 2);
+    buttons[1].onclick({ stopPropagation() {} });
+    assert.deepEqual(selected, [['folder/other.md', 'Other']]);
+    assert.equal(f.dropdown.isConnected, false);
+  } finally { f.restore(); }
+});
+
 test('bulk controls really toggle children as well as parent flags', async () => {
   const flags = [{ flag: 'parent' }, { flag: 'child', requires: 'parent' }];
   const C = methodClass('settings/SearchEngineSection.ts', 'SearchEngineSection', ['wireBulkButton'], { ROLLOUT_FLAGS: flags });

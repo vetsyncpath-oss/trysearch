@@ -2295,6 +2295,25 @@ color: var(--text-muted);
 .ai-chat-view .ai-lib-shelf-book-group {
 margin-bottom: 0.5em;
 }
+.ai-chat-view .ai-lib-shelf-book-header {
+display: flex;
+align-items: flex-start;
+gap: 0.4em;
+}
+.ai-chat-view .ai-lib-shelf-book-header .ai-lib-shelf-book-name {
+flex: 1;
+min-width: 0;
+}
+.ai-chat-view .ai-lib-shelf-book-search {
+flex: none;
+height: auto;
+padding: 0.2em 0.4em;
+font-size: 0.75em;
+}
+.ai-chat-view .ai-lib-search-all-books {
+margin-top: 0.4em;
+font-size: 0.8em;
+}
 .ai-chat-view .ai-lib-shelf-book-name {
 font-weight: 600;
 font-size: 0.8em;

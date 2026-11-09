@@ -8,7 +8,7 @@ const Notice=class { constructor(){} };
 
 function sendFixture(){
  const C=methodClass('chat/ChatView.ts','ChatView',['sendMessage','cancelChatSearch'],{
-  DebugLogger:{chat:logger},Notice,CHAT_HISTORY_CHAR_BUDGET:1000,
+  ...load('library/BookSearch'),DebugLogger:{chat:logger},Notice,CHAT_HISTORY_CHAR_BUDGET:1000,
   getSafeChatHistoryChars:()=>1000,budgetMessages:x=>x,
  });
  const v=new C(),started=wait(),oldGate=wait(),aiStarted=wait(),aiGate=wait(),cancelled=[];
@@ -39,6 +39,19 @@ test('stop during context then a new send cannot clear the new controller, histo
  assert.equal(f.v.rollbacks,1);assert.deepEqual(f.v.apiHistory.map(m=>m.content),['new']);
  assert.ok(f.cancelled.every(key=>key==='pane-one'));
  f.aiGate.resolve('answer');await second;assert.equal(f.v.isProcessing,false);
+});
+
+test('a selected book remains scoped if it disappears while the message is being prepared',async()=>{
+ const f=sendFixture(),file=new TFile('Library/Book.md');let exists=true,chosen,preparedWithScope,agentFile;
+ f.v.app={vault:{getMarkdownFiles:()=>exists?[file]:[],getAbstractFileByPath:p=>exists&&p===file.path?file:null},
+  metadataCache:{getFileCache:()=>({})}};
+ f.v.inputTextArea.value='rabbits в [[Library/Book.md]]';f.v.lastActiveFile={path:'unrelated.md'};
+ f.v.prepareSendInput=async(text,_retry,_signal,bookSearch)=>{preparedWithScope=bookSearch;exists=false;return{rawQuestion:text,finalUserText:text};};
+ f.v.buildSystemMessageForSend=async(_q,_override,_messages,_signal,book)=>{chosen=book;};
+ f.v.plugin.agentManager.processUserRequest=async(_mode,_messages,activeFile)=>{agentFile=activeFile;return 'done';};
+ await f.v.sendMessage();
+ assert.equal(preparedWithScope,true);assert.equal(chosen.kind,'matched');assert.equal(chosen.book.path,file.path);
+ assert.equal(agentFile,null);
 });
 
 test('a delayed in-chapter result cannot overwrite a newer session after stop',async()=>{

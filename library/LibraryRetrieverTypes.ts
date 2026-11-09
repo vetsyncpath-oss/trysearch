@@ -70,7 +70,8 @@ export interface LibraryHit {
 }
 
 export interface SearchIncompleteDetail {
-    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete' | 'translation-error';
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete' | 'translation-error'
+        | 'book-missing-outline' | 'book-missing-pdf' | 'book-ambiguous-pdf' | 'book-no-translation' | 'book-unavailable';
     total: number;
     remaining: number;
 }
@@ -582,6 +583,12 @@ export interface LibraryGatherOptions {
     anchorFile?: TFile | null;
     wBook?: number;
     forceBook?: string;
+    /** Search the entire explicitly selected source, never other books. */
+    bookSearch?: boolean;
+    /** @internal Verified exact translation paths for this book search. */
+    bookTranslationPaths?: string[];
+    /** @internal PDF identity checked against the selected outline. */
+    bookPdfPath?: string;
     deepMode?: boolean;
     deep?: LibraryDeepOptions;
     cursor?: LibraryCursor;

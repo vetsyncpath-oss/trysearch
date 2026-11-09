@@ -44,6 +44,8 @@ export interface UIMessage {
     quizAvailable?: boolean;
     /** [DEEP] Если есть — под сообщением рендерится library footer с подложкой + pills. */
     libraryFooter?: LibraryFooter;
+    /** Original topic of a deliberately source-scoped search. */
+    bookSearchQuery?: string;
     /**
      * [overhaul-1] Snapshot контекста на момент генерации этого сообщения.
      */

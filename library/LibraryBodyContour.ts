@@ -317,7 +317,19 @@ export class LibraryBodyContour {
         qs.deferredBodySearch = undefined;
         qs.deferredBodyIndexedPaths = undefined;
         qs.bodyLinearDeferred = false;
-        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
+        let bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
+        if (opts.bookSearch) {
+            const paths = new Set(opts.bookTranslationPaths ?? []);
+            if (!opts.bookPdfPath || !paths.size) return null;
+            if (bodyMatches.some(m => !paths.has(m.transFilePath))) {
+                qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                    { reason: 'book-unavailable', total: 1, remaining: 1 });
+            }
+            // Both the translation and PDF were verified before the search.
+            // Normalize the PDF identity instead of trusting parsed cache text.
+            bodyMatches = bodyMatches.filter(m => paths.has(m.transFilePath))
+                .map(m => ({ ...m, pdfPath: opts.bookPdfPath! }));
+        }
         if (bodyMatches.length === 0) return null;
 
         // An ordinary progressive search resolves up to 10 source files first.
@@ -553,6 +565,11 @@ export class LibraryBodyContour {
         if (domainScope?.scopeFiles && domainScope.scopeFiles.length > 0) {
             bodySearchOpts.scopeFiles = domainScope.scopeFiles;
         }
+        if (opts.bookSearch) {
+            bodySearchOpts.exactScopeFiles = opts.bookTranslationPaths ?? [];
+            bodySearchOpts.fullScan = true;
+            bodySearchOpts.maxFilesToScan = Number.MAX_SAFE_INTEGER;
+        }
 
         // For linear text verification a multiword, unindexed species/breed
         // can safely anchor the chapter even though its document frequency is
@@ -717,7 +734,7 @@ export class LibraryBodyContour {
                     // bodyLinearFallbackEnabled уважается (OFF → поведение
                     // прежнее, байт-в-байт).
                     if (!canDefer && bodyMatches.length > 0
-                        && qs.se.bodyLinearFallbackEnabled !== false
+                        && (qs.se.bodyLinearFallbackEnabled !== false || opts.bookSearch)
                         && Array.isArray(batch.conceptHitMask)
                         && batch.conceptHitMask.length === concepts.length
                         && batch.conceptHitMask.some((h: boolean) => !h)) {
@@ -737,7 +754,7 @@ export class LibraryBodyContour {
                                 forceLinear: true,
                                 // This is a supplemental pass, not the explicit
                                 // exhaustive fallback used after a cache miss.
-                                fullScan: false,
+                                fullScan: !!opts.bookSearch,
                                 maxFilesToScan: LINEAR_L1_MAX_FILES_DEFAULT,
                                 minConcepts: minConceptsPartial,
                                 // [KH-7 — часть 2] Полный набор для ре-верификации
@@ -806,14 +823,14 @@ export class LibraryBodyContour {
                     // A global concept mask does not establish coverage of
                     // every file. When all concepts have postings somewhere,
                     // run a bounded vocabulary pass for independent recall.
-                    if (!canDefer && bodyMatches.length > 0 && qs.se.bodyLinearFallbackEnabled !== false
+                    if (!canDefer && bodyMatches.length > 0 && (qs.se.bodyLinearFallbackEnabled !== false || opts.bookSearch)
                         && (opts.forceBodySearch !== true || allowDeferredSupplement || exhaustiveSupplement)
                         && (!Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
                             || batch.conceptHitMask.every((hit: boolean) => hit))) {
                         try {
                             const linear = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, {
                                 ...linearSearchOpts, forceLinear: true,
-                                fullScan: exhaustiveSupplement,
+                                fullScan: !!opts.bookSearch || exhaustiveSupplement,
                                 maxFilesToScan: exhaustiveSupplement ? Number.MAX_SAFE_INTEGER : LINEAR_L1_MAX_FILES_DEFAULT,
                             }));
                             const seen = new Set(bodyMatches.map((m: BodyMatch) => `${m.transFilePath}:${m.page}`));

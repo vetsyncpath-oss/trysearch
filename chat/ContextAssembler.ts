@@ -146,6 +146,8 @@ export interface AssemblerState {
     selectedScope: ContextScope;
     /** Якорный файл для library-поиска, если тема не привязалась к заметке. */
     anchorFile?: TFile | null;
+    /** A deliberate search in exactly one outline and its PDF translation. */
+    bookScope?: { outlinePath: string; bookName: string };
 
     /**
      * [G2] Force global для library stage (всегда global по library notes).
@@ -377,7 +379,7 @@ export class ContextAssembler {
             });
 
             // ── 1. Pre-stages: selection / page / note (через ContextRouter) ──────
-            await this.runPreStages(state, opts, seen, parts, textParts, sources, labels);
+            if (!state.bookScope) await this.runPreStages(state, opts, seen, parts, textParts, sources, labels);
             checkSearchSignal(state.signal);
             if (parts.length > 0) coverage = 'grounded';
             DebugLogger.ctx.debug('pre-stage done', {
@@ -410,7 +412,7 @@ export class ContextAssembler {
             }
 
             // ── 3. Mentions ────────────────────────────────────────────────────────
-            if (wantRetrieval) {
+            if (wantRetrieval && !state.bookScope) {
                 await this.runMentionsStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
                 checkSearchSignal(state.signal);
                 if (parts.some(p => p.kind === 'mentions')) coverage = 'grounded';
@@ -434,7 +436,7 @@ export class ContextAssembler {
             // [FIX] Не запускать RAG если library или mentions уже дали контент.
             const hasLibraryContent = parts.some(p => p.kind === 'library');
             const hasMentionsContent = parts.some(p => p.kind === 'mentions');
-            const ragWillRun = ragAsked && wantRetrieval && haveSoFar < threshold
+            const ragWillRun = !state.bookScope && ragAsked && wantRetrieval && haveSoFar < threshold
                 && !hasLibraryContent && !hasMentionsContent;
             DebugLogger.ctx.debug('rag decision', {
                 ragAsked,                                  // [PHASE 2-А] явный спрос?
@@ -573,7 +575,10 @@ export class ContextAssembler {
     ): Promise<{ cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean; searchIncomplete?: LibraryBundle['searchIncomplete'] }> {
         try {
             const lr: Retriever & ChapterReader = this.plugin.libraryRetriever;  // [Э3.3 / 3.x] сегрегация + R-3 (без as any)
-            if (!lr?.available?.()) return { cursor: undefined, firstHit: undefined };
+            if (!lr?.gather || (!state.bookScope && !lr.available?.())) {
+                return { cursor: undefined, firstHit: undefined, searchIncomplete: state.bookScope
+                    ? { reason: 'book-unavailable', total: 1, remaining: 1 } : undefined };
+            }
 
             // [B2/a2] Continuation/within-cursor больше НЕ обрабатываются здесь —
             // канонический путь короткого замыкания живёт в ChatView.sendMessage.
@@ -599,13 +604,15 @@ export class ContextAssembler {
                 signal: state.signal,
                 cancellationKey: state.libraryCancellationKey,
                 maxHits: opts.libraryMaxHits ?? this.DEFAULT_LIB_HITS,
-                anchorFile: state.anchorFile ?? state.activeFile ?? null,
+                anchorFile: state.bookScope ? null : (state.anchorFile ?? state.activeFile ?? null),
+                bookSearch: !!state.bookScope,
+                forceBook: state.bookScope?.outlinePath,
                 extraTerms: state.libraryExtraTerms,
                 // [A3 FIX] Пробрасываем forceSearchTerms — для `тема: X` это
                 // полный текст topic + individual tokens, минуя classification.
                 forceSearchTerms: state.libraryForceSearchTerms,
                 deepMode,
-                forceLibraryMode: state.forceLibraryMode === true,
+                forceLibraryMode: !state.bookScope && state.forceLibraryMode === true,
                 forceBodySearch: state.forceBodySearch === true,
                 // [Phase 4.7 / B-SEC FIX] Propagate enableSecondaryWordSearch
                 // setting so deepExtractPage can skip findBestPagesForTerms
@@ -627,7 +634,10 @@ export class ContextAssembler {
                 },
             });
             checkSearchSignal(state.signal);
-            if (!libBundle || libBundle.source === 'none') return { cursor: undefined, firstHit: undefined, searchIncomplete: libBundle?.searchIncomplete };
+            if (!libBundle || libBundle.source === 'none') return {
+                cursor: libBundle?.cursor?.shelfOnly ? libBundle.cursor : undefined,
+                firstHit: undefined, searchIncomplete: libBundle?.searchIncomplete,
+            };
 
             // [PHASE-2-CHAPTER-MAP] Fire background keyword extraction.
             // Runs while LLM processes the first response. By the time user
@@ -703,7 +713,8 @@ export class ContextAssembler {
                 throw e;
             }
             console.warn('[ContextAssembler] library stage failed:', e);
-            return { cursor: undefined, firstHit: undefined, searchPath: undefined, additionalNotFound: false };
+            return { cursor: undefined, firstHit: undefined, searchPath: undefined, additionalNotFound: false,
+                searchIncomplete: state.bookScope ? { reason: 'book-unavailable', total: 1, remaining: 1 } : undefined };
         }
     }
 
