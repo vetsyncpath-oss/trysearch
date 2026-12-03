@@ -318,8 +318,23 @@ export function isShelfAlternative(q: RetrievalQuality | undefined, requirements
         : q.matched.length >= Math.ceil(required.length / 2);
 }
 
+/** Within one book, preserve relevance tiers and then use chapter concentration. */
+export function compareBookShelfEntries(a: ShelfEntry, b: ShelfEntry): number {
+    const tier = (e: ShelfEntry): number => {
+        const q = e.retrievalQuality;
+        if (q?.reason === 'species-conflict' || q?.reason === 'opposite-direction' || q?.status === 'incidental') return 0;
+        if (e.needsSourceCheck) return 1;
+        return q?.status === 'direct' ? 4 : q?.status === 'partial' ? 3 : 2;
+    };
+    const rank = (e: ShelfEntry): number => {
+        const value = e.chapterScore ?? e.cdScore ?? e.bodyRawScore ?? e.score;
+        return Number.isFinite(value) ? value : 0;
+    };
+    return tier(b) - tier(a) || rank(b) - rank(a);
+}
+
 /** Keep supported sources first; use real weaker candidates to fill up to five. */
-export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], capacity = 24): ShelfEntry[] {
+export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly SearchRequirement[], capacity = 24, bookSearch = false): ShelfEntry[] {
     const byKey = new Map<string, ShelfEntry>();
     const evidenceTier = (e: ShelfEntry): number => {
         if (!e.needsSourceCheck && e.retrievalQuality?.status === 'direct') return 5;
@@ -333,9 +348,19 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         const key = resultKey(e.outlinePath, e.heading, e.headingRaw);
         const old = byKey.get(key);
         if (!old || evidenceTier(e) > evidenceTier(old)
-            || (evidenceTier(e) === evidenceTier(old) && compareEvidencePriority(e, old) < 0)) byKey.set(key, e);
+            || (evidenceTier(e) === evidenceTier(old) && (bookSearch
+                ? compareBookShelfEntries(e, old) < 0 : compareEvidencePriority(e, old) < 0))) byKey.set(key, e);
     }
     const distinct = [...byKey.values()];
+    if (bookSearch) {
+        for (const e of distinct) {
+            const supported = !e.needsSourceCheck && (e.retrievalQuality?.status === 'direct'
+                || isShelfAlternative(e.retrievalQuality, requirements));
+            e.isWeakAlternative = !supported;
+            if (e.retrievalQuality?.status !== 'direct') e.isTopMatch = false;
+        }
+        return distinct.sort(compareBookShelfEntries).slice(0, capacity);
+    }
     const direct = distinct.filter(e => !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
         .sort((a, b) => compareEvidencePriority(a, b) || b.score - a.score);
     const partial = distinct.filter(e => !e.needsSourceCheck && isShelfAlternative(e.retrievalQuality, requirements))
