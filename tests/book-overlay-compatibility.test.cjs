@@ -24,3 +24,13 @@ test('the selected-book shelf preserves all chapters and ranks direct evidence f
     assert.equal(shelf[0].heading, 'Chapter 29');
     assert.equal(shelf.at(-1).heading, 'Chapter 0');
 });
+
+test('selected-book proximity uses only evidence pages supplied with the hit', () => {
+    const { deliveredProximityContext } = load('library/RetrievalQuality');
+    const hit = {
+        filePath: 'Library/book.md', heading: 'Section', pdfName: 'book.pdf', pdfPage: 10, text: 'Anchor',
+        proximityContext: { pages: [{ page: 11, text: 'Evidence' }] },
+    };
+    assert.deepEqual(deliveredProximityContext(hit), { pages: [{ page: 10, text: 'Anchor' }] });
+    assert.equal(deliveredProximityContext(hit, [hit, { ...hit, pdfPage: 11, text: 'Evidence' }]).pages[0].page, 11);
+});

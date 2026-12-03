@@ -6,7 +6,7 @@ import { foldYo, searchAliasCount, searchTermKey, stripPdfWikilinks } from '../T
 import { buildSearchPlan, planMatchesConcepts } from './LibrarySearchPlanner';
 import type { Concept } from '../concepts/ConceptBuilder';
 import type { QueryState } from './LibraryQueryState';
-import type { LibraryBundle } from './LibraryRetrieverTypes';
+import type { LibraryBundle, LibraryHit } from './LibraryRetrieverTypes';
 import { LIBRARY_CURSOR_VERSION } from './LibraryRetrieverTypes';
 import type { ShelfEntry } from './LibraryRetrieverTypes';
 import { resultKey } from './ResultIdentity';
@@ -261,6 +261,21 @@ export function assessRetrieval(
         if (q.status === 'direct' && !q.aspectMissing?.length && (q.proximity?.level ?? 0) >= proximity.level) return q;
     }
     return best;
+}
+
+/** Only use chapter proof for a delivered hit when its actual source pages are
+ * also present in the delivered bundle. A retained ranking snippet on another
+ * page cannot silently certify unrelated page text or its citation. */
+export function deliveredProximityContext(hit: LibraryHit, hits: readonly LibraryHit[] = [hit]): ProximityContext | undefined {
+    const fallback = hit.pdfPage && hit.text ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined;
+    const context = normalizeProximityContext(hit.proximityContext);
+    if (!context?.pages.length) return fallback;
+    const pages = hits.filter(other => other.filePath === hit.filePath && other.heading === hit.heading
+        && other.pdfName === hit.pdfName && !!other.pdfPage && !!other.text)
+        .flatMap(other => normalizeProximityContext({ pages: [{ page: other.pdfPage!, text: other.text }] })?.pages ?? []);
+    const supplied = context.pages.every(proof => !!proof.text.trim()
+        && pages.some(page => page.page === proof.page && page.text.includes(proof.text)));
+    return supplied ? context : fallback;
 }
 
 export function shelfProximityContext(entry: ShelfEntry): ProximityContext | undefined {
