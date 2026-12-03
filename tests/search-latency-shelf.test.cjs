@@ -7,14 +7,14 @@ const concepts=[c('рвота',['vomiting','рвота']),c('хроническ�
 const req=q.searchRequirements(concepts);
 const entry=(heading,path=heading)=>({outlinePath:path,bookName:path,heading,score:10,
  retrievalQuality:q.assessRetrieval(heading,'',req)});
-const hit={filePath:'primary',noteName:'book',heading:'Chronic vomiting',text:'Investigation',pdfName:'book.pdf',pdfPage:1,source:'pdf'};
+const hit={filePath:'primary',noteName:'book',heading:'Chronic vomiting',text:'Investigation of chronic vomiting',pdfName:'book.pdf',pdfPage:1,source:'pdf'};
 test('source scope reads metadata only, includes library/linked/tagged sources, and orders domains first',()=>{
  const {librarySourceFiles}=load('library/LibrarySearchScope');
- const paths=['Notes/random.md','Library/general.md','Elsewhere/tagged.md','Elsewhere/linked.md','Library/Templates/no.md','Library/a.translations.md'];
+ const paths=['Notes/random.md','Library/general.md','Elsewhere/tagged.md','Elsewhere/linked.md','Articles/consensus.md','Library/Templates/no.md','Library/a.translations.md'];
  const files=paths.map(p=>new TFile(p));let reads=0;
- const host={app:{vault:{getMarkdownFiles:()=>files,cachedRead:()=>{reads++;throw Error('unexpected IO');}},metadataCache:{getFileCache:f=>({links:f.path.includes('linked')?[{link:'book.pdf#page=9'}]:[]})}},
+ const host={app:{vault:{getMarkdownFiles:()=>files,cachedRead:()=>{reads++;throw Error('unexpected IO');}},metadataCache:{getFileCache:f=>({links:f.path.includes('linked')?[{link:'book.pdf#page=9'}]:[],frontmatter:f.path==='Articles/consensus.md'?{type:'article'}:undefined})}},
   readTagsByPath:p=>p.includes('tagged')?['данные_книги','гастроэнтерология']:[],aliasState:{domainRegistry:new Map([['gastro',{tags:['гастроэнтерология']}]])}};
- assert.deepEqual(librarySourceFiles(host,['gastro']).map(f=>f.path),['Elsewhere/tagged.md','Library/general.md','Elsewhere/linked.md']);assert.equal(reads,0);
+ assert.deepEqual(librarySourceFiles(host,['gastro']).map(f=>f.path),['Elsewhere/tagged.md','Library/general.md','Elsewhere/linked.md','Articles/consensus.md']);assert.equal(reads,0);
 });
 test('shelf retains more than five ranked partial sources without weakening the primary answer',()=>{
  const b={note:null,hits:[{...hit}],source:'library',alternatives:[]};
@@ -27,7 +27,7 @@ test('shelf retains more than five ranked partial sources without weakening the 
  q.completeSearchBundle(b,concepts,{shelfCandidates:candidates});assert.equal(b.cursor.shelf.length,8);
 });
 test('explicit shelf navigation can open a partial source; automatic answer validation cannot',()=>{
- const make=()=>({note:null,hits:[{...hit,heading:'Vomiting'}],source:'library',cursor:{searchRequirements:req,shelf:[entry('Vomiting','primary')],currentIndex:0}});
+ const make=()=>({note:null,hits:[{...hit,heading:'Vomiting',text:'Vomiting investigated.'}],source:'library',cursor:{searchRequirements:req,shelf:[entry('Vomiting','primary')],currentIndex:0}});
  assert.equal(q.validateSearchBundle(make(),[],{}).hits.length,0);
  const opened=q.validateSearchBundle(make(),[],{},{allowPartialHit:true});
  assert.equal(opened.hits.length,1);assert.equal(opened.hits[0].retrievalQuality.status,'partial');

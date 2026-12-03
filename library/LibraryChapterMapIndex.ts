@@ -14,8 +14,8 @@
 
 import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { wbContainsStem, extractPseudoHeadingTopics, yieldToEventLoop, mapStemContains, buildStemSet } from '../TextUtils';
-import { STRUCTURAL_TERMS, FALLBACK_MEDICAL_TRANSLATIONS } from './LibraryAliasDictionary';
+import { yieldToEventLoop } from '../TextUtils';
+import { extractChapterMapPage } from './ChapterMapExtraction';
 import type { LibraryCursor, OutlineMatch, ChapterMapEntry } from './LibraryRetrieverTypes';
 import { resolveOutlineChapterForPdfPage as resolveOutlineChapterForPdfPageHelper, bodyMatchHeading, extractSectionFromOutline, buildHeadingChain, findParentSectionRange as findParentSectionRangeHelper, extractHeadingsWithPages, resolveConcentrationChapterForPdfPage, type ConcentrationOutlineMatch } from './LibraryOutlineIndex';
 import type { LibraryRetriever } from './LibraryRetriever';
@@ -37,58 +37,7 @@ export class LibraryChapterMapIndex {
      * из buildChapterMapInBackground.
      */
     public extractPageKeywords(pageText: string): { keywords: string[]; topics: string[] } {
-        if (!pageText || !pageText.trim()) return { keywords: [], topics: [] };
-
-        const text = pageText.toLowerCase();
-        const found = new Set<string>();
-
-        // [Ф1b / П2] Стем-основы страницы — ЛЕНИВО и один раз: строятся при
-        // первом терме >4 симв., не сматчившемся быстрой веткой. Индексационный
-        // путь (построение карты, одна страница ~400 слов), не поиск — стем
-        // на лету здесь дёшев (решение Р1-2 запрещает его только в К1/К2).
-        let pageStems: ReadonlySet<string> | null = null;
-        const getPageStems = (): ReadonlySet<string> => {
-            if (!pageStems) pageStems = buildStemSet(pageText);
-            return pageStems;
-        };
-
-        // 1. Структурные ключевые слова — каждый термин словаря.
-        for (const term of STRUCTURAL_TERMS) {
-            const variants: string[] = [term];
-            // Английские алиасы термина — из aliasCache
-            // (medical-translations.json, ленивая загрузка; консолидированные
-            // записи QUERY_BILINGUAL_ALIASES + SUBSUBJECT_TERMS +
-            // ANATOMY_INDICATORS); fallback FALLBACK_MEDICAL_TRANSLATIONS —
-            // на случай, когда кеш ещё не инициализирован (очень ранний старт).
-            const enAliases = this.host.aliasState.aliasCache.get(term)
-                ?? (FALLBACK_MEDICAL_TRANSLATIONS as any)?.[term];
-            if (Array.isArray(enAliases)) variants.push(...enAliases);
-
-            let matched = false;
-            for (const v of variants) {
-                if (v.length <= 4) {
-                    // Короткие термины (УЗИ, ИГХ, ПЦР) — подстрочный поиск
-                    // (includes), без границ слова.
-                    if (text.includes(v.toLowerCase())) { matched = true; break; }
-                } else {
-                    // [Ф1b / П2] минимальные словоформы: легаси-матч +
-                    // стем-набор страницы против основы иглы.
-                    if (wbContainsStem(text, v) || mapStemContains(text, v, getPageStems())) { matched = true; break; }
-                }
-            }
-            if (matched) found.add(term);
-        }
-
-        // 2. «Темы» — строки, похожие на заголовки в сыром тексте:
-        //    каноническая эвристика — TextUtils.extractPseudoHeadingTopics
-        //    (единый источник для ленивой карты и eager-кеша BodySearchCache
-        //    v5 topicPages — пилюли и map-rescue видят идентичные строки).
-        const topics = extractPseudoHeadingTopics(pageText);
-
-        return {
-            keywords: [...found],
-            topics,
-        };
+        return extractChapterMapPage(pageText, this.host.aliasState.aliasCache);
     }
 
 
@@ -107,7 +56,19 @@ export class LibraryChapterMapIndex {
         // ДОСТРОИТ карту (добавит keywords по STRUCTURAL_TERMS через
         // aliasCache) и атомарно перезапишет в finally — все 4 call-сайта
         // фасада получают поведение автоматически.
-        await this.fillChapterMapFromEagerCache(cursor);
+        const eagerComplete = await this.fillChapterMapFromEagerCache(cursor, cacheGeneration);
+        if (eagerComplete) {
+            if (cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
+                for (const cb of this.host.chapterMapReadyCallbacks) {
+                    try { cb(cursor); } catch (e) {
+                        DebugLogger.lib?.warn?.('onChapterMapReady callback failed', {
+                            error: e instanceof Error ? e.message : String(e),
+                        });
+                    }
+                }
+            }
+            return;
+        }
         // Результат копим в ЛОКАЛЬНУЮ переменную и присваиваем в общий
         // cursor.chapterMap ОДИН раз в finally: параллельные читатели
         // (рендер футера, re-check) не видят промежуточных состояний.
@@ -137,13 +98,23 @@ export class LibraryChapterMapIndex {
             const cacheKey = this.host.inChapter.chapterCacheKey(cursor);
             const cached = this.host._cachedChapterText.get(cacheKey);
             if (cached) {
-                textMap = cached;
-                debug?.info?.('buildChapterMap: cache hit', { pagesCount: textMap.size });
+                textMap = new Map(cached);
+                const missingPages = cursor.availablePages.filter(page => !textMap.has(page));
+                debug?.info?.('buildChapterMap: cache hit', { pagesCount: textMap.size, missingPages: missingPages.length });
+                if (missingPages.length > 0) {
+                    const fetched = await this.host.pdfHelper.getTranslationForPages(
+                        transFile, missingPages, pdfFile, this.host.headingForExtraction(cursor.heading),
+                    );
+                    if (cacheGeneration !== this.host.chapterCacheGeneration) return;
+                    for (const [page, text] of fetched) textMap.set(page, text);
+                    this.host.inChapter.populateChapterCache(cursor, fetched, cacheGeneration);
+                }
             } else {
                 textMap = await this.host.pdfHelper.getTranslationForPages(
                     transFile, cursor.availablePages, pdfFile,
                     this.host.headingForExtraction(cursor.heading),
                 );
+                if (cacheGeneration !== this.host.chapterCacheGeneration) return;
                 this.host.inChapter.populateChapterCache(cursor, textMap, cacheGeneration);
             }
 
@@ -183,12 +154,13 @@ export class LibraryChapterMapIndex {
             // затирает мгновенное заполнение из eager-кеша — пилюли остаются;
             // спиннер-семантика сохранена: chapterMap проставляется всегда,
             // когда его ещё нет (undefined).
-            if (cursor && (result.length > 0 || cursor.chapterMap === undefined || cursor.chapterMap === null)) {
+            if (cacheGeneration === this.host.chapterCacheGeneration
+                && cursor && (result.length > 0 || cursor.chapterMap === undefined || cursor.chapterMap === null)) {
                 cursor.chapterMap = result;
             }
             // Оповещение подписчиков: они проверяют идентичность курсора,
             // устаревшие события (от старых курсоров) игнорируются.
-            if (cursor && this.host.chapterMapReadyCallbacks.size > 0) {
+            if (cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
                 for (const cb of this.host.chapterMapReadyCallbacks) {
                     try { cb(cursor); } catch (e) {
                         DebugLogger.lib?.warn?.('onChapterMapReady callback failed', {
@@ -219,45 +191,58 @@ export class LibraryChapterMapIndex {
      * отсутствии кеша/записи/topicPages (v4-кеш) — просто возвращает управление,
      * спиннер работает как прежде. Non-fatal: любая ошибка глушится.
      */
-    public async fillChapterMapFromEagerCache(cursor: LibraryCursor): Promise<void> {
+    public async fillChapterMapFromEagerCache(cursor: LibraryCursor, expectedGeneration = this.host.chapterCacheGeneration): Promise<boolean> {
         try {
-            if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) return;
-            if (cursor.chapterMap) return; // уже заполнена (мгновенно ранее/фон)
+            if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) return false;
+            if (cursor.chapterMap) return false; // already populated by another route
             const bodySearchCache = (this.host.plugin as any)?.bodySearchCache;
-            if (!bodySearchCache || typeof bodySearchCache.get !== 'function') return;
+            if (!bodySearchCache || (typeof bodySearchCache.get !== 'function'
+                && typeof bodySearchCache.getChapterMapEntry !== 'function')) return false;
 
-            // translations-файл курсора: прямой путь (deep кладёт
-            // best.filePath — у translations-кандидатов это он) либо
-            // pdf-викилинк + reverse-lookup кеша (outline-заметки).
+            // Prefer the exact translation file or exact PDF path. Basename lookup
+            // remains a compatibility fallback for legacy cursors without pdfPath.
             let transPath: string | null = null;
             if (cursor.outlinePath?.endsWith('.translations.md')) {
                 transPath = cursor.outlinePath;
-            } else if (cursor.pdfLinktext) {
+            } else if (cursor.pdfPath && typeof bodySearchCache.findTransPathByExactPdfPath === 'function') {
+                transPath = await bodySearchCache.findTransPathByExactPdfPath(cursor.pdfPath);
+            }
+            if (!transPath && cursor.pdfPath && typeof bodySearchCache.getTransPathForPdf === 'function') {
+                transPath = await bodySearchCache.getTransPathForPdf(cursor.pdfPath);
+            }
+            if (!transPath && !cursor.pdfPath && cursor.pdfLinktext) {
                 transPath = await bodySearchCache.findTransPathByPdfName(cursor.pdfLinktext);
             }
-            if (!transPath) return;
+            if (!transPath) return false;
 
-            const entry = await bodySearchCache.get(transPath);
-            if (!entry?.topicPages || typeof entry.topicPages.get !== 'function') return;
+            if (expectedGeneration !== this.host.chapterCacheGeneration) return false;
+            const getEntry = bodySearchCache.getChapterMapEntry?.bind(bodySearchCache) ?? bodySearchCache.get.bind(bodySearchCache);
+            const entry = await getEntry(transPath);
+            if (expectedGeneration !== this.host.chapterCacheGeneration) return false;
+            // v10 entries are upgraded per-file by getChapterMapEntry; if that
+            // cannot complete, keep the legacy rendered-text fallback.
+            if (!entry?.topicKeywords || typeof entry.topicKeywords.get !== 'function') return false;
 
             const result: ChapterMapEntry[] = [];
             for (const page of cursor.availablePages) {
-                const lines = entry.topicPages.get(String(page));
-                if (Array.isArray(lines) && lines.length > 0) {
-                    result.push({ page, keywords: [], topics: lines });
-                }
+                const key = String(page);
+                const topics = entry.topicPages?.get(key) ?? [];
+                const keywords = entry.topicKeywords.get(key) ?? [];
+                if (topics.length > 0 || keywords.length > 0) result.push({ page, keywords, topics });
             }
-            if (result.length > 0) {
-                cursor.chapterMap = result; // единственная мутация
-                DebugLogger.lib?.info?.('chapterMap: мгновенное заполнение из eager-кеша', {
-                    pagesMapped: result.length,
-                    topicsTotal: result.reduce((n, e) => n + e.topics.length, 0),
-                });
-            }
+            if (expectedGeneration !== this.host.chapterCacheGeneration) return false;
+            cursor.chapterMap = result;
+            DebugLogger.lib?.info?.('chapterMap: filled from eager cache', {
+                pagesMapped: result.length,
+                keywordsTotal: result.reduce((n, e) => n + e.keywords.length, 0),
+                topicsTotal: result.reduce((n, e) => n + e.topics.length, 0),
+            });
+            return true;
         } catch (e) {
             DebugLogger.lib?.warn?.('fillChapterMapFromEagerCache: failed (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
+            return false;
         }
     }
 

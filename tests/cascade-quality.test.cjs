@@ -19,21 +19,22 @@ test('generic modifiers survive concept parsing and a full phrase outranks an in
  const r=q.searchRequirements(concepts,{roleTelemetry:{tokens:[{token:'хроническая',role:'modifier-adj',covered:false}]}});
  assert.deepEqual(r.map(x=>x.source),['рвота','хроническая']);
  assert.equal(q.assessRetrieval('Vomiting','Acute vomiting',r).status,'partial');
- assert.equal(q.assessRetrieval('Chronic vomiting','Diagnosis',r).status,'direct');
- assert.ok(q.qualityRank(q.assessRetrieval('Chronic vomiting','',r))>q.qualityRank(q.assessRetrieval('Circovirus. Canine vomiting','chronic vomiting',r)));
+ assert.equal(q.assessRetrieval('Chronic vomiting','Diagnosis',r).status,'partial');
+ assert.ok(q.qualityRank(q.assessRetrieval('Chronic vomiting','chronic vomiting',r))>q.qualityRank(q.assessRetrieval('Circovirus. Canine vomiting','chronic vomiting',r)));
 });
 test('unnamed acronym alias cannot turn liver failure into renal failure',()=>{
  const renal=c('острая почечная недостаточность',['acute renal failure','опн']);
  const e=load('library/SearchEvidence').inspectSearchEvidence([{field:'heading',topic:true,text:'Печёночная недостаточность (АИ-ОПН)'}],[renal]);
  assert.equal(e.queryEvidence,'abbreviation');
  assert.notEqual(q.assessRetrieval('Печёночная недостаточность (АИ-ОПН)','',q.searchRequirements([renal])).status,'direct');
- assert.equal(q.assessRetrieval('Повышение ГГТ','',q.searchRequirements([c('ГГТ',['ггт','gamma-glutamyl transferase'])])).status,'direct');
+ assert.equal(q.assessRetrieval('Повышение ГГТ','ГГТ повышена',q.searchRequirements([c('ГГТ',['ггт','gamma-glutamyl transferase'])])).status,'direct');
 });
 test('urinary retention in a drug contraindication does not prove a clinical topic',()=>{
  const r=q.searchRequirements([c('острая задержка мочи',['urinary retention','острая задержка мочи'])]);
  assert.equal(q.assessRetrieval('Trazodone','Contraindications: glaucoma, history of urinary retention.',r).status,'incidental');
  assert.equal(q.assessRetrieval('Urinary retention','Clinical signs and investigation',r).status,'partial');
- assert.equal(q.assessRetrieval('Acute urinary retention','Clinical signs and investigation',r).status,'direct');
+ assert.equal(q.assessRetrieval('Acute urinary retention','Clinical signs and investigation',r).status,'partial');
+ assert.equal(q.assessRetrieval('Acute urinary retention','Urinary retention: clinical signs and investigation',r).status,'direct');
 });
 test('opposite direction and explicit wrong species fail the same output gate',()=>{
  const r=q.searchRequirements([c('ГГТ',['ggt']),c('кошка',['cat','кошка'],'species',false)]);
@@ -50,7 +51,7 @@ test('fallback cannot mutate primary output and cannot displace a precise first 
  const candidate={queryEvidence:'related',matchKind:'heading',heading:'Exploratory laparotomy',filePath:'surgery',score:100};
  await p.filterAndFallbackCandidates([candidate],[c('laparotomy',['laparotomy'])],{},primary,[],qs);
  assert.equal(primary.hits.length,0);assert.equal(primary.cursor,undefined);assert.equal(qs.supplementalBundle.hits.length,1);
- primary.hits.push(hit('Exploratory laparotomy','Diagnostic surgery','surgery'));
+ primary.hits.push(hit('Exploratory laparotomy','Diagnostic laparotomy','surgery'));
  q.completeSearchBundle(primary,[c('laparotomy',['laparotomy'])],qs);
  assert.equal(primary.hits[0].heading,'Exploratory laparotomy');
  assert.ok(primary.cursor.shelf.some(e=>e.heading==='Exploratory laparotomy'));
@@ -59,7 +60,7 @@ test('normalization cannot manufacture five supported alternatives; duplicates c
  const {supportedResultCount}=load('library/SearchEvidence');
  const bad={queryEvidence:'topic',score:100,retrievalQuality:q.assessRetrieval('Aortic rupture','',req)};
  assert.equal(supportedResultCount(Array.from({length:10},()=>({...bad}))),0);
- const good={...bad,heading:'Urinary bladder rupture',filePath:'book',retrievalQuality:q.assessRetrieval('Urinary bladder rupture','',req)};
+ const good={...bad,heading:'Urinary bladder rupture',filePath:'book',retrievalQuality:q.assessRetrieval('Urinary bladder rupture','Urinary bladder rupture',req)};
  assert.equal(supportedResultCount([good,{...good}]),1);
 });
 test('consumed phrase tokens and union across hits cannot suppress rescue',()=>{
@@ -82,7 +83,7 @@ test('rescue runs on an empty verified result and sends accepted phrases to retr
  const qs={se:{rescueEnabled:true,extendedPassMinCandidates:5},resolvedConcepts:concepts,roleTelemetry:{tokens:[{token:'носоглоточный',role:'modifier-adj',covered:false},{token:'зонд',role:'head',covered:true}],anchor:{}}};
  const rescue=new LibraryRescueStage({plugin:{},recordRescueOutcome(){}},{llmCall:async()=>JSON.stringify({queries:['nasopharyngeal tube'],aliases:[{source:'носоглоточный',terms:['nasopharyngeal']}]})});
  let options;
- const result=await rescue.maybeRescue('носоглоточный зонд',{},qs,bundle([]),async opts=>{options=opts;return q.completeSearchBundle(bundle([hit('Nasopharyngeal tube','Placement')]),concepts,{...qs,rescueAliases:opts.rescueAliases});});
+ const result=await rescue.maybeRescue('носоглоточный зонд',{},qs,bundle([]),async opts=>{options=opts;return q.completeSearchBundle(bundle([hit('Nasopharyngeal tube','Nasopharyngeal tube placement')]),concepts,{...qs,rescueAliases:opts.rescueAliases});});
  assert.deepEqual(options.forceSearchTerms,['nasopharyngeal tube']);assert.equal(options.rescueRound,true);assert.equal(result.hits.length,1);
  assert.equal(concepts.length,1);assert.deepEqual(concepts[0].terms,['tube','зонд']);
 });
@@ -93,7 +94,7 @@ test('switch validation keeps the original requirement contract',()=>{
 test('rejected deep winner is refilled from a verified shelf chapter',async()=>{
  const C=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['finalizeQueryQuality'],{DebugLogger});
  const p=new C();let opened=0;
- p.cursorNav={gatherSwitchToShelfIndex:async(cursor,index)=>{opened++;assert.equal(cursor.shelf[index].heading,'Urinary bladder rupture');return bundle([hit('Urinary bladder rupture','Diagnosis')]);}};
+ p.cursorNav={gatherSwitchToShelfIndex:async(cursor,index)=>{opened++;assert.equal(cursor.shelf[index].heading,'Urinary bladder rupture');return bundle([hit('Urinary bladder rupture','Urinary bladder rupture diagnosis')]);}};
  const b=bundle([hit('Aortic rupture','Arterial injury')]);
  b.cursor={shelf:[{outlinePath:'bad',heading:'Aortic rupture'},{outlinePath:'good',heading:'Urinary bladder rupture'}],currentIndex:0};
  const result=await p.finalizeQueryQuality(b,{resolvedConcepts:bladder});
@@ -101,8 +102,8 @@ test('rejected deep winner is refilled from a verified shelf chapter',async()=>{
 });
 test('supplementation respects requested hit count while keeping switchable alternatives',()=>{
  const concepts=[c('laparotomy',['laparotomy'])];
- const main=bundle([hit('Laparotomy','Diagnostic surgery','a')]);
- const extra=bundle([hit('Laparotomy','Diagnostic surgery','b')]);
+ const main=bundle([hit('Laparotomy','Diagnostic laparotomy','a')]);
+ const extra=bundle([hit('Laparotomy','Diagnostic laparotomy','b')]);
  q.completeSearchBundle(extra,concepts,{});
  q.completeSearchBundle(main,concepts,{supplementalBundle:extra,maxDeliveredHits:1});
  assert.equal(main.hits.length,1);assert.equal(main.hits[0].filePath,'a');

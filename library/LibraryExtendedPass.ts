@@ -1,5 +1,6 @@
 import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
+import { CANDIDATE_PAGE_READ_LIMIT, verifyCandidatePages } from './CandidatePageProof';
 import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
 import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
@@ -31,7 +32,7 @@ import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
 import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
 import { TraceCollector } from './SearchTrace';
-import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdfWikilink, stripPdfWikilinks, normalizePdfPath, MIN_TERM_LEN, yieldToEventLoop, buildTopicsPassKeys, matchTopicLineForPass, topicsPassKeyAllowed, topicsPassCoversMain, topicsPassDfRatio, TOPICS_PASS_DF_MAX_RATIO, type TopicsPassKeyType, type TopicsPassKeyFrequency } from '../TextUtils';
+import { wbContainsStem, wbContainsStemLoose, cleanHeadingForScoring, extractPdfWikilink, stripPdfWikilinks, normalizePdfPath, MIN_TERM_LEN, yieldToEventLoop, buildMapRescueQueryPack, buildTopicsPassKeys, mapStemContains, matchTopicLineForPass, topicsPassKeyAllowed, topicsPassCoversMain, topicsPassDfRatio, TOPICS_PASS_DF_MAX_RATIO, type TopicsPassKeyType, type TopicsPassKeyFrequency } from '../TextUtils';
 import { TranslationIndex, BodyConfirmer } from './BodySearch';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { matchBookTags, getEffectiveDomainTags, resolveThematicBoostConfig, computeThematicBoostByKind } from './LibraryThematicTags';
@@ -1247,7 +1248,7 @@ export class LibraryExtendedPass {
             && concepts.length >= 1
             && qs.se.topicsPass !== false && (qs as any).topicsPassTried !== true) {
             (qs as any).topicsPassTried = true; // анти-двойной-запуск (как extendedPassTried)
-            const foundTopics = await awaitSearch(qs.execution, () => this.executeTopicsPass(concepts, qs));
+            const foundTopics = await awaitSearch(qs.execution, () => this.executeTopicsPass(concepts, qs, opts.forceBook));
             const topicCandidates = opts.forceBook ? foundTopics?.filter(c => c.filePath === opts.forceBook) : foundTopics;
             qs.trace?.pass('topicsPass');
             qs.trace?.funnel({ topicsPassCandidates: topicCandidates?.length ?? 0 });
@@ -1257,17 +1258,12 @@ export class LibraryExtendedPass {
             const topicsMinHits = qs.se.unifiedExtendedPass === true
                 ? Math.max(1, Math.round(qs.se.extendedPassMinCandidates))
                 : 1;
-            // [FIX v3.2 / RARE-SUBJECT] Main-coverage гейт: subsubject-главы
-            // (key-3: «Дозировка»/«Терапия»-секции чужих препаратов) не могут
-            // закрывать запрос при живом main-субъекте — иначе «ронколейкин
-            // дозировка» получал полку формуляра по подзаголовку, а глубокие
-            // уровни (explosion/domain/body по надёжному main) не запускались
-            // вовсе («поиск быстро сдаётся»). Победа требует: main-концептов
-            // нет (катаген-класс) ИЛИ ≥1 кандидат keyType ≤ 2 (глава покрывает
-            // main: фраза/конъюнкция/main-терм). Иначе — мердж, цепочка
-            // продолжается (v2-семантика глубины сохранена).
-            if (topicCandidates && topicCandidates.length >= topicsMinHits) {
-                if (topicsPassCoversMain(concepts as any, topicCandidates)) {
+            // Only spend extra page reads when the bounded proof pass can
+            // reach the threshold required to stop the cascade.
+            if (topicCandidates && topicCandidates.length >= topicsMinHits && topicsMinHits <= CANDIDATE_PAGE_READ_LIMIT) {
+                await verifyCandidatePages(this.host, topicCandidates, concepts, qs);
+                const verified = topicCandidates.filter(candidate => candidate.retrievalQuality?.status === 'direct');
+                if (supportedResultCount(verified) >= topicsMinHits && topicsPassCoversMain(concepts, verified)) {
                     qs.trace?.pass('topicsPassWon');
                     finalizeShelfScores(topicCandidates, 'explosion', { stashRawScore: true });
                     debug?.info?.('[W3/B2] topics-pass: кандидатов достаточно (explosion пропущен)', {
@@ -1277,8 +1273,8 @@ export class LibraryExtendedPass {
                     return { extendedCandidates: topicCandidates, bodyBundle: null };
                 }
                 qs.trace?.funnel({ topicsPassMainGate: 1 });
-                debug?.info?.('[W3/B2] topics-pass: порог достигнут, но main-субъект не покрыт (все хиты key-3 subsubject) — цепочка продолжается на глубокие уровни (explosion/domain/body)', {
-                    reason, count: topicCandidates.length, minHits: topicsMinHits,
+                debug?.info?.('[W3/B2] topics-pass: подтверждённых источников недостаточно — поиск продолжается', {
+                    reason, count: topicCandidates.length, verified: verified.length, minHits: topicsMinHits,
                     mains: concepts.filter(c => c.isMain === true).map(c => c.source?.slice(0, 40)),
                     top: topicCandidates.slice(0, 3).map(c => c.heading.slice(0, 50)),
                 });
@@ -1297,13 +1293,8 @@ export class LibraryExtendedPass {
                 finalizeShelfScores(topicsMerge, 'explosion', { stashRawScore: true });
             }
             if (topicsMerge.length > 0) {
-                debug?.info?.('[W3/B2] topics-pass: кандидатов мало — цепочка продолжается (explosion/body)', {
+                debug?.info?.('[W3/B2] topics-pass: кандидаты сохраняются, поиск продолжается', {
                     reason, count: topicsMerge.length, minHits: topicsMinHits,
-                    // [FIX v3.2] причина попадания в мердж: ниже порога ИЛИ
-                    // main-гейт (key-3-only при живом main-субъекте).
-                    mainGate: topicCandidates && topicCandidates.length >= topicsMinHits
-                        ? 'main-не-покрыт (key-3 subsubject)' : undefined,
-                    hint: 'кандидаты уйдут в мердж с explosion/полку body-бандла',
                 });
             }
         }
@@ -1415,6 +1406,7 @@ export class LibraryExtendedPass {
     private async executeTopicsPass(
         concepts: Concept[],
         qs: QueryState, // [Э3.1] состояние запроса
+        requestedOutline: string | undefined = qs.forceBook,
     ): Promise<Candidate[] | null> {
         qs.execution?.check();
         const debug = DebugLogger.lib;
@@ -1429,6 +1421,10 @@ export class LibraryExtendedPass {
 
         // ── Ключи (pure-хелпер TextUtils — единая логика с гейт-скриптом W3) ──
         const keys = buildTopicsPassKeys(concepts as any, qs.uncoveredTokens ?? []);
+        const anatomy = concepts.filter(c => c.class === 'anatomy' && !c.isMain && !c.isPhraseFragment
+            && c.terms.some(term => /\s/u.test(term.trim())));
+        const contextTerms = anatomy.length && keys.uncovered.length && concepts.filter(c => c.isMain).length === 1
+            ? buildMapRescueQueryPack(concepts, keys.uncovered).mainStems : [];
         if (keys.mainPhrases.length === 0 && keys.mainTerms.length === 0 && keys.dictTerms.length === 0) {
             return null; // ключей нет (напр. только species/generic)
         }
@@ -1463,7 +1459,14 @@ export class LibraryExtendedPass {
 
         // ── Скан корпуса (один проход по topicPages; матчинг — pure-хелпер) ──
         type PassKeyType = Exclude<TopicsPassKeyType, -1>;
-        interface TopicHit { keyType: PassKeyType; key: string; transPath: string; pdfPath: string; page: number; }
+        interface TopicHit {
+            keyType: PassKeyType;
+            key: string;
+            transPath: string;
+            pdfPath: string;
+            page: number;
+            contextual?: boolean;
+        }
         const hits: TopicHit[] = [];
         // Антишум-статистика на ключ: файлы + ХИТЫ ([FIX v3.2] хиты режут
         // концентрированный шум «Дозировка»-класса: 40 секций в ОДНОМ
@@ -1474,9 +1477,11 @@ export class LibraryExtendedPass {
         const tScanStart = Date.now();
         let scanFiles = 0;
         let scanYield = 0;
+        const allowedPaths = qs.translationPaths?.();
         for (const [transPath, entry] of cacheData.files) {
             qs.execution?.check();
             if (qs.execution?.needsYield()) await qs.execution.yield();
+            if (allowedPaths && !allowedPaths.has(transPath)) continue;
 
             // [S2-D / KM-5] Уступка главному потоку каждые 8 файлов (образец —
             // resolveYield в :resolve-цикле ниже): без неё 100-файловый корпус
@@ -1505,15 +1510,18 @@ export class LibraryExtendedPass {
                     const line = String(rawLine).toLowerCase();
                     if (!line) continue;
                     const stems = pillStems?.get(line);
-                    const keyType = matchTopicLineForPass(line, keys, stems);
+                    let keyType = matchTopicLineForPass(line, keys, stems);
+                    const contextTerm = keyType === -1 && keys.uncovered.every(token => wbContainsStemLoose(line, token))
+                        ? contextTerms.find(term => mapStemContains(line, term, stems)) : undefined;
+                    if (contextTerm) keyType = 3;
                     if (keyType === -1) continue;
                     const passKeyType = keyType as Exclude<TopicsPassKeyType, -1>;
                     // Имя ключа для антишум-гейта: конкретный терм или класс ключа.
-                    const keyName = keyType === 0 ? 'phrase'
+                    const keyName = contextTerm ? `context:${contextTerm}` : keyType === 0 ? 'phrase'
                         : keyType === 1 ? 'T1'
                             : keyType === 2 ? 'main'
                                 : (keys.dictTerms.find(dt => wbContainsStem(line, dt)) ?? 'dict');
-                    hits.push({ keyType: passKeyType, key: keyName, transPath, pdfPath, page });
+                    hits.push({ keyType: passKeyType, key: keyName, transPath, pdfPath, page, contextual: !!contextTerm });
                     if (keyType === 2 || keyType === 3) {
                         const freq = freqByKey.get(keyName) ?? { files: new Set<string>(), hits: 0 };
                         freq.files.add(transPath); freq.hits += 1;
@@ -1557,9 +1565,11 @@ export class LibraryExtendedPass {
         // ── Резолв outline-глав + группировка по главам ──
         interface ChapterAgg {
             outline: OutlineMatch;
+            headingRaw?: string;
             transPath: string;
             bestType: PassKeyType;
             pages: Set<number>;
+            contextPages: Set<number>;
         }
         const chapters = new Map<string, ChapterAgg>();
         let resolveYield = 0;
@@ -1569,20 +1579,27 @@ export class LibraryExtendedPass {
 
             try {
                 const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveOutlineChapterForPdfPage(hit.pdfPath, hit.page));
-                if (!outline) continue;
+                if (!outline || (requestedOutline && outline.outlinePath !== requestedOutline)) continue;
+                // A short heading is a page hint only inside its own known chapter.
+                if (hit.contextual && (hit.page !== outline.chapterFrom && (!outline.chapterEndKnown
+                    || hit.page < outline.chapterFrom || hit.page >= outline.chapterTo))) continue;
+                if (hit.contextual && !checkConceptsCoverage(stripPdfWikilinks(outline.heading), anatomy).perConcept.every(Boolean)) continue;
                 const raw = outline.headingRaw || (outline.headingPage
                     ? `[[${hit.pdfPath}#page=${outline.headingPage}]]` : undefined);
                 const dedupKey = resultKey(outline.outlinePath, outline.heading, raw);
                 const existing = chapters.get(dedupKey);
                 if (existing) {
                     existing.pages.add(hit.page);
+                    if (hit.contextual) existing.contextPages.add(hit.page);
                     if (hit.keyType < existing.bestType) existing.bestType = hit.keyType;
                 } else {
                     chapters.set(dedupKey, {
                         outline,
+                        headingRaw: raw,
                         transPath: hit.transPath,
                         bestType: hit.keyType,
                         pages: new Set([hit.page]),
+                        contextPages: new Set(hit.contextual ? [hit.page] : []),
                     });
                 }
             } catch { qs.execution?.check(); /* резолв отдельного хита — non-fatal */ }
@@ -1606,10 +1623,18 @@ export class LibraryExtendedPass {
             const required = qs.plan?.R_hard.map(p => p.idx)
                 ?? concepts.map((c, i) => isMainConcept(c) ? i : -1).filter(i => i >= 0);
             let pages: number[] = [];
+            let hasFullCoverage = false;
             try {
+                const verificationConcepts = agg.contextPages.size
+                    ? [...concepts, { terms: contextTerms }]
+                    : concepts;
                 const evidence = await awaitSearch(qs.execution, () => bodySearchCache.getConceptPageEvidence(
-                    agg.transPath, concepts, proposed[0], proposed[proposed.length - 1], qs.execution));
+                    agg.transPath, verificationConcepts, proposed[0], proposed[proposed.length - 1], qs.execution));
                 pages = confirmedTopicPages(agg.outline.heading, proposed, required, evidence);
+                hasFullCoverage = pages.length > 0;
+                if (pages.length === 0 && agg.contextPages.size) {
+                    pages = confirmedTopicPages(agg.outline.heading, [...agg.contextPages], [concepts.length], evidence);
+                }
             } catch (error) {
                 qs.execution?.check();
                 debug?.debug?.('topics-pass: page verification unavailable', {
@@ -1627,18 +1652,27 @@ export class LibraryExtendedPass {
                 filePath: agg.outline.outlinePath,
                 noteName: agg.outline.bookName,
                 heading: agg.outline.heading,
-                headingRaw: agg.outline.headingRaw ?? agg.outline.heading,
+                headingRaw: agg.headingRaw || agg.outline.heading,
                 sectionText: '',
                 bookPrior: 0,
                 chapterEvidence: raw,
                 score: raw,
                 matchKind: 'heading', // строка карты = структурный заголовок секции
                 queryEvidence: 'topic',
-                conceptCoverage: required.length / Math.max(1, concepts.length),
-                matchedConceptCount: required.length,
+                conceptCoverage: hasFullCoverage ? required.length / Math.max(1, concepts.length) : 0,
+                matchedConceptCount: hasFullCoverage ? required.length : 0,
+                retrievalQuality: hasFullCoverage
+                    ? undefined
+                    : assessRetrieval('', '', searchRequirements(concepts, qs)),
                 headingMatchedConcepts: 0,
                 headingDiversityBonus: 1.0,
                 coveragePenalty: 1.0,
+                indexPageHints: {
+                    translationPath: agg.transPath,
+                    from: proposed[0],
+                    to: proposed[proposed.length - 1],
+                    pages,
+                },
             } as Candidate;
             // [W2 page-focus] Страница хита — стартовая для deep (курсор).
             (candidate as any).mapRescuePages = pages;
@@ -1903,30 +1937,40 @@ export class LibraryExtendedPass {
     }
 
     private async runDeferredBodySearch(qs: QueryState, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
-        task: () => AsyncIterable<ShelfEntry[]>): Promise<void> {
+        task: () => AsyncIterable<ShelfEntry[]>): Promise<{ added: number; updated: number }> {
+        const progress = { added: 0, updated: 0 };
         for await (const entries of task()) {
             qs.execution?.check();
-            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return;
-            // A later page can provide stronger evidence for a chapter already
-            // on the shelf. Update that row in place, preserving navigation.
+            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return progress;
             const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
-            const improvements = entries.flatMap(entry => {
+            const canImprove = entries.some(entry => {
                 const old = existing.get(shelfEntryKey(entry));
-                return old && compareEvidencePriority(old, entry) > 0 ? [{ old, entry }] : [];
+                return old && compareEvidencePriority(old, entry) > 0;
             });
-            const updated = improvements.length;
             const pending = this.mergeDomainShelfEntries(entries, cursor.shelf);
-            if (!pending.length && !updated) continue;
+            if (!pending.length && !canImprove) continue;
             try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(pending)); }
             catch { qs.execution?.check(); }
             qs.execution?.check();
-            if (bundle.cursor !== cursor) return;
-            for (const { old, entry } of improvements) {
-                if (!cursor.shelf.includes(old) || compareEvidencePriority(old, entry) <= 0) continue;
-                const navigation = { visited: old.visited, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
-                Object.assign(old, entry, navigation);
+            if (bundle.cursor !== cursor) return progress;
+            // Other lanes can add a row while translation badges are loading.
+            const live = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            let updated = 0;
+            for (const entry of entries) {
+                const old = live.get(shelfEntryKey(entry));
+                if (!old || compareEvidencePriority(old, entry) <= 0) continue;
+                const navigation = { visited: old.visited, selected: old.selected, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
+                Object.assign(old, entry, {
+                    parentCandidate: entry.parentCandidate, originalBodyEvidence: entry.originalBodyEvidence,
+                    chapterEvidence: entry.chapterEvidence, needsSourceCheck: entry.needsSourceCheck,
+                    isWeakAlternative: entry.isWeakAlternative,
+                }, navigation);
+                updated++;
             }
             const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
+            if (!added.length && !updated) continue;
+            progress.added += added.length;
+            progress.updated += updated;
             const selected = cursor.shelf[cursor.currentIndex];
             cursor.shelf.push(...added);
             // Scale linear and indexed lanes against their GLOBAL maxima,
@@ -1947,10 +1991,11 @@ export class LibraryExtendedPass {
             DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
-                if (bundle.cursor !== cursor) return;
+                if (bundle.cursor !== cursor) return progress;
                 try { cb(cursor, added.length); } catch { qs.execution?.check(); }
             }
         }
+        return progress;
     }
 
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
@@ -2519,6 +2564,10 @@ export class LibraryExtendedPass {
             // уступали только макрозадачу — ожидания простоя LLM не было.
             await awaitSearch(qs.execution, () => this.deferredRoundBoundaryYield(ctx.qs));
             const scope = await awaitSearch(qs.execution, () => this.resolveDomainScope(domains, qs.execution));
+            const allowedTranslations = qs.translationPaths?.();
+            if (scope && allowedTranslations) {
+                scope.scopeTransPaths = new Set([...scope.scopeTransPaths].filter(path => allowedTranslations.has(path)));
+            }
             if (scope && ctx.opts.forceBook) {
                 const allowed = new Set(await this.resolveForcedBookTranslations(ctx.opts.forceBook, qs.execution));
                 scope.scopeTransPaths = new Set([...scope.scopeTransPaths].filter(path => allowed.has(path)));
@@ -2558,35 +2607,16 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            const newEntries = this.mergeDomainShelfEntries(entries, cursor.shelf);
-            if (newEntries.length === 0) {
-                debug?.info?.('[Ф3/HF11-R2D] раунд 2: все записи уже на полке (дедуп)', {
-                    entries: entries.length, durationMs: Date.now() - t0,
-                });
-                return 0;
-            }
-            try {
-                await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
-            } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
-            qs.execution?.check();
-            if (bundle.cursor !== cursor) return 0;
-            cursor.shelf.push(...newEntries);
-            this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
-            debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
-                added: newEntries.length,
+            // [ITER-2] Требования ОРИГИНАЛЬНОГО запроса — тот же гейт, что и
+            // у основного поиска (buildDeferredShelfEntries волны родителей).
+            const verifiedEntries = this.mergeDomainShelfEntries(entries, [], searchRequirements(concepts, qs));
+            const progress = await this.runDeferredBodySearch(qs, bundle, cursor, async function* () { yield verifiedEntries; });
+            debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменный проход завершён', {
+                ...progress,
                 shelfCount: cursor.shelf.length,
-                topAdded: newEntries.slice(0, 5).map(e => ({
-                    heading: e.heading.slice(0, 50), book: e.bookName.slice(0, 30), page: e.page, score: Math.round(e.score),
-                })),
                 durationMs: Date.now() - t0,
             });
-            for (const cb of this.host.expansionReadyCallbacks) {
-                qs.execution?.check();
-                if (qs.execution?.needsYield()) await qs.execution.yield();
-
-                try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
-            }
-            return newEntries.length;
+            return progress.added + progress.updated;
         } catch (e) {
             qs.execution?.check();
             debug?.warn?.('[Ф3/HF11-R2D] раунд 2 упал (non-fatal)', {
@@ -2611,12 +2641,15 @@ export class LibraryExtendedPass {
     private mergeDomainShelfEntries(
         entries: ShelfEntry[],
         existingShelf: ShelfEntry[],
+        requirements: SearchRequirement[] = [],
     ): ShelfEntry[] {
         const existingKeys = new Set<string>(existingShelf.map(shelfEntryKey));
         const out: ShelfEntry[] = [];
         for (const e of entries) {
             const key = shelfEntryKey(e);
             if (existingKeys.has(key)) continue;
+            if (requirements.length && (e.retrievalQuality?.status !== 'direct'
+                && !isShelfAlternative(e.retrievalQuality, requirements))) continue;
             existingKeys.add(key);
             out.push({
                 ...e,

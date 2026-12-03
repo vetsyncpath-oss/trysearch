@@ -12,6 +12,7 @@ import { OriginalBodyVerifier } from './OriginalBodyEvidence';
 import { awaitSearch } from './SearchExecution';
 import { ParentCombinationTracker } from './ParentCombination';
 import { resultKey } from './ResultIdentity';
+import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 
 type TFile = NonNullable<ReturnType<LibraryRetriever['resolvePdfFileCached']>>;
 
@@ -274,9 +275,8 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             return !route || !route.done || (candidate.originalBodyEvidence?.status !== 'not-found'
                 && candidate.originalBodyEvidence?.status !== 'confirmed');
         }).length;
-        if (qs.searchIncomplete?.reason === 'parent-incomplete') qs.searchIncomplete = undefined;
-        if (remaining && !qs.searchIncomplete)
-            qs.searchIncomplete = { reason: 'parent-incomplete', total: allRoutes.length, remaining };
+        qs.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(qs.searchIncomplete, ['parent-incomplete']),
+            remaining ? { reason: 'parent-incomplete', total: allRoutes.length, remaining } : undefined);
     };
     const run = async (target: number, lookahead = Infinity, includeReported = false, maxSteps = Infinity): Promise<Candidate[] | null> => {
         const passStarted = Date.now();
@@ -355,23 +355,26 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         && (!route.available || route.available.some(p => !route.proof.has(p))));
     if ((pending() || ranked.length < allRoutes.length || capped()) && !fullPass && deferredEnabled) {
         qs.parentBodyContinuation = {
-            resume: async () => {
+            resume: async (options?: { synchronous?: boolean }) => {
                 qs.execution?.check();
                 // A winning rescue round may copy the continuation into another
                 // QueryState. Its captured boundary still needs the deferred marker.
                 qs.deferredCtx ??= { concepts, opts, scoreTokens,
                     minHits: qs.se.extendedPassMinCandidates ?? 5, qs };
                 ranked.push(...allRoutes.slice(ranked.length));
-                backgroundWork = true;
-                pageBudget = Infinity;
+                backgroundWork = options?.synchronous !== true;
+                pageBudget = options?.synchronous
+                    ? Math.max(0, ...[...routes.values()].map(route => route?.proof.checkedPages ?? 0)) + PARENT_BODY_LIMITS.pages
+                    : Infinity;
                 for (const route of routes.values()) {
                     if (route && route.done && route.current()
                         && route.candidate.originalBodyEvidence?.status === 'partial'
                         && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
                         && (!route.available || route.available.some(p => !route.proof.has(p)))) route.done = false;
                 }
-                return run(Infinity, Infinity, true);
-            }, getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
+                return run(Infinity, Infinity, true, options?.synchronous ? PARENT_BODY_LIMITS.candidates : Infinity);
+            }, hasPending: () => pending() > 0 || ranked.length < allRoutes.length || capped(),
+            getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
         };
     }
     return result;

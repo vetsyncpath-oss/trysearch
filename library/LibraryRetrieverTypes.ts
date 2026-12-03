@@ -69,9 +69,17 @@ export interface LibraryHit {
     tags?: string[];
 }
 
+export interface SearchIncompleteDetail {
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'translation-error' | 'parent-incomplete';
+    total: number;
+    remaining: number;
+}
+
+export type SearchIncomplete = SearchIncompleteDetail & { additional?: SearchIncompleteDetail[] };
+
 export interface LibraryBundle {
     /** At least one body-search pass left part of its scope unchecked. */
-    searchIncomplete?: { reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete'; total: number; remaining: number };
+    searchIncomplete?: SearchIncomplete;
     /** The two original participants; the instruction is added only at formatting time. */
     comparisonParticipants?: [string, string];
     qualityDiagnostics?: {

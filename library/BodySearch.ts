@@ -71,7 +71,7 @@ import { DebugLogger } from '../DebugLogger';
 import { isMainConcept } from '../concepts/ConceptBuilder';
 import type { Concept } from '../concepts/ConceptBuilder';
 import { computeWeightedCoverage } from './LibraryScoring';
-import { isLikelyReferences } from './BodySearchScoring';
+import { isLikelyIndexPage, isLikelyReferences } from './BodySearchScoring';
 import { findTranslationPluginFast } from '../PluginDiscovery';
 import type { LibraryHit } from './LibraryRetrieverTypes';
 
@@ -1294,12 +1294,7 @@ export class TranslationIndex {
                 if (opts.referencesPolicy !== 'badge' && isLikelyReferences(combined)) continue;
 
                 // Пропуск индексных страниц (оглавления).
-                const lines = combined.split('\n').filter(l => l.trim().length > 0);
-                const shortLines = lines.filter(l => l.trim().length < 80).length;
-                const pageRefCount = (combined.match(/\b\d{1,3}\b/g) || []).length;
-                const isLikelyIndex = lines.length > 20 && shortLines / lines.length > 0.7
-                    && pageRefCount > lines.length * 0.3;
-                if (isLikelyIndex) {
+                if (isLikelyIndexPage(combined)) {
                     DebugLogger.lib?.debug?.('[BodySearch] Skipping index page', { page });
                     continue;
                 }

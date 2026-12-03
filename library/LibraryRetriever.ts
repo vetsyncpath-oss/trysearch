@@ -9,6 +9,7 @@ import { LibraryComparisonSearch } from './LibraryComparisonSearch';
 // [ВОЛНА 19 / ARTICLE-ROUTINE] Обособленная рутина статей: отбор только
 // article-кандидатов (книги → альтернативы) на границе S5/S6.
 import { LibraryArticleSearch } from './LibraryArticleSearch';
+import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 export type { ScoredCandidateData } from './LibraryCandidateCollector';
 import type { ScoredCandidateData } from './LibraryCandidateCollector';
 import { LibraryCandidateCollector } from './LibraryCandidateCollector';
@@ -1521,7 +1522,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         // A rejected top page must not hide other verified chapters already found.
         // Opening is bounded, shares cancellation, and is validated again on actual text.
         for (let index = 0; index < Math.min(3, cursor.shelf.length); index++) {
-            if (cursor.shelf[index].retrievalQuality?.status !== 'direct') continue;
+            const quality = cursor.shelf[index].retrievalQuality;
+            if (quality?.status !== 'direct' && quality?.reason !== 'heading-only') continue;
             const next = await awaitSearch(qs.execution, () => this.cursorNav.gatherSwitchToShelfIndex(cursor, index, { execution: qs.execution }));
             const checked = completeSearchBundle(next, qs.resolvedConcepts ?? [], qs);
             DebugLogger.lib.info('quality refill', { target: cursor.shelf[index]?.heading, hits: checked.hits.length });
@@ -1605,7 +1607,31 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 this.endTrace(trace, initial);
                 return initial;
             }
-            const bundle0 = await this.finalizeQueryQuality(initial, qs);
+            let bundle0 = await this.finalizeQueryQuality(initial, qs);
+            // A pending parent queue cannot be resumed on a missing shelf. Give
+            // it a bounded synchronous turn before returning an empty result.
+            if (opts.deepMode === true && opts.rescueRound !== true && qs.parentBodyContinuation
+                && (!bundle0.hits.length || !bundle0.cursor)) {
+                const continuation = qs.parentBodyContinuation;
+                qs.parentBodyContinuation = undefined;
+                try {
+                    const resumed = await awaitSearch(execution, () => continuation.resume({ synchronous: true }));
+                    qs.searchIncomplete = mergeSearchIncomplete(
+                        removeIncompleteReasons(qs.searchIncomplete, ['parent-incomplete']), continuation.getIncomplete?.());
+                    if (continuation.hasPending?.()) qs.parentBodyContinuation = continuation;
+                    if (resumed?.length) {
+                        const recovered = await awaitSearch(execution, () => this.deep.gatherDeep(input, opts, resumed,
+                            continuation.scoreTokens, [], freshSearchBundle(bundle0), continuation.concepts, qs));
+                        const checked = await this.finalizeQueryQuality(recovered, qs);
+                        if (checked.hits.length && (!bundle0.hits.length
+                            || checked.hits.some(hit => hit.retrievalQuality?.status === 'direct'))) bundle0 = checked;
+                    }
+                } catch (error) {
+                    execution.check();
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'parent-incomplete', total: 1, remaining: 1 });
+                    DebugLogger.lib.warn('parents: synchronous continuation failed', { error: String(error) });
+                }
+            }
             // [ВОЛНА 6 / RS] Точка схождения всех путей (rs-rescue-wave6-spec
             // §2): пост-rescue полку видит endTrace (воронка честна) и
             // deferred-пасс (двойного расширения нет). Guard обёртки — первая

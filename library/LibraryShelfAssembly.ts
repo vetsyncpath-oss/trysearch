@@ -112,8 +112,10 @@ export class LibraryShelfAssembly {
                 if (link) {
                     const chap = await this.resolveChapterRelevantPages(c.filePath, link, scoreTokens, contentCache);
                     if (chap) {
+                        const page = chap.pickedPages[0] ?? link.page;
                         hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
-                            text: chap.text, source: 'pdf', pdfName: link.linktext, pdfPage: chap.pickedPages[0], rawCite: link.raw };
+                            text: chap.text, source: 'pdf', pdfName: link.linktext, pdfPage: page,
+                            rawCite: this.host.makeCiteWithAlias(link.linktext, page) };
                     } else {
                         const pageText = await this.host.resolvePdfPage(c.filePath, link.linktext, link.page);
                         if (pageText) {

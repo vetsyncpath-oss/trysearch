@@ -67,7 +67,8 @@ import { snapshotConceptDf, type CorpusStatistics } from './SearchStatistics';
 
 import { App, TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
-import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, conceptPages, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, transPathMatchesPdfName, extractPseudoHeadingTopics, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet } from '../TextUtils';
+import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, conceptPages, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet, normalizePdfPath } from '../TextUtils';
+import { extractChapterMapPage } from './ChapterMapExtraction';
 import {
     scorePage,
     isLikelyIndexPage,
@@ -107,7 +108,7 @@ import { concentrationPageScore, type CdDfCorpusSnapshot } from './LibraryBodySe
 // Размер: ~+20-35% к termPages-части (стем-ключи) + ~+15-20% к topicPages
 // (pillStems). Сквозной ребилд при первом запуске — все три поля нужны
 // каждой записи (деградация без них — только легаси-семантика).
-export const BODY_SEARCH_CACHE_VERSION = 10;  // v8: unified RU/EN inflection keys; v7: [KH-2 / P0-a] dfCorpus-delta при invalidateFile + df без страниц-литературы; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
+export const BODY_SEARCH_CACHE_VERSION = 11;  // v11: chapter-map structural keywords beside topicPages; v10: unified RU/EN inflection keys; v7: dfCorpus-delta; v6: stem-keys/pillStems/pageFlags; v5: topicPages; v4: foldYo; v3: minLen=3
 
 /** [S2-E / Р5-3 — Спринт 2] Кап журнала заголовков исключённых REFERENCES-страниц
  * (ручная проверка владельцем на ложные срабатывания — первые за сессию). */
@@ -215,6 +216,8 @@ export interface FileCacheEntry {
      *  трогает только termPages). Потребители: map-rescue B1 (тиры T1/T2/T3
      *  в дропе №3), species-каскад (mapText), мгновенные пилюли «ещё в главе». */
     topicPages?: Map<string, string[]>;
+    /** Structural keywords extracted from the same raw RU page projection as topicPages. */
+    topicKeywords?: Map<string, string[]>;
     /** [Ф2a / Р1-2] Пословные stemRuLight-основы уникальных строк пилюль:
      *  ключ = lowercase(строка пилюли), значение = основы слов. Дедуп по
      *  строке (~300 уникальных пилюль/книга против ~1000 страниц-вхождений,
@@ -612,13 +615,15 @@ export class BodySearchCache {
             } catch {
                 parsed = null;
             }
-            if (!parsed || parsed.version !== BODY_SEARCH_CACHE_VERSION) {
+            const isReadableCacheVersion = (version: unknown): boolean =>
+                version === BODY_SEARCH_CACHE_VERSION || version === BODY_SEARCH_CACHE_VERSION - 1;
+            if (!parsed || !isReadableCacheVersion(parsed.version)) {
                 // [FIX P3-27] аварийный .bak (parse-fail или версия не сошлась)
                 try {
                     if (await this.app.vault.adapter.exists(cachePath + '.bak')) {
                         const bakData = await this.app.vault.adapter.read(cachePath + '.bak');
                         const parsedBak = JSON.parse(bakData);
-                        if (parsedBak && parsedBak.version === BODY_SEARCH_CACHE_VERSION) {
+                        if (parsedBak && isReadableCacheVersion(parsedBak.version)) {
                             parsed = parsedBak;
                             usedBak = true;
                             DebugLogger.cache?.info?.('load: main cache unreadable — recovered from .bak', {
@@ -649,7 +654,7 @@ export class BodySearchCache {
             }
 
             // Validate schema version
-            if (parsed.version !== BODY_SEARCH_CACHE_VERSION) {
+            if (!isReadableCacheVersion(parsed.version)) {
                 DebugLogger.cache?.info?.('load: schema version mismatch, starting fresh', {
                     expected: BODY_SEARCH_CACHE_VERSION,
                     got: parsed.version,
@@ -696,6 +701,19 @@ export class BodySearchCache {
                         }
                     }
 
+                    // v11 adds structural chapter-map keywords. Older entries
+                    // remain readable and are rebuilt lazily by get(); topicPages
+                    // remains intact for B1/B2 while the legacy map route works.
+                    let topicKeywords: Map<string, string[]> | undefined;
+                    if (entry.topicKeywords && typeof entry.topicKeywords === 'object') {
+                        topicKeywords = new Map<string, string[]>();
+                        for (const [pageStr, values] of Object.entries(entry.topicKeywords)) {
+                            if (Array.isArray(values)) {
+                                topicKeywords.set(pageStr, values.filter(v => typeof v === 'string' && v.length > 0));
+                            }
+                        }
+                    }
+
                     // [Ф2a / v6] Deserialize pillStems: { "строка пилюли": [основа, …] } → Map.
                     // Отсутствие (v5-запись до ребилда) — undefined: К1/К2
                     // работают легаси-семантикой (деградация, не отказ).
@@ -728,6 +746,7 @@ export class BodySearchCache {
                         pagesCount: entry.pagesCount ?? 0,
                         termPages,
                         topicPages,
+                        topicKeywords,
                         pillStems,
                         pageFlags,
                         lastUsed: entry.lastUsed ?? 0,
@@ -736,7 +755,9 @@ export class BodySearchCache {
             }
 
             this.cache = {
-                version: parsed.version,
+                // v10 is structurally readable; get() rebuilds individual entries
+                // whose new topicKeywords projection is absent.
+                version: BODY_SEARCH_CACHE_VERSION,
                 dictionaryVersion: parsed.dictionaryVersion ?? '',
                 lastBuilt: parsed.lastBuilt ?? 0,
                 files: filesMap,
@@ -831,6 +852,8 @@ export class BodySearchCache {
                 // молча опускает undefined — экономия на файлах без строк).
                 topicPages: entry.topicPages && entry.topicPages.size > 0
                     ? Object.fromEntries(entry.topicPages) : undefined,
+                topicKeywords: entry.topicKeywords
+                    ? Object.fromEntries(entry.topicKeywords) : undefined,
                 // [Ф2a / v6] pillStems / pageFlags — те же правила:
                 // отсутствующие/пустые не пишутся (v5-эквивалент на диске).
                 pillStems: entry.pillStems && entry.pillStems.size > 0
@@ -952,6 +975,14 @@ export class BodySearchCache {
         // lastUsed is persisted on next real mutation (rebuildFile/invalidateFile).
 
         return cached;
+    }
+
+    /** Load an entry for the chapter-map UI, upgrading v10 projections locally. */
+    public async getChapterMapEntry(transPath: string): Promise<FileCacheEntry | null> {
+        const entry = await this.get(transPath);
+        if (!entry || entry.topicKeywords) return entry;
+        DebugLogger.cache?.debug?.('getChapterMapEntry: legacy projection missing, rebuilding this file', { transPath });
+        return this.rebuildFile(transPath);
     }
 
     /** Verify indexed candidate pages against current text; stale reads are unverified. */
@@ -1149,16 +1180,37 @@ export class BodySearchCache {
             if (!this.cache) await this.load();
         } catch { return null; }
         if (!this.cache) return null;
-
+        const wanted = normalizePdfPath(pdfLinktext);
+        const wantedBase = wanted.split('/').pop() ?? '';
+        const hasDirectory = wanted.includes('/');
+        const matches: string[] = [];
         for (const [transPath, entry] of this.cache.files) {
-            // Pure-матчер (TextUtils.transPathMatchesPdfName — тестируется
-            // гейт-скриптом W1): basename pdfPath из frontmatter + конвенция
-            // нейминга translations-файлов.
-            if (transPathMatchesPdfName(transPath, entry?.pdfPath, pdfLinktext)) {
-                return transPath;
-            }
+            const mappedPdf = normalizePdfPath(entry?.pdfPath);
+            const mappedBase = mappedPdf.split('/').pop() ?? '';
+            const exact = mappedPdf === wanted;
+            // Basename fallback is allowed only when no directory was supplied
+            // and compares the complete, normalized filename (never substrings).
+            const uniqueNameCandidate = !hasDirectory && !!wantedBase && mappedBase === wantedBase;
+            if (exact || uniqueNameCandidate) matches.push(transPath);
         }
-        return null;
+        return matches.length === 1 ? matches[0] : null;
+    }
+
+    /** Exact-path lookup for cursor projection; basename matching is only fallback. */
+    async findTransPathByExactPdfPath(pdfPath: string): Promise<string | null> {
+        if (!pdfPath) return null;
+        try {
+            if (!this.cache) await this.load();
+        } catch { return null; }
+        if (!this.cache) return null;
+        const wanted = normalizePdfPath(pdfPath);
+        let exactMatch: string | null = null;
+        for (const [transPath, entry] of this.cache.files) {
+            if (normalizePdfPath(entry?.pdfPath) !== wanted) continue;
+            if (exactMatch) return null; // multiple translations point at same PDF
+            exactMatch = transPath;
+        }
+        return exactMatch;
     }
 
     /**
@@ -3489,6 +3541,7 @@ export class BodySearchCache {
         const termPages = new Map<string, number[]>();
         // [W2 / v5] Eager chapter map — строки-«как будто заголовки» по страницам.
         const topicPages = new Map<string, string[]>();
+        const topicKeywords = new Map<string, string[]>();
         // [Ф2a / v6] pillStems — пословные основы уникальных строк пилюль (Р1-2).
         const pillStems = new Map<string, string[]>();
         // [Ф2a / Р5-3] pageFlags.references — страницы-литературы.
@@ -3496,6 +3549,7 @@ export class BodySearchCache {
 
         // Sort pages by page number ascending for consistent output
         const sortedPages = [...pagesMap.entries()].sort((a, b) => a[0] - b[0]);
+        const aliasCache = this.plugin?.libraryRetriever?.getAliasState?.()?.aliasCache;
 
         // [DIAGNOSTIC] Sample tokens from first page to verify parsing works
         let sampleTokens: string[] = [];
@@ -3553,14 +3607,17 @@ export class BodySearchCache {
                 }
             }
 
-            // [W2 / OVERHAUL v3] Eager chapter map: строки-«как будто заголовки»
-            // по RU-тексту страницы. Словарь не нужен — тот же extract-
-            // PseudoHeadingTopics, что у ленивой карты курсора (пилюли и
-            // map-rescue видят идентичные строки). Один line-scan на страницу.
-            const topics = extractPseudoHeadingTopics(pageData.ru ?? '');
-            if (topics.length > 0) {
+            // Canonical page projection for the eager and cursor chapter maps.
+            // Source is the parsed RU overlay; page verification still uses
+            // PdfTranslationHelper's rendered text and is intentionally separate.
+            const chapterMapPage = extractChapterMapPage(pageData.ru ?? '', aliasCache);
+            if (chapterMapPage.topics.length > 0) {
+                const topics = chapterMapPage.topics;
                 topicPages.set(String(pageNum), topics);
                 for (const pillLine of topics) stemsForPill(pillLine);
+            }
+            if (chapterMapPage.keywords.length > 0) {
+                topicKeywords.set(String(pageNum), chapterMapPage.keywords);
             }
 
             // [Ф2a / Р5-3] Страницы-литературы (пометка, скор не меняется).
@@ -3577,6 +3634,7 @@ export class BodySearchCache {
             pagesCount: sortedPages.length,  // count only, not text
             termPages,
             topicPages,  // [W2 / v5] eager chapter map
+            topicKeywords,
             pillStems: pillStems.size > 0 ? pillStems : undefined,  // [Ф2a / v6]
             pageFlags: referencesPages.length > 0 ? { references: referencesPages } : undefined,
             lastUsed: Date.now(),

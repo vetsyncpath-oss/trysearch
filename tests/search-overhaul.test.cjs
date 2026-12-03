@@ -6,7 +6,7 @@ const cd=load('library/LibraryBodySearchScoring');
 const concept=(source,cls='laboratory',isMain=true)=>({source,terms:[source],class:cls,isMain,weight:1,parents:[],synonyms:[]});
 function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve};}
 test('index lookup, coverage and TF agree on supported inflections',async()=>{
- const C=methodClass('library/BodySearchCache.ts','BodySearchCache',['buildFileIndex'],{...u,...score,DebugLogger,TFile});
+ const C=methodClass('library/BodySearchCache.ts','BodySearchCache',['buildFileIndex'],{...u,...score,...load('library/ChapterMapExtraction'),DebugLogger,TFile});
  for(const [query,text] of [['кролики','кроликов'],['почки','почках'],['бактериальный','бактериального'],['reticulocyte','reticulocytes'],['rabbit','rabbits'],['нефрит','нефритом'],['disease','diseases']]){
   const p=new C(),f=new TFile('fixture.translations.md');
   Object.assign(p,{app:{vault:{getAbstractFileByPath:()=>f}},ensureDictionarySet:async()=>{},dictionarySet:new Set([query,text]),stemDictSet:new Set([query,text].map(u.searchTermKey)),extractPdfPath:()=> 'fixture.pdf',parsePagesSorted:()=>new Map([[1,{ru:text,en:''}]])});

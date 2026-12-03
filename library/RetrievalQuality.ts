@@ -187,7 +187,7 @@ function speciesMentioned(text: string): Set<string> {
 /** Source-local coverage: paragraph, explicit page or verified chapter; never unrelated hits. */
 export function assessRetrieval(
     heading: string, text: string, requirements: readonly SearchRequirement[],
-    query = '', context?: ProximityContext,
+    query = '', context?: ProximityContext, verifiedSection = false,
 ): RetrievalQuality {
     // Marked-up multi-page text must never be tested as a single paragraph.
     // Do this even when the caller did not supply a page context.
@@ -239,7 +239,13 @@ export function assessRetrieval(
             && ![...actualSpecies].some(s => wantedSpecies.has(s));
         const caution = !topicAligned && /contraindicat|use with caution|history of|противопоказ|с осторожност/iu.test(passage);
         const asksCaution = /побочн|противопоказ|adverse|contraindicat/iu.test(query);
+        const allInTitle = required.length > 0 && required.every(r => matches(title, r).strong);
+        const mains = required.filter(r => r.main && !r.species);
+        const subjects = mains.length ? mains : required.filter(r => r.provenance === 'concept').slice(0, 1);
+        const titleOnly = !verifiedSection && allInTitle && subjects.length > 0
+            && !subjects.some(r => matches(passage, r).strong);
         const status = contradiction || speciesConflict ? 'partial' : !required.length ? 'unverified'
+            : (!passage.trim() || titleOnly) ? (matched.length ? 'partial' : 'unverified')
             : caution && !asksCaution ? 'incidental'
             : missing.length ? matched.length || weak.length ? 'partial' : 'unverified' : 'direct';
         const aspects = requirements.flatMap(r => r.aspects ?? []);
@@ -247,7 +253,8 @@ export function assessRetrieval(
         const q: RetrievalQuality = { status, matched, missing, weak, topicAligned,
             aspectMatched, aspectMissing: aspects.filter(a => !aspectMatched.includes(a.source)).map(a => a.source),
             proximity: scoreProximity(title, passage, rankingConcepts, unit.scope),
-            reason: contradiction ? 'opposite-direction' : speciesConflict ? 'species-conflict' : status === 'incidental' ? 'contraindication-mention'
+            reason: contradiction ? 'opposite-direction' : speciesConflict ? 'species-conflict'
+                : titleOnly ? 'heading-only' : status === 'incidental' ? 'contraindication-mention'
                 : missing.length ? 'missing-required-concepts' : 'local-source-evidence',
             evidence: passage };
         if (qualityRank(q) > qualityRank(best) || (qualityRank(q) === qualityRank(best) && matched.length > best.matched.length)) best = q;
@@ -274,7 +281,7 @@ export function qualityRank(q?: RetrievalQuality): number {
     // chapter-wide co-occurrence above a real phrase or a single paragraph.
     return q.status === 'direct' ? 100 + 50 * aspectCoverage + (q.proximity?.level ?? 0) * 100 + (q.topicAligned ? 1 : 0)
         + Math.min(0.9, 1 / (1 + (q.proximity?.span ?? 1000)))
-        : q.status === 'partial' ? 2 : q.status === 'incidental' ? 1 : 0;
+        : q.status === 'partial' ? 2 + 0.5 * aspectCoverage : q.status === 'incidental' ? 1 : 0;
 }
 
 /** Compare candidates without letting a parent expansion replace a direct original hit. */
@@ -337,8 +344,9 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         .slice(0, Math.max(0, capacity - direct.length));
     // A subject-backed title remains useful beyond five even when its source
     // text has not been checked yet; display that uncertainty explicitly.
-    const uncheckedTopic = distinct.filter(e => e.needsSourceCheck
+    const uncheckedTopic = distinct.filter(e => (e.needsSourceCheck
         && (e.retrievalQuality?.status === 'direct' || isShelfAlternative(e.retrievalQuality, requirements)))
+        || e.retrievalQuality?.reason === 'heading-only')
         .sort((a, b) => compareEvidencePriority(a, b)
             || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
     const accepted = new Set([...direct, ...partial, ...uncheckedTopic]);
@@ -397,7 +405,7 @@ function assessOutlineNote(path: string, text: string, requirements: readonly Se
         }).join('\n').trim();
         if (!content) continue;
         const heading = section.headings.length ? section.headings.join(' > ') : path.split('/').pop()?.replace(/\.md$/i, '') ?? '';
-        const quality = assessRetrieval(heading, content, requirements, query);
+        const quality = assessRetrieval(heading, content, requirements, query, undefined, true);
         if (!best || qualityRank(quality) > qualityRank(best.quality)) best = { quality, heading };
     }
     return best ?? { quality: { ...assessRetrieval('', '', requirements, query),
@@ -449,7 +457,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             hit.retrievalQuality = checked.quality;
             hit.outlineEvidenceHeading = checked.heading;
         } else {
-            hit.retrievalQuality = assessRetrieval(localHeading, hit.text, scoped, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined));
+            hit.retrievalQuality = assessRetrieval(localHeading, hit.text, scoped, query, hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined), hit.source === 'section' && hit.markdownSectionVerified === true);
         }
         if (!hit.outlineNoteFallback && hit.source === 'section' && isOutlineOnly(hit.text)) {
             hit.retrievalQuality = { ...hit.retrievalQuality, status: 'unverified', reason: 'outline-only', evidence: '' };

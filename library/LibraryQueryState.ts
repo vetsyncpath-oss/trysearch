@@ -43,6 +43,8 @@ export interface QueryState {
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;
+    /** Allowed translation paths when the caller has resolved a source scope. */
+    translationPaths?: () => Set<string>;
     searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
     maxDeliveredHits?: number;
     rescueAliases?: Record<string, string[]>;
@@ -121,7 +123,8 @@ export interface QueryState {
     parentRoundConcepts?: Concept[];
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
-        resume: () => Promise<Candidate[] | null>;
+        resume: (options?: { synchronous?: boolean }) => Promise<Candidate[] | null>;
+        hasPending?: () => boolean;
         getIncomplete?: () => import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
         concepts: Concept[];
         opts: LibraryGatherOptions;
