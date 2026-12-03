@@ -741,7 +741,7 @@ export class LibraryUIController {
                 .setTitle('Открыть главу')
                 .setIcon('book-open')
                 .onClick(() => {
-                    dropdown.remove();
+                    this.closeShelfDropdown(dropdown);
                     this.switchShelfEntry(msgId, entry);
                 })
             );
@@ -764,7 +764,7 @@ export class LibraryUIController {
                 .setTitle('Открыть с доп. вопросом')
                 .setIcon('message-circle')
                 .onClick(() => {
-                    dropdown.remove();
+                    this.closeShelfDropdown(dropdown);
                     // [D18] Instead of modal, switch to chapter then focus input
                     const target = prepareShelfNavigation(this.view, msgId, entry);
                     if (target >= 0) this.view.handleLibrarySwitchWithQuery?.(msgId, target);
@@ -796,7 +796,7 @@ export class LibraryUIController {
                 .setTitle(isArticleEntry ? 'Открыть статью (без ИИ)' : 'Открыть книгу на главе (без ИИ)')
                 .setIcon(isArticleEntry ? 'file-text' : 'external-link')
                 .onClick(() => {
-                    dropdown.remove();
+                    this.closeShelfDropdown(dropdown);
                     void this.openShelfEntryDirect(entry);
                 })
             );
@@ -812,8 +812,10 @@ export class LibraryUIController {
                 .setTitle('▶ Читать в RSVP')
                 .setIcon('zap')
                 .onClick(() => {
-                    if (dropdown) dropdown.remove();
-                    void this.view.handleLibraryRsvpChapter?.(msgId, dropdown ? index : undefined);
+                    const target = dropdown ? prepareShelfNavigation(this.view, msgId, entry) : undefined;
+                    if (target === -1) return;
+                    if (dropdown) this.closeShelfDropdown(dropdown);
+                    void this.view.handleLibraryRsvpChapter?.(msgId, target);
                 })
             );
         }
@@ -831,7 +833,7 @@ export class LibraryUIController {
                     .setTitle(prompt.name)
                     .setIcon(prompt.icon || 'file-text')
                     .onClick(() => {
-                        if (dropdown) dropdown.remove();
+                        if (dropdown) this.closeShelfDropdown(dropdown);
                         if (dropdown) {
                             // Shelf entry context
                             const target = prepareShelfNavigation(this.view, msgId, entry);
@@ -872,7 +874,7 @@ export class LibraryUIController {
             .setTitle('Свежий поиск')
             .setIcon('search')
             .onClick(() => {
-                if (dropdown) dropdown.remove();
+                if (dropdown) this.closeShelfDropdown(dropdown);
                 this.view.handleLibraryFreshSearch();
             })
         );
@@ -1149,34 +1151,36 @@ export class LibraryUIController {
     }
 
     // ════════ toggleBooksDropdown ════════
-    /**
-     * [HOTFIX-11] Активный (открытый) shelf-dropdown: хранит его renderList —
-     * для мгновенного обновления при фоновой подгрузке расширенного пасса
-     * (refreshShelfInFooter). dropdownEl.isConnected — детектор закрытия
-     * (закрытие возможно как тогглом, так и кликом по записи — все удалители
-     * вынимают элемент из DOM, isConnected станет false).
-     */
     private activeShelfDropdown: {
         footerEl: HTMLElement;
         dropdownEl: HTMLElement;
         renderList: () => void;
+        queueRefresh: (footer: LibraryFooter) => void;
+        isInteracting: () => boolean;
+        close: () => void;
     } | null = null;
 
-    /**
-     * [HOTFIX-11] Инкрементальное обновление полки при фоновой подгрузке
-     * расширенного пасса (паттерн refreshChapterMapInFooter — БЕЗ пересоздания
-     * футера):
-     *   1. если dropdown открыт — перерисовать его список (renderList читает
-     *      живой массив cursor.shelf, обновятся и записи, и счётчик заголовка);
-     *   2. на кнопке 📚 полки — бейдж «+N» (обновляется/добавляется).
-     * Вызывается из ChatView.refreshShelfForMessage (событие expansionReady).
-     */
+    public closeShelfDropdown(dropdown?: Element): void {
+        const active = this.activeShelfDropdown;
+        if (active && (!dropdown || active.dropdownEl === dropdown)) {
+            active.close();
+        } else {
+            dropdown?.remove();
+        }
+    }
+
+    public isShelfInteracting(): boolean {
+        const active = this.activeShelfDropdown;
+        return !!active?.dropdownEl.isConnected && active.isInteracting();
+    }
+
+    /** Queue a repaint of the open shelf and update the footer badge immediately. */
     refreshShelfInFooter(footerEl: HTMLElement, footer: LibraryFooter, msgId: string, addedCount: number): void {
         try {
-            // (1) Открытый dropdown — перерисовка списка из живой полки.
             const active = this.activeShelfDropdown;
-            if (active && active.footerEl === footerEl && active.dropdownEl.isConnected) {
-                active.renderList();
+            if (active && !active.dropdownEl.isConnected) active.close();
+            if (active?.footerEl === footerEl && active.dropdownEl.isConnected) {
+                active.queueRefresh(footer);
             }
             // (2) Бейдж «+N» на кнопке полки (единственный .is-standalone в футере).
             const shelfBtn = footerEl.querySelector('.ai-lib-pill-btn.is-standalone');
@@ -1223,6 +1227,7 @@ export class LibraryUIController {
         try {
             // (1) Открытый dropdown — перерисовка (список + панель действий).
             const active = this.activeShelfDropdown;
+            if (active && !active.dropdownEl.isConnected) active.close();
             const activeOpen = !!(active && active.dropdownEl.isConnected);
             if (activeOpen) {
                 active!.renderList();
@@ -1267,44 +1272,25 @@ export class LibraryUIController {
     private toggleBooksDropdown(footerEl: HTMLElement, footer: LibraryFooter, msgId: string): void {
         const existing = footerEl.querySelector('.ai-lib-shelf-dropdown');
         if (existing) {
-            existing.remove();
-            // [HOTFIX-11] Dropdown закрыт тогглом — чистим хук обновления.
-            if (this.activeShelfDropdown && this.activeShelfDropdown.dropdownEl === existing) {
-                this.activeShelfDropdown = null;
-            }
+            this.closeShelfDropdown(existing);
             return;
         }
         const shelf = footer.shelf || [];
         if (shelf.length === 0) return;
 
-        // [HOTFIX-14 / SEL-KEEP-DROPDOWN] Живая полка: renderList перечитывает
-        // актуальный массив на каждом рендере. Нужно потому, что выделение для
-        // сравнения (toggleShelfSelection) КЛОНИРУЕТ массив (FIX §3.3 — без
-        // клона рассинхрон msg-футеров), а фоновая подгрузка расширенного пасса
-        // (HOTFIX-11) push'ит записи в курсорную полку. Замыкание `footer`
-        // остаётся fallback'ом для dropdown'ов СТАРЫХ сообщений (их полка —
-        // собственный снимок, live-полка к ним не относится).
-        // Сессия сверяется по cursorId (spread-копии курсора его сохраняют),
-        // с legacy-fallback для старых курсоров без id.
-        const getShelf = (): ShelfEntry[] => {
-            const live = this.view.lastLibraryFooter;
-            if (live?.shelf) {
-                const sameSession = !!(live.cursor?.cursorId
-                    && footer.cursor?.cursorId
-                    && live.cursor.cursorId === footer.cursor!.cursorId);
-                const legacySame = !footer.cursor?.cursorId
-                    && footer.shelf
-                    && live.shelf.length === footer.shelf.length
-                    && live.shelf[0]?.heading === footer.shelf[0]?.heading
-                    && live.shelf[0]?.bookName === footer.shelf[0]?.bookName;
-                if (sameSession || legacySame) {
-                    return live.shelf;
-                }
-            }
-            return shelf;
-        };
-
+        this.closeShelfDropdown();
         const dropdown = footerEl.createDiv({ cls: 'ai-lib-shelf-dropdown' });
+        const ownerDocument = dropdown.ownerDocument ?? document;
+        const ownerWindow = ownerDocument.defaultView ?? window;
+        let latestFooter = footer;
+        const getFooter = (): LibraryFooter => {
+            const live = this.view.lastLibraryFooter;
+            const cursor = latestFooter.cursor;
+            if (live?.shelf && cursor && (cursor === live.cursor
+                || (cursor.cursorId && cursor.cursorId === live.cursor?.cursorId))) return live;
+            return this.view.messages?.find(message => message.id === msgId)?.libraryFooter ?? latestFooter;
+        };
+        const getShelf = (): ShelfEntry[] => getFooter().shelf ?? [];
 
         // [Stage 4.5 / Q7] Shelf header — «По этой теме найдено —» (вариант Г):
         // просто показываем счётчик, без визуального разделения Primary/Additional,
@@ -1338,40 +1324,74 @@ export class LibraryUIController {
             debounceTimer: number | null;
         } = {
             query: '',
-            filteredIndices: shelf.map((_, i) => i),  // изначально все
+            filteredIndices: [],
             selectedIdx: -1,
             debounceTimer: null,
         };
-        // Keep the rendered snapshot separate from the mutable live array.
-        // It lets us preserve a keyboard selection when the live shelf changes.
-        let renderedShelf = shelf.slice();
+        let renderedShelf: ShelfEntry[] = [];
+        const entryIdentity = (entry: ShelfEntry): string => JSON.stringify([
+            entry.outlinePath, entry.headingRaw ?? entry.heading, entry.pdfLinktext, entry.page,
+        ]);
+        const indexOfEntry = (shelf: ShelfEntry[], entry: ShelfEntry): number => {
+            const index = shelf.indexOf(entry);
+            if (index >= 0) return index;
+            const key = entryIdentity(entry);
+            return shelf.findIndex(candidate => entryIdentity(candidate) === key);
+        };
 
-        // Функция для рендеринга списка entries (с учётом фильтра).
-        // [HOTFIX-14] Читает ЖИВУЮ полку (getShelf) — выделение (клон массива)
-        // и фоновая подгрузка видны сразу, без переоткрытия dropdown'а.
-        const renderList = () => {
-            const shelf = getShelf();
+        // Find the first visible row in DOM order, including duplicate top matches.
+        const firstVisibleRow = (): HTMLElement | undefined => {
+            if (!listContainer.scrollTop) return undefined;
+            const rows = listContainer.querySelectorAll<HTMLElement>('.ai-lib-shelf-entry');
+            const top = listContainer.getBoundingClientRect().top;
+            let lo = 0, hi = rows.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (rows[mid].getBoundingClientRect().bottom > top) hi = mid;
+                else lo = mid + 1;
+            }
+            return rows[lo];
+        };
+
+        let refreshTimer: number | undefined;
+        let focusTimer: number | undefined;
+        let lastInteraction = -Infinity;
+        let pendingRefresh = false;
+        let pointerDown = false;
+        const interactionDelay = 180;
+        const isInteracting = () => pointerDown || searchState.debounceTimer !== null
+            || Date.now() - lastInteraction < interactionDelay;
+
+        const clearRefreshTimer = () => {
+            if (refreshTimer !== undefined) ownerWindow.clearTimeout(refreshTimer);
+            refreshTimer = undefined;
+        };
+
+        // User-driven filtering renders immediately. A background flush preserves
+        // the visible row and never scrolls to the keyboard selection.
+        const renderList = (preserveScroll = true) => {
+            clearRefreshTimer();
+            pendingRefresh = false;
+            const footer = getFooter();
+            const shelf = footer.shelf ?? [];
             const selected = renderedShelf[searchState.filteredIndices[searchState.selectedIdx]];
+            const previousScrollTop = listContainer.scrollTop;
+            const anchorRow = preserveScroll ? firstVisibleRow() : undefined;
+            const anchor = anchorRow && renderedShelf[Number(anchorRow.dataset.shelfIndex)];
+            const anchorTop = anchorRow?.getBoundingClientRect().top;
+            const anchorWasTopMatch = !!anchorRow?.closest('.ai-lib-shelf-top-section');
             const queryLow = searchState.query.toLowerCase();
-            searchState.filteredIndices = shelf.map((entry, index) => ({
+            searchState.filteredIndices = queryLow ? shelf.map((entry, index) => ({
                 index,
-                score: !queryLow ? 1 : (entry.heading.toLowerCase().includes(queryLow)
-                    || shelfDisplayText(entry.heading).toLowerCase().includes(queryLow)) ? 2
+                score: entry.heading.toLowerCase().includes(queryLow)
+                    || shelfDisplayText(entry.heading).toLowerCase().includes(queryLow) ? 2
                     : entry.bookName.toLowerCase().includes(queryLow) ? 1 : 0,
             })).filter(item => item.score > 0)
                 .sort((a, b) => b.score - a.score)
-                .map(item => item.index);
-            if (selected) {
-                // Identity includes the page: equal headings can occur twice in a book.
-                searchState.selectedIdx = searchState.filteredIndices.findIndex(index => {
-                    const entry = shelf[index];
-                    return entry === selected || (entry.outlinePath === selected.outlinePath
-                        && entry.heading === selected.heading && entry.page === selected.page
-                        && entry.pdfLinktext === selected.pdfLinktext);
-                });
-            } else {
-                searchState.selectedIdx = queryLow && searchState.filteredIndices.length ? 0 : -1;
-            }
+                .map(item => item.index) : shelf.map((_, index) => index);
+            searchState.selectedIdx = selected
+                ? searchState.filteredIndices.indexOf(indexOfEntry(shelf, selected))
+                : queryLow && searchState.filteredIndices.length ? 0 : -1;
             renderedShelf = shelf.slice();
             listContainer.empty();
 
@@ -1528,41 +1548,73 @@ export class LibraryUIController {
                 }
             }
 
-            // [HOTFIX-14 / SEL-KEEP-DROPDOWN] Панель действий синхронизируется
-            // с каждым рендером списка: счётчик «Сравнить выбранные (N)» и
-            // наличие кнопки «Очистить» отражают ТЕКУЩЕЕ выделение (живую
-            // полку), а не состояние на момент открытия dropdown'а.
             updateActionsBar();
+            this.highlightSelectedShelfEntry(listContainer,
+                searchState.filteredIndices[searchState.selectedIdx] ?? -1, false);
+            if (preserveScroll) {
+                const anchorIndex = anchor ? indexOfEntry(shelf, anchor) : -1;
+                if (anchorIndex >= 0 && anchorTop !== undefined) {
+                    const replacements = listContainer.querySelectorAll<HTMLElement>(
+                        `.ai-lib-shelf-entry[data-shelf-index="${anchorIndex}"]`);
+                    const replacement = Array.from<HTMLElement>(replacements).find(row =>
+                        !!row.closest('.ai-lib-shelf-top-section') === anchorWasTopMatch) ?? replacements[0];
+                    if (replacement) {
+                        listContainer.scrollTop += replacement.getBoundingClientRect().top - anchorTop;
+                        return;
+                    }
+                }
+                listContainer.scrollTop = previousScrollTop;
+            }
         };
 
-        // [PDF-MINI-SEARCH] Debounced фильтрация.
+        const scheduleRefresh = () => {
+            if (!pendingRefresh || pointerDown || refreshTimer !== undefined) return;
+            const delay = Math.max(80, interactionDelay - (Date.now() - lastInteraction));
+            refreshTimer = ownerWindow.setTimeout(() => {
+                refreshTimer = undefined;
+                if (!dropdown.isConnected) { close(); return; }
+                if (pointerDown || searchState.debounceTimer !== null) return;
+                if (Date.now() - lastInteraction < interactionDelay) { scheduleRefresh(); return; }
+                try { renderList(); }
+                catch (e) { console.warn('Could not refresh the library shelf', e); }
+            }, delay);
+        };
+
+        const noteInteraction = () => { lastInteraction = Date.now(); };
+        listContainer.addEventListener('wheel', noteInteraction, { passive: true });
+        listContainer.addEventListener('scroll', noteInteraction, { passive: true });
+        dropdown.addEventListener('pointerdown', () => {
+            pointerDown = true;
+            noteInteraction();
+        });
+
         const performSearch = (query: string) => {
             searchState.query = query.trim();
             searchState.selectedIdx = -1;
-            renderList();
-
-            // Подсвечиваем выбранную entry.
+            renderList(false);
             this.highlightSelectedShelfEntry(listContainer,
                 searchState.filteredIndices[searchState.selectedIdx] ?? -1);
         };
 
-        // Debounced input handler.
         searchInput.addEventListener('input', () => {
-            if (searchState.debounceTimer) {
-                window.clearTimeout(searchState.debounceTimer);
+            noteInteraction();
+            if (searchState.debounceTimer !== null) {
+                ownerWindow.clearTimeout(searchState.debounceTimer);
             }
-            searchState.debounceTimer = window.setTimeout(() => {
+            searchState.debounceTimer = ownerWindow.setTimeout(() => {
                 searchState.debounceTimer = null;
-                performSearch(searchInput.value);
+                if (dropdown.isConnected) performSearch(searchInput.value);
+                else close();
             }, 150);
         });
 
         // [PDF-MINI-SEARCH] Keyboard navigation.
         searchInput.addEventListener('keydown', (e: KeyboardEvent) => {
+            noteInteraction();
             // Never apply Enter/arrows to results from the previous query.
             if (searchState.debounceTimer !== null &&
                 (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === 'Escape')) {
-                window.clearTimeout(searchState.debounceTimer);
+                ownerWindow.clearTimeout(searchState.debounceTimer);
                 searchState.debounceTimer = null;
                 if (e.key !== 'Escape') performSearch(searchInput.value);
             }
@@ -1585,10 +1637,9 @@ export class LibraryUIController {
                 e.preventDefault();
                 if (searchState.selectedIdx >= 0 && searchState.selectedIdx < searchState.filteredIndices.length) {
                     const selectedShelfIdx = searchState.filteredIndices[searchState.selectedIdx];
-                    const entry = getShelf()[selectedShelfIdx];
+                    const entry = renderedShelf[selectedShelfIdx];
                     if (entry) {
-                        // Имитируем клик по entry — вызываем тот же handler.
-                        this.switchShelfEntry(msgId, entry, footer.cursor);
+                        this.switchShelfEntry(msgId, entry, getFooter().cursor);
                     }
                 }
             } else if (e.key === 'Escape') {
@@ -1597,8 +1648,7 @@ export class LibraryUIController {
                     searchInput.value = '';
                     performSearch('');
                 } else {
-                    // Пустой input + Esc — закрыть dropdown.
-                    dropdown.remove();
+                    close();
                 }
             }
         });
@@ -1637,12 +1687,7 @@ export class LibraryUIController {
                     new Notice('Нет выбранных глав для сравнения — выделите главы (Ctrl+ЛКМ или ПКМ → «Выбрать для сравнения»).', 4000);
                     return;
                 }
-                // Удаляем dropdown ДО вызова async-метода — иначе onClickOutside
-                // может среагировать на клик раньше, чем async начнётся.
-                dropdown.remove();
-                // Удаляем onClickOutside listener вручную — он больше не нужен,
-                // dropdown уже удалён.
-                document.removeEventListener('click', onClickOutside);
+                close();
                 await this.view.handleLibraryCompareSelected(msgId);
             };
             // Кнопка «Очистить выделение».
@@ -1661,29 +1706,44 @@ export class LibraryUIController {
             }
         };
 
-        // Первоначальный рендеринг списка (без фильтра) — заодно строит панель действий.
-        renderList();
-
-        // [HOTFIX-11] Регистрируем хук обновления открытого dropdown — для
-        // мгновенной подгрузки записей расширенного пасса (renderList читает
-        // живой массив footer.shelf === cursor.shelf, мутация видна сразу).
-        this.activeShelfDropdown = { footerEl, dropdownEl: dropdown, renderList };
-
-        // Фокус на input после отрисовки.
-        window.setTimeout(() => searchInput.focus(), 0);
-
-        // Закрытие по клику вне dropdown.
-        // [FIX SHELF-SEL-G / Audit-7] onClickOutside объявлен ПОСЛЕ compareBtn.onclick,
-        // но это безопасно: стрелочная функция замыкает переменную лексически, тело
-        // выполняется только при клике (когда весь блок досчитан и onClickOutside
-        // инициализирован). TDZ-проблемы нет.
         const onClickOutside = (e: MouseEvent) => {
-            if (!dropdown.contains(e.target as Node)) {
-                dropdown.remove();
-                document.removeEventListener('click', onClickOutside);
-            }
+            if (!dropdown.contains(e.target as Node)) close();
         };
-        setTimeout(() => document.addEventListener('click', onClickOutside), 0);
+        const releasePointer = () => {
+            if (!pointerDown) return;
+            pointerDown = false;
+            noteInteraction();
+            scheduleRefresh();
+        };
+        const close = () => {
+            clearRefreshTimer();
+            if (searchState.debounceTimer !== null) ownerWindow.clearTimeout(searchState.debounceTimer);
+            if (focusTimer !== undefined) ownerWindow.clearTimeout(focusTimer);
+            ownerDocument.removeEventListener('click', onClickOutside);
+            ownerDocument.removeEventListener('pointerup', releasePointer, true);
+            ownerDocument.removeEventListener('pointercancel', releasePointer, true);
+            if (this.activeShelfDropdown?.dropdownEl === dropdown) this.activeShelfDropdown = null;
+            dropdown.remove();
+        };
+
+        renderList();
+        this.activeShelfDropdown = {
+            footerEl, dropdownEl: dropdown, renderList,
+            queueRefresh: next => {
+                latestFooter = next;
+                pendingRefresh = true;
+                scheduleRefresh();
+            },
+            isInteracting, close,
+        };
+        ownerDocument.addEventListener('pointerup', releasePointer, true);
+        ownerDocument.addEventListener('pointercancel', releasePointer, true);
+        focusTimer = ownerWindow.setTimeout(() => {
+            focusTimer = undefined;
+            if (!dropdown.isConnected) { close(); return; }
+            ownerDocument.addEventListener('click', onClickOutside);
+            searchInput.focus();
+        }, 0);
     }
 
     // ════════ renderShelfEntry ════════
@@ -1871,7 +1931,7 @@ export class LibraryUIController {
             }
             e.preventDefault();
             e.stopImmediatePropagation();
-            dropdown.remove();
+            this.closeShelfDropdown(dropdown);
             this.switchShelfEntry(msgId, entry, footer.cursor);
         };
 
@@ -2145,7 +2205,7 @@ export class LibraryUIController {
      * Снимает .is-search-selected со всех entries, ставит на entry по data-shelf-index.
      * Скроллит в видимую область.
      */
-    private highlightSelectedShelfEntry(listContainer: HTMLElement, originalIndex: number): void {
+    private highlightSelectedShelfEntry(listContainer: HTMLElement, originalIndex: number, scroll = true): void {
         // Снимаем предыдущую подсветку.
         const allEntries = listContainer.querySelectorAll('.ai-lib-shelf-entry.is-search-selected');
         allEntries.forEach(el => el.removeClass('is-search-selected'));
@@ -2166,7 +2226,7 @@ export class LibraryUIController {
             `.ai-lib-shelf-entry[data-shelf-index="${originalIndex}"]`);
         if (targets.length > 0) {
             targets.forEach(el => el.addClass('is-search-selected'));
-            targets[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            if (scroll) targets[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
         }
     }
 }

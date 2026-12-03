@@ -16,6 +16,7 @@ import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
 import { yieldToEventLoop } from '../TextUtils';
 import { extractChapterMapPage } from './ChapterMapExtraction';
+import { awaitSearch, isSearchCancelled, type SearchExecution } from './SearchExecution';
 import type { LibraryCursor, OutlineMatch, ChapterMapEntry } from './LibraryRetrieverTypes';
 import { resolveOutlineChapterForPdfPage as resolveOutlineChapterForPdfPageHelper, bodyMatchHeading, extractSectionFromOutline, buildHeadingChain, findParentSectionRange as findParentSectionRangeHelper, extractHeadingsWithPages, resolveConcentrationChapterForPdfPage, type ConcentrationOutlineMatch } from './LibraryOutlineIndex';
 import type { LibraryRetriever } from './LibraryRetriever';
@@ -47,7 +48,8 @@ export class LibraryChapterMapIndex {
      * Вызывается после того, как gather() нашёл главу; работает, пока LLM
      * готовит первый ответ — к моменту follow-up вопроса карта уже готова.
      */
-    async buildChapterMapInBackground(cursor: LibraryCursor): Promise<void> {
+    async buildChapterMapInBackground(cursor: LibraryCursor, execution?: SearchExecution): Promise<void> {
+        if (execution?.signal.aborted || cursor.chapterMap != null) return;
         const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         // [W2 / OVERHAUL v3] МГНОВЕННОЕ заполнение из eager-кеша (topicPages
@@ -56,10 +58,12 @@ export class LibraryChapterMapIndex {
         // ДОСТРОИТ карту (добавит keywords по STRUCTURAL_TERMS через
         // aliasCache) и атомарно перезапишет в finally — все 4 call-сайта
         // фасада получают поведение автоматически.
-        const eagerComplete = await this.fillChapterMapFromEagerCache(cursor, cacheGeneration);
+        const eagerComplete = await this.fillChapterMapFromEagerCache(cursor, cacheGeneration, execution);
+        if (execution?.signal.aborted || cacheGeneration !== this.host.chapterCacheGeneration) return;
         if (eagerComplete) {
-            if (cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
+            if (!execution?.signal.aborted && cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
                 for (const cb of this.host.chapterMapReadyCallbacks) {
+                    if (execution?.signal.aborted) break;
                     try { cb(cursor); } catch (e) {
                         DebugLogger.lib?.warn?.('onChapterMapReady callback failed', {
                             error: e instanceof Error ? e.message : String(e),
@@ -88,7 +92,7 @@ export class LibraryChapterMapIndex {
             if (!(pdfFile instanceof TFile)) {
                 return;
             }
-            const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+            const transFile = await awaitSearch(execution, () => this.host.pdfHelper.findTranslationFile(pdfFile));
             if (!transFile) {
                 return;
             }
@@ -102,18 +106,18 @@ export class LibraryChapterMapIndex {
                 const missingPages = cursor.availablePages.filter(page => !textMap.has(page));
                 debug?.info?.('buildChapterMap: cache hit', { pagesCount: textMap.size, missingPages: missingPages.length });
                 if (missingPages.length > 0) {
-                    const fetched = await this.host.pdfHelper.getTranslationForPages(
+                    const fetched = await awaitSearch(execution, () => this.host.pdfHelper.getTranslationForPages(
                         transFile, missingPages, pdfFile, this.host.headingForExtraction(cursor.heading),
-                    );
+                    ));
                     if (cacheGeneration !== this.host.chapterCacheGeneration) return;
                     for (const [page, text] of fetched) textMap.set(page, text);
                     this.host.inChapter.populateChapterCache(cursor, fetched, cacheGeneration);
                 }
             } else {
-                textMap = await this.host.pdfHelper.getTranslationForPages(
+                textMap = await awaitSearch(execution, () => this.host.pdfHelper.getTranslationForPages(
                     transFile, cursor.availablePages, pdfFile,
                     this.host.headingForExtraction(cursor.heading),
-                );
+                ));
                 if (cacheGeneration !== this.host.chapterCacheGeneration) return;
                 this.host.inChapter.populateChapterCache(cursor, textMap, cacheGeneration);
             }
@@ -128,7 +132,9 @@ export class LibraryChapterMapIndex {
             // (только тайминг; result — локальная переменная цикла).
             let pageYieldCounter = 0;
             for (const page of cursor.availablePages) {
-                if (++pageYieldCounter % 5 === 0) await yieldToEventLoop();
+                execution?.check();
+                if (execution?.needsYield()) await execution.yield();
+                if (!execution && ++pageYieldCounter % 5 === 0) await yieldToEventLoop();
                 const pageText = textMap.get(page) || '';
                 if (!pageText.trim()) continue;
                 const { keywords, topics } = this.extractPageKeywords(pageText);
@@ -143,6 +149,7 @@ export class LibraryChapterMapIndex {
                 topicsTotal: result.reduce((n, e) => n + e.topics.length, 0),
             });
         } catch (e) {
+            if (isSearchCancelled(e)) return;
             debug?.warn?.('buildChapterMap: failed (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -154,14 +161,15 @@ export class LibraryChapterMapIndex {
             // затирает мгновенное заполнение из eager-кеша — пилюли остаются;
             // спиннер-семантика сохранена: chapterMap проставляется всегда,
             // когда его ещё нет (undefined).
-            if (cacheGeneration === this.host.chapterCacheGeneration
+            if (!execution?.signal.aborted && cacheGeneration === this.host.chapterCacheGeneration
                 && cursor && (result.length > 0 || cursor.chapterMap === undefined || cursor.chapterMap === null)) {
                 cursor.chapterMap = result;
             }
             // Оповещение подписчиков: они проверяют идентичность курсора,
             // устаревшие события (от старых курсоров) игнорируются.
-            if (cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
+            if (!execution?.signal.aborted && cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
                 for (const cb of this.host.chapterMapReadyCallbacks) {
+                    if (execution?.signal.aborted) break;
                     try { cb(cursor); } catch (e) {
                         DebugLogger.lib?.warn?.('onChapterMapReady callback failed', {
                             error: e instanceof Error ? e.message : String(e),
@@ -191,7 +199,8 @@ export class LibraryChapterMapIndex {
      * отсутствии кеша/записи/topicPages (v4-кеш) — просто возвращает управление,
      * спиннер работает как прежде. Non-fatal: любая ошибка глушится.
      */
-    public async fillChapterMapFromEagerCache(cursor: LibraryCursor, expectedGeneration = this.host.chapterCacheGeneration): Promise<boolean> {
+    public async fillChapterMapFromEagerCache(cursor: LibraryCursor, expectedGeneration = this.host.chapterCacheGeneration,
+        execution?: SearchExecution): Promise<boolean> {
         try {
             if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) return false;
             if (cursor.chapterMap) return false; // already populated by another route
@@ -205,19 +214,19 @@ export class LibraryChapterMapIndex {
             if (cursor.outlinePath?.endsWith('.translations.md')) {
                 transPath = cursor.outlinePath;
             } else if (cursor.pdfPath && typeof bodySearchCache.findTransPathByExactPdfPath === 'function') {
-                transPath = await bodySearchCache.findTransPathByExactPdfPath(cursor.pdfPath);
+                transPath = await awaitSearch(execution, () => bodySearchCache.findTransPathByExactPdfPath(cursor.pdfPath));
             }
             if (!transPath && cursor.pdfPath && typeof bodySearchCache.getTransPathForPdf === 'function') {
-                transPath = await bodySearchCache.getTransPathForPdf(cursor.pdfPath);
+                transPath = await awaitSearch(execution, () => bodySearchCache.getTransPathForPdf(cursor.pdfPath));
             }
             if (!transPath && !cursor.pdfPath && cursor.pdfLinktext) {
-                transPath = await bodySearchCache.findTransPathByPdfName(cursor.pdfLinktext);
+                transPath = await awaitSearch(execution, () => bodySearchCache.findTransPathByPdfName(cursor.pdfLinktext));
             }
             if (!transPath) return false;
 
             if (expectedGeneration !== this.host.chapterCacheGeneration) return false;
             const getEntry = bodySearchCache.getChapterMapEntry?.bind(bodySearchCache) ?? bodySearchCache.get.bind(bodySearchCache);
-            const entry = await getEntry(transPath);
+            const entry = await awaitSearch(execution, () => getEntry(transPath, execution));
             if (expectedGeneration !== this.host.chapterCacheGeneration) return false;
             // v10 entries are upgraded per-file by getChapterMapEntry; if that
             // cannot complete, keep the legacy rendered-text fallback.
@@ -230,7 +239,7 @@ export class LibraryChapterMapIndex {
                 const keywords = entry.topicKeywords.get(key) ?? [];
                 if (topics.length > 0 || keywords.length > 0) result.push({ page, keywords, topics });
             }
-            if (expectedGeneration !== this.host.chapterCacheGeneration) return false;
+            if (execution?.signal.aborted || expectedGeneration !== this.host.chapterCacheGeneration) return false;
             cursor.chapterMap = result;
             DebugLogger.lib?.info?.('chapterMap: filled from eager cache', {
                 pagesMapped: result.length,
@@ -239,6 +248,7 @@ export class LibraryChapterMapIndex {
             });
             return true;
         } catch (e) {
+            if (isSearchCancelled(e)) return false;
             DebugLogger.lib?.warn?.('fillChapterMapFromEagerCache: failed (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });

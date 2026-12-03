@@ -48,8 +48,11 @@ export class SearchExecution {
     private waits = 0;
     private startedAt = now();
     private unlink?: () => void;
+    private nextInteractionCheckAt = 0;
+    private interactionWaitMs = 0;
 
-    constructor(external?: AbortSignal, private sliceBudgetMs = 8) {
+    constructor(external?: AbortSignal, private sliceBudgetMs = 8,
+        private isInteractionActive?: () => boolean) {
         if (external) {
             const abort = () => this.cancel();
             external.addEventListener('abort', abort, { once: true });
@@ -59,7 +62,16 @@ export class SearchExecution {
     }
     check(): void { if (this.signal.aborted) throw new SearchCancelledError(this.requestId); }
     cancel(): void { this.controller.abort(); this.unlink?.(); this.unlink = undefined; }
-    needsYield(): boolean { this.check(); return this.sliceWorkMs + now() - this.sliceStart >= this.sliceBudgetMs; }
+    forkBackground(isInteractionActive: () => boolean): SearchExecution {
+        return new SearchExecution(this.signal, 4, isInteractionActive);
+    }
+    getInteractionWaitMs(): number { return this.interactionWaitMs; }
+    needsYield(): boolean {
+        this.check();
+        const current = now();
+        return this.sliceWorkMs + current - this.sliceStart >= this.sliceBudgetMs
+            || (current >= this.nextInteractionCheckAt && this.isInteractionActive?.() === true);
+    }
     private observe(): void {
         const current = now();
         this.sliceWorkMs += current - this.sliceStart;
@@ -68,8 +80,27 @@ export class SearchExecution {
     }
     async yield(): Promise<void> {
         this.check(); this.observe(); this.yielded++;
-        await waitForSearch(new Promise<void>(resolve => setTimeout(resolve, 0)), this.signal);
+        if (now() >= this.nextInteractionCheckAt && this.isInteractionActive?.()) {
+            const start = now();
+            // Give input and paint a turn, then allow a short slice even while
+            // interaction is continuous so automatic search still makes progress.
+            for (let attempt = 0; attempt < 3 && this.isInteractionActive(); attempt++) {
+                await this.waitForTimer(16);
+            }
+            this.interactionWaitMs += now() - start;
+            this.nextInteractionCheckAt = now() + this.sliceBudgetMs;
+        } else {
+            await this.waitForTimer(0);
+        }
         this.sliceWorkMs = 0; this.sliceStart = now(); this.check();
+    }
+    private async waitForTimer(delay: number): Promise<void> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await waitForSearch(new Promise<void>(resolve => { timer = setTimeout(resolve, delay); }), this.signal);
+        } finally {
+            if (timer !== undefined) clearTimeout(timer);
+        }
     }
     async run<T>(work: () => T | PromiseLike<T>): Promise<T> {
         this.check(); this.observe(); this.waits++;
@@ -171,4 +202,33 @@ export async function mapSearchLimited<T, R>(values: readonly T[], concurrency: 
         }
     })));
     return out;
+}
+
+/** Cooperative work shared by consumers with independent cancellation. */
+export class SharedSearchWork<T> {
+    private readonly execution = new SearchExecution();
+    private readonly result: Promise<T>;
+    private consumers = 0;
+    private settled = false;
+
+    constructor(work: (execution: SearchExecution) => Promise<T>, onSettled: () => void) {
+        this.result = Promise.resolve().then(() => {
+            this.execution.check();
+            return work(this.execution);
+        }).finally(() => {
+            this.settled = true;
+            onSettled();
+        });
+    }
+
+    get cancelled(): boolean { return this.execution.signal.aborted; }
+
+    async join(signal?: AbortSignal): Promise<T> {
+        this.consumers++;
+        try {
+            return await waitForSearch(this.result, signal);
+        } finally {
+            if (--this.consumers === 0 && !this.settled) this.execution.cancel();
+        }
+    }
 }

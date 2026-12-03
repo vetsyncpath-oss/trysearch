@@ -563,6 +563,8 @@ export interface LibraryGatherOptions {
     signal?: AbortSignal;
     /** Calls in the same channel supersede each other. Independent callers use different keys. */
     cancellationKey?: string;
+    /** Recent interaction in the view that owns this search. */
+    isInteractionActive?: () => boolean;
     /** @internal Shared lifecycle propagated to round/helper calls. */
     execution?: import('./SearchExecution').SearchExecution;
     /** @internal True only while the parent queue actually runs in background. */

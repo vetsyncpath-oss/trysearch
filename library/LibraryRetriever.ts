@@ -1,5 +1,5 @@
 import { completeSearchBundle, freshSearchBundle, validateSearchBundle } from './RetrievalQuality';
-import { SearchExecutionRegistry, awaitSearch } from './SearchExecution';
+import { SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
 import { LibraryExtendedPass } from './LibraryExtendedPass';
@@ -1806,8 +1806,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // (deep и не-deep пути оба возвращают бандл через gatherInner).
             // [Э3.1 / R-5] qs передаётся ссылкой: фоновая цепочка продолжает
             // работать с снапшотом/контекстом ИСХОДНОГО запроса.
-            if (qs.deferredBodySearch) this.extendedPass.maybeLaunchDeferredBodySearch(qs, bundle);
-            this.extendedPass.maybeLaunchDeferredExtendedPass(qs, bundle);
+            const makeBackgroundExecution = () => opts.isInteractionActive
+                ? execution.forkBackground(opts.isInteractionActive) : execution;
+            if (bundle.cursor && bundle.source === 'library' && bundle.cursor.chapterMap == null) {
+                void this.buildChapterMapInBackground(bundle.cursor, makeBackgroundExecution());
+            }
+            if (qs.deferredBodySearch) {
+                this.extendedPass.maybeLaunchDeferredBodySearch({ ...qs, execution: makeBackgroundExecution() }, bundle);
+            }
+            this.extendedPass.maybeLaunchDeferredExtendedPass({ ...qs, execution: makeBackgroundExecution() }, bundle);
             return bundle;
         } catch (e) {
             DebugLogger.lib?.debug?.(execution.signal.aborted ? 'Search cancelled' : 'Search failed', execution.stats());
@@ -2235,13 +2242,6 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 if (!bundle.searchPath) bundle.searchPath = 'library';
             }
 
-            // [PHASE-2-CHAPTER-MAP] Build chapter map in background (non-blocking).
-            // Uses buildChapterMapInBackground (unified method) — populates both
-            // cursor.chapterMap AND chapter text cache in one pass.
-            if (bundle.cursor && bundle.source === 'library') {
-                void this.buildChapterMapInBackground(bundle.cursor);
-            }
-
             DebugLogger.lib.info('gather() complete', {
                 source: bundle.source, searchPath: bundle.searchPath,
                 hitsCount: bundle.hits.length, alternativesCount: bundle.alternatives!.length,
@@ -2351,8 +2351,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     }
 
     /** [Э3.3] Делегат → LibraryChapterMapIndex.buildChapterMapInBackground (перенос, карта §5.1); тип возврата выводится. */
-    public async buildChapterMapInBackground(cursor: LibraryCursor) {
-        return this.chapterMap.buildChapterMapInBackground(cursor);
+    public async buildChapterMapInBackground(cursor: LibraryCursor, execution?: SearchExecution) {
+        return this.chapterMap.buildChapterMapInBackground(cursor, execution);
     }
 
     /** [Э3.3] Делегат → LibraryChapterMapIndex.listOutlineFiles (перенос, карта §5.1); тип возврата выводится. */

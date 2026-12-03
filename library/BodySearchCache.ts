@@ -1,4 +1,4 @@
-import { awaitSearch, isSearchCancelled } from './SearchExecution';
+import { awaitSearch, isSearchCancelled, mapSearchLimited, SharedSearchWork, type SearchExecution } from './SearchExecution';
 import { getTranslationDocumentStore, StaleTranslationDocumentError } from '../pdf/TranslationDocumentStore';
 import type { TranslationDocument } from '../pdf/TranslationDocumentStore';
 import { verifyConceptPageEvidence, type ConceptPageEvidence } from './ChapterSearch';
@@ -69,6 +69,7 @@ import { App, TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
 import { cyrb53, tokenize, wbContainsStem, checkConceptsCoverage, conceptPages, phraseIntersectPages, passesBodyConceptFilter, passesBodyConceptFilterV2, extractBestSnippet, foldYo, searchTermKey, stemRuLight, splitPhraseWords, termPagesGet, normalizePdfPath } from '../TextUtils';
 import { extractChapterMapPage } from './ChapterMapExtraction';
+import { STRUCTURAL_TERMS } from './LibraryAliasDictionary';
 import {
     scorePage,
     isLikelyIndexPage,
@@ -419,8 +420,7 @@ export class BodySearchCache {
     private buildInProgress: boolean = false;
     private buildAbortController: AbortController | null = null;
 
-    /** In-flight rebuild dedup — concurrent rebuildFile(path) share one Promise. */
-    private inflightRebuilds: Map<string, Promise<FileCacheEntry | null>> = new Map();
+    private inflightRebuilds = new Map<string, SharedSearchWork<FileCacheEntry | null>>();
 
     /**
      * [v5] Background lazy rebuild queue.
@@ -444,14 +444,14 @@ export class BodySearchCache {
     private rebuildInFlight: boolean = false;
 
     /** Body pages share the raw document and bounded view lifetime with PDF extraction. */
-    private async getPagesMapCached(path: string, execution?: import('./SearchExecution').SearchExecution): Promise<Map<number, { ru: string; en: string }> | null> {
+    private async getPagesMapCached(path: string, execution?: SearchExecution): Promise<Map<number, { ru: string; en: string }> | null> {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) return null;
         const store = getTranslationDocumentStore(this.app);
         try {
             const doc = await store.get(file, execution?.signal);
             execution?.check();
-            return await awaitSearch(execution, () => this.getDocumentPages(doc));
+            return await awaitSearch(execution, () => this.getDocumentPages(doc, execution));
         } catch (error) {
             if (isSearchCancelled(error)) throw error;
             if (error instanceof StaleTranslationDocumentError) return null;
@@ -459,13 +459,24 @@ export class BodySearchCache {
         }
     }
 
-    private getDocumentPages(doc: TranslationDocument): Map<number, { ru: string; en: string }> {
-        return getTranslationDocumentStore(this.app).view(doc, BodySearchCache.prototype.parsePagesSorted, 'body-pages-v1',
-            content => this.parsePagesSorted(content), pages => {
+    private getDocumentPages(doc: TranslationDocument, execution?: SearchExecution): Promise<Map<number, { ru: string; en: string }>> {
+        const store = getTranslationDocumentStore(this.app);
+        return store.viewAsync(doc, BodySearchCache.prototype.parsePagesSorted, 'body-pages-v1',
+            async (content, work) => {
+                const pages = new Map<number, { ru: string; en: string }>();
+                for (const [number, page] of this.parseDocumentPages(content)) {
+                    if (work.needsYield()) {
+                        await work.yield();
+                        if (!store.isCurrent(doc)) throw new StaleTranslationDocumentError();
+                    }
+                    if (page.ru || page.en) pages.set(number, page);
+                }
+                return pages;
+            }, pages => {
                 let bytes = 0;
                 for (const page of pages.values()) bytes += (page.ru.length + page.en.length) * 2 + 96;
                 return bytes;
-            });
+            }, execution?.signal);
     }
 
     public trimPagesLru(keepPaths: ReadonlySet<string>): number {
@@ -937,8 +948,9 @@ export class BodySearchCache {
      * @param transPath  Path to .translations.md file.
      * @returns          FileCacheEntry or null if file not found / build failed.
      */
-    async get(transPath: string): Promise<FileCacheEntry | null> {
-        if (!this.cache) await this.load();
+    async get(transPath: string, execution?: SearchExecution): Promise<FileCacheEntry | null> {
+        execution?.check();
+        if (!this.cache) await awaitSearch(execution, () => this.load());
 
         const cached = this.cache!.files.get(transPath);
 
@@ -956,7 +968,7 @@ export class BodySearchCache {
         // Cache miss → on-demand rebuild
         if (!cached) {
             DebugLogger.cache?.debug?.('get: cache miss, rebuilding', { transPath });
-            return await this.rebuildFile(transPath);
+            return await this.rebuildFile(transPath, execution);
         }
 
         // mtime mismatch → rebuild
@@ -966,7 +978,7 @@ export class BodySearchCache {
                 cached: cached.mtime,
                 actual: file.stat.mtime,
             });
-            return await this.rebuildFile(transPath);
+            return await this.rebuildFile(transPath, execution);
         }
 
         // Cache hit — update lastUsed
@@ -978,21 +990,21 @@ export class BodySearchCache {
     }
 
     /** Load an entry for the chapter-map UI, upgrading v10 projections locally. */
-    public async getChapterMapEntry(transPath: string): Promise<FileCacheEntry | null> {
-        const entry = await this.get(transPath);
+    public async getChapterMapEntry(transPath: string, execution?: SearchExecution): Promise<FileCacheEntry | null> {
+        const entry = await this.get(transPath, execution);
         if (!entry || entry.topicKeywords) return entry;
         DebugLogger.cache?.debug?.('getChapterMapEntry: legacy projection missing, rebuilding this file', { transPath });
-        return this.rebuildFile(transPath);
+        return this.rebuildFile(transPath, execution);
     }
 
     /** Verify indexed candidate pages against current text; stale reads are unverified. */
     public async getConceptPageEvidence(
         path: string, concepts: { terms: string[]; abbreviations?: string[] }[], from: number, to: number,
-        execution?: import('./SearchExecution').SearchExecution,
+        execution?: SearchExecution,
     ): Promise<ConceptPageEvidence> {
         const generation = this.cacheGen;
         const epoch = this.getFileEpoch(path);
-        const entry = await awaitSearch(execution, () => this.get(path));
+        const entry = await awaitSearch(execution, () => this.get(path, execution));
         execution?.check();
         // Empty postings do not prove absence in a dictionary-limited index.
         // Avoid parsing a whole book when there are no indexed candidates.
@@ -1224,31 +1236,30 @@ export class BodySearchCache {
      * @param transPath  Path to .translations.md file.
      * @returns          FileCacheEntry or null if file not found / build failed.
      */
-    async rebuildFile(transPath: string): Promise<FileCacheEntry | null> {
-        if (!this.cache) await this.load();
+    async rebuildFile(transPath: string, execution?: SearchExecution): Promise<FileCacheEntry | null> {
+        execution?.check();
+        if (!this.cache) await awaitSearch(execution, () => this.load());
 
         // Promise-dedup: if rebuild already in-flight for this path, share Promise
         const inflight = this.inflightRebuilds.get(transPath);
-        if (inflight) {
+        if (inflight && !inflight.cancelled) {
             DebugLogger.cache?.trace?.('rebuildFile: sharing in-flight Promise', { transPath });
-            return inflight;
+            return inflight.join(execution?.signal);
         }
 
-        const promise = this.rebuildFileInner(transPath);
-        this.inflightRebuilds.set(transPath, promise);
-
-        try {
-            return await promise;
-        } finally {
-            this.inflightRebuilds.delete(transPath);
-        }
+        const work = new SharedSearchWork(job => this.rebuildFileInner(transPath, job), () => {
+            if (this.inflightRebuilds.get(transPath) === work) this.inflightRebuilds.delete(transPath);
+        });
+        this.inflightRebuilds.set(transPath, work);
+        return work.join(execution?.signal);
     }
 
     /**
      * Inner worker for rebuildFile — does actual I/O + build.
      * Called once per in-flight path; result shared via Promise-dedup.
      */
-    private async rebuildFileInner(transPath: string): Promise<FileCacheEntry | null> {
+    private async rebuildFileInner(transPath: string, execution?: SearchExecution): Promise<FileCacheEntry | null> {
+        execution?.check();
         // [FIX-0.6] Capture cacheGen at start — a GLOBAL reset (clear() / wildcard '*'
         // invalidation) during any await below must still abort the write to avoid
         // resurrecting a deleted entry in a freshly emptied cache.
@@ -1273,10 +1284,11 @@ export class BodySearchCache {
         let document: TranslationDocument;
         let pagesMap: Map<number, { ru: string; en: string }>;
         try {
-            document = await getTranslationDocumentStore(this.app).get(file);
+            document = await getTranslationDocumentStore(this.app).get(file, execution?.signal);
             content = document.content;
-            pagesMap = this.getDocumentPages(document);
+            pagesMap = await this.getDocumentPages(document, execution);
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
             DebugLogger.cache?.warn?.('rebuildFile: failed to read file', {
                 transPath,
                 error: e instanceof Error ? e.message : String(e),
@@ -1285,7 +1297,8 @@ export class BodySearchCache {
         }
 
         try {
-            const entry = await this.buildFileIndex(transPath, content, pagesMap);
+            const entry = await this.buildFileIndex(transPath, content, pagesMap, execution);
+            execution?.check();
             if (!getTranslationDocumentStore(this.app).isCurrent(document)) return null;
             if (!entry) {
                 // Build failed (no pages parsed) — remove from cache
@@ -1344,6 +1357,7 @@ export class BodySearchCache {
 
             return entry;
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
             DebugLogger.cache?.warn?.('rebuildFile: build failed', {
                 transPath,
                 error: e instanceof Error ? e.message : String(e),
@@ -1804,7 +1818,7 @@ export class BodySearchCache {
      * вставки pdfToMdMap» (аудит deep search, конфликт К1: заявлен «полный
      * обход корпуса», фактически ≤25% корпуса в порядке открытия книг).
      * Теперь:
-     *   1. Parallel: cache.get(path) для ВСЕХ transPaths (без slice!).
+     *   1. cache.get(path) для ВСЕХ transPaths с ограничением параллелизма.
      *   2. PHASE A (in-memory, дёшево — только termPages, без file I/O):
      *      для каждого файла считается, сколько ГЛАВНЫХ (isMain) и
      *      дополнительных концептов имеют хоть один алиас в индексе
@@ -1893,25 +1907,19 @@ export class BodySearchCache {
         const t0 = Date.now();
 
         try {
-            // [HOTFIX-15 / К1] БЕЗ slice: cache.get для ВСЕХ переданных путей
-            // (дёшево — in-memory/persisted записи; тяжёлое file I/O начинается
-            // только в Phase B, и только для файлов с candidate pages).
-            // Parallel: cache.get for each file
-            const entries = await awaitSearch(opts.execution, () => Promise.all(
-                transPaths.map(async (path) => {
-                    try {
-                        const entry = await awaitSearch(opts.execution, () => this.get(path));
-                        return { path, entry };
-                    } catch (e) {
-                        opts.execution?.check();
-                        DebugLogger.cache?.warn?.('searchInFiles: cache.get failed', {
-                            path: path.split('/').pop(),
-                            error: e instanceof Error ? e.message : String(e),
-                        });
-                        return { path, entry: null };
-                    }
-                })
-            ));
+            // Cover every path before ranking. A cache miss may read and index a whole book.
+            const entries = await mapSearchLimited(transPaths, 3, async path => {
+                try {
+                    return { path, entry: await this.get(path, opts.execution) };
+                } catch (e) {
+                    opts.execution?.check();
+                    DebugLogger.cache?.warn?.('searchInFiles: cache.get failed', {
+                        path: path.split('/').pop(),
+                        error: e instanceof Error ? e.message : String(e),
+                    });
+                    return { path, entry: null };
+                }
+            }, opts.execution);
 
             // Adaptive minConcepts: max(1, mainConceptsCount)
             // If query has 1 main concept → require at least 1 match.
@@ -2190,7 +2198,7 @@ export class BodySearchCache {
                 // поиски по тем же книгам больше не перечитывают файлы.
                 let pagesMap: Map<number, { ru: string; en: string }>;
                 try {
-                    pagesMap = (await awaitSearch(opts.execution, () => this.getPagesMapCached(path)))!;
+                    pagesMap = (await this.getPagesMapCached(path, opts.execution))!;
                 } catch (e) {
                     opts.execution?.check();
                     DebugLogger.cache?.warn?.('searchInFiles: failed to read/parse file', {
@@ -3507,6 +3515,7 @@ export class BodySearchCache {
         transPath: string,
         content: string,
         pagesMap: Map<number, { ru: string; en: string }> = this.parsePagesSorted(content),
+        execution?: SearchExecution,
     ): Promise<FileCacheEntry | null> {
         const file = this.app.vault.getAbstractFileByPath(transPath);
         if (!(file instanceof TFile)) {
@@ -3532,8 +3541,10 @@ export class BodySearchCache {
         }
 
         // Ensure dictionary is loaded
-        await this.ensureDictionarySet();
-        if (!this.dictionarySet) {
+        await awaitSearch(execution, () => this.ensureDictionarySet());
+        const dictionarySet = this.dictionarySet;
+        const stemDictSet = this.stemDictSet;
+        if (!dictionarySet) {
             throw new Error('Dictionary not available');
         }
 
@@ -3549,7 +3560,15 @@ export class BodySearchCache {
 
         // Sort pages by page number ascending for consistent output
         const sortedPages = [...pagesMap.entries()].sort((a, b) => a[0] - b[0]);
-        const aliasCache = this.plugin?.libraryRetriever?.getAliasState?.()?.aliasCache;
+        const aliasCache: ReadonlyMap<string, string[]> | undefined = this.plugin?.libraryRetriever?.getAliasState?.()?.aliasCache;
+        // The dictionary cache can be refreshed while a file build yields.
+        const chapterAliases = execution && aliasCache ? new Map<string, string[]>() : undefined;
+        if (chapterAliases && aliasCache) {
+            for (const term of STRUCTURAL_TERMS) {
+                const aliases = aliasCache.get(term);
+                if (aliases !== undefined) chapterAliases.set(term, Array.isArray(aliases) ? [...aliases] : aliases);
+            }
+        }
 
         // [DIAGNOSTIC] Sample tokens from first page to verify parsing works
         let sampleTokens: string[] = [];
@@ -3583,6 +3602,7 @@ export class BodySearchCache {
         };
 
         for (const [pageNum, pageData] of sortedPages) {
+            if (execution?.needsYield()) await execution.yield();
             const combined = (pageData.ru + ' ' + pageData.en).toLowerCase();
             // Tokenize with minLen=3 ([FIX P3-5/NEW-2 / OVERHAUL] док-синхронизация:
             // код ниже вызывает tokenize(combined, 3) — комментарий враил «4»;
@@ -3592,7 +3612,7 @@ export class BodySearchCache {
 
             for (const token of pageTokens) {
                 // Only index dictionary terms (compact cache)
-                if (this.dictionarySet.has(token)) {
+                if (dictionarySet.has(token)) {
                     pushUnique(termPages, token, pageNum);
                 }
                 // [Ф2a / v6] Стем-ключ: основа ≥4, если она — основа словарного
@@ -3602,7 +3622,7 @@ export class BodySearchCache {
                 // словарного токена (легаси-инвариант потребителей .get()).
                 // Основы <4 («кож» от «кожи») — граница П1, ручной словарь.
                 const stemKey = searchTermKey(token);
-                if (stemKey.length >= 4 && this.stemDictSet?.has(stemKey)) {
+                if (stemKey.length >= 4 && stemDictSet?.has(stemKey)) {
                     pushUnique(termPages, stemKey, pageNum);
                 }
             }
@@ -3610,7 +3630,7 @@ export class BodySearchCache {
             // Canonical page projection for the eager and cursor chapter maps.
             // Source is the parsed RU overlay; page verification still uses
             // PdfTranslationHelper's rendered text and is intentionally separate.
-            const chapterMapPage = extractChapterMapPage(pageData.ru ?? '', aliasCache);
+            const chapterMapPage = extractChapterMapPage(pageData.ru ?? '', chapterAliases ?? aliasCache);
             if (chapterMapPage.topics.length > 0) {
                 const topics = chapterMapPage.topics;
                 topicPages.set(String(pageNum), topics);
@@ -3626,6 +3646,7 @@ export class BodySearchCache {
             }
         }
 
+        if (execution?.needsYield()) await execution.yield();
         const entry: FileCacheEntry = {
             transPath,
             pdfPath,
@@ -3679,26 +3700,23 @@ export class BodySearchCache {
      */
     parsePagesSorted(content: string): Map<number, { ru: string; en: string }> {
         const pages = new Map<number, { ru: string; en: string }>();
+        for (const [number, page] of this.parseDocumentPages(content)) {
+            if (page.ru || page.en) pages.set(number, page);
+        }
+        return pages;
+    }
 
+    private *parseDocumentPages(content: string): Generator<[number, { ru: string; en: string }]> {
         // [L-PARSE-1 FIX] Tolerant regex — handles trailing whitespace, extra spaces
         const pageRegex = /^##\s+Page\s+(\d+)/gm;
-        const matches = [...content.matchAll(pageRegex)];
-
-        for (let i = 0; i < matches.length; i++) {
-            const pageNum = parseInt(matches[i][1], 10);
-            if (isNaN(pageNum)) continue;
-
-            const start = matches[i].index! + matches[i][0].length;
-            const end = i + 1 < matches.length ? matches[i + 1].index! : content.length;
-            const section = content.slice(start, end);
-
-            const { ru, en } = this.parsePageSectionSorted(section);
-            if (ru || en) {
-                pages.set(pageNum, { ru, en });
-            }
+        let current = pageRegex.exec(content);
+        while (current) {
+            const next = pageRegex.exec(content);
+            const start = current.index + current[0].length;
+            const section = content.slice(start, next?.index ?? content.length);
+            yield [parseInt(current[1], 10), this.parsePageSectionSorted(section)];
+            current = next;
         }
-
-        return pages;
     }
 
     /**
