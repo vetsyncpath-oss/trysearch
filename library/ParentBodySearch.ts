@@ -16,7 +16,7 @@ import { resultKey } from './ResultIdentity';
 type TFile = NonNullable<ReturnType<LibraryRetriever['resolvePdfFileCached']>>;
 
 export const PARENT_BODY_LIMITS = Object.freeze({ candidates: 48, pages: 120, batch: 8,
-    indexedBatchesPerTurn: 3, foregroundResults: 3, foregroundLookahead: 4,
+    indexedBatchesPerTurn: 3, foregroundResults: 3, foregroundLookahead: 4, deepForegroundTurns: 12,
     cachedPages: 128, cachedBytes: 8 * 1024 * 1024 });
 
 /** Preserve score order within each book; one book cannot consume the whole budget. */
@@ -103,25 +103,26 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     const contentCache = new Map<string, string>();
     // Bound this temporary cache as well as the shared document store. Missing pages
     // are memoized only within this query; a later query can retry them.
-    const textCache = new Map<string, { text: string | undefined; bytes: number; current: () => boolean }>();
-    let cacheBytes = 0, next = 0, firstSweep = true, firstConfirmedMs: number | undefined;
+    const memo = qs.parentPageTextMemo ??= { entries: new Map(), bytes: 0 };
+    const textCache = memo.entries;
+    let next = 0, firstSweep = true, firstConfirmedMs: number | undefined;
     let pageBudget = background ? Infinity : PARENT_BODY_LIMITS.pages;
     const stats = { prepared: 0, checkedPages: 0, indexedPages: 0, fallbackPages: 0, pageLoads: 0, batches: 0 };
     const cachedText = (key: string) => {
         const cached = textCache.get(key);
         if (cached && !cached.current()) {
-            cacheBytes -= cached.bytes; textCache.delete(key); return undefined;
+            memo.bytes -= cached.bytes; textCache.delete(key); return undefined;
         }
         return cached;
     };
     const cacheText = (key: string, text: string | undefined, current: () => boolean): void => {
         const bytes = (text?.length ?? 0) * 2 + key.length * 2 + 64;
         if (bytes > PARENT_BODY_LIMITS.cachedBytes) return;
-        cacheBytes -= textCache.get(key)?.bytes ?? 0;
-        textCache.delete(key); textCache.set(key, { text, bytes, current }); cacheBytes += bytes;
-        while (textCache.size > PARENT_BODY_LIMITS.cachedPages || cacheBytes > PARENT_BODY_LIMITS.cachedBytes) {
+        memo.bytes -= textCache.get(key)?.bytes ?? 0;
+        textCache.delete(key); textCache.set(key, { text, bytes, current }); memo.bytes += bytes;
+        while (textCache.size > PARENT_BODY_LIMITS.cachedPages || memo.bytes > PARENT_BODY_LIMITS.cachedBytes) {
             const oldest = textCache.keys().next().value!;
-            cacheBytes -= textCache.get(oldest)!.bytes; textCache.delete(oldest);
+            memo.bytes -= textCache.get(oldest)!.bytes; textCache.delete(oldest);
         }
     };
     for (const c of candidates) {
@@ -230,7 +231,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 if (!requested.length && !route.proof.checkedPages) requested = [route.fallbackPage];
                 if (!requested.length) { route.done = true; publishEvidence(route); return; }
             }
-            const keys = requested.map(page => JSON.stringify([route.trans.path, route.trans.stat.mtime, route.trans.stat.size, page]));
+            const keys = requested.map(page => JSON.stringify([route.trans.path, route.trans.stat.mtime, route.trans.stat.size, route.pdf.path, page]));
             const missing = requested.filter((_, i) => !cachedText(keys[i]));
             let loaded = new Map<number, string>();
             if (missing.length) {
@@ -335,8 +336,9 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
             candidates: candidates.length, selected: ranked.length, confirmed: output.length,
             pending: pending(), unverifiedBeyondBudget: allRoutes.length - ranked.length,
             driver: plan.driver?.concept.source, required: required.map(i => concepts[i].source),
-            phase: qs.deferredCtx ? 'deferred' : 'foreground', passMs: Date.now() - passStarted,
-            firstConfirmedMs, cachedPages: textCache.size, textCacheBytes: cacheBytes, ...stats });
+            phase: backgroundWork ? 'deferred' : 'foreground', turns: steps,
+            turnBudget: Number.isFinite(maxSteps) ? maxSteps : null, passMs: Date.now() - passStarted,
+            firstConfirmedMs, cachedPages: textCache.size, textCacheBytes: memo.bytes, ...stats });
         markUnresolvedRoutes();
         return output.length ? output : null;
     };
@@ -345,24 +347,31 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     // instead of silently discarding the routes after the foreground budget.
     const target = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundResults;
     const lookahead = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundLookahead;
-    let result = await run(target, lookahead, fullPass, fullPass ? Infinity : PARENT_BODY_LIMITS.candidates);
+    // Only the public deep-search route can attach an unfinished parent queue
+    // to its shelf or complete it synchronously when no answer is available.
+    // Isolated rescue rounds lack that contract; a shelf-owned recovery round
+    // explicitly supplies it and may therefore retain its remaining queue.
+    const progressive = !fullPass && opts.deepMode === true
+        && (opts.rescueRound !== true || opts.allowRescueContinuation === true) && !opts.forceBook;
+    let result = await run(target, lookahead, fullPass,
+        fullPass ? Infinity : progressive ? PARENT_BODY_LIMITS.deepForegroundTurns : PARENT_BODY_LIMITS.candidates);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.
     while (fullPass && !result && pending(fullPass)) result = await run(target, lookahead, fullPass);
-    const capped = () => [...routes.values()].some(route => route && route.done
+    const capped = () => [...routes.values()].some(route => route && route.done && route.current()
         && route.candidate.originalBodyEvidence?.status === 'partial'
         && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
         && (!route.available || route.available.some(p => !route.proof.has(p))));
     if ((pending() || ranked.length < allRoutes.length || capped()) && !fullPass && deferredEnabled) {
         qs.parentBodyContinuation = {
-            resume: async () => {
+            resume: async (mode?: { synchronous?: boolean; maxTurns?: number }) => {
                 qs.execution?.check();
                 // A winning rescue round may copy the continuation into another
                 // QueryState. Its captured boundary still needs the deferred marker.
-                qs.deferredCtx ??= { concepts, opts, scoreTokens,
+                if (!mode?.synchronous) qs.deferredCtx ??= { concepts, opts, scoreTokens,
                     minHits: qs.se.extendedPassMinCandidates ?? 5, qs };
                 ranked.push(...allRoutes.slice(ranked.length));
-                backgroundWork = true;
+                backgroundWork = mode?.synchronous !== true;
                 pageBudget = Infinity;
                 for (const route of routes.values()) {
                     if (route && route.done && route.current()
@@ -370,8 +379,11 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                         && route.proof.checkedPages >= PARENT_BODY_LIMITS.pages
                         && (!route.available || route.available.some(p => !route.proof.has(p)))) route.done = false;
                 }
-                return run(Infinity, Infinity, true);
-            }, getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
+                const maxTurns = Number.isFinite(mode?.maxTurns) && mode!.maxTurns! > 0
+                    ? Math.floor(mode!.maxTurns!) : Infinity;
+                return run(Infinity, Infinity, true, maxTurns);
+            }, hasPending: () => pending() > 0 || ranked.length < allRoutes.length || capped(),
+            getIncomplete: () => qs.searchIncomplete, concepts, opts, scoreTokens,
         };
     }
     return result;

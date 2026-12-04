@@ -44,6 +44,8 @@ export interface ShelfNavigator {
     getLastExpansionFor(cursorId: string | number | undefined): { addedCount: number; shelf: ShelfEntry[] } | null;
     readonly activeExpansionCursorId: string | number | undefined;
     onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number) => void): () => void;
+    deferredBodyStatus?(cursorId?: string): 'running' | 'paused' | undefined;
+    resumeDeferredBodySearch?(cursorId?: string): boolean;
 }
 
 /** Чтение внутри главы, сводки, grounding-текст. */
@@ -56,7 +58,7 @@ export interface ChapterReader {
     gatherMultipleShelfChapters(cursor: LibraryCursor, indices: number[], opts?: { pageMaxChars?: number; maxTotalChars?: number }): Promise<LibraryBundle>;
     asGroundingText(bundle: LibraryBundle, maxChars?: number): string;
     listOutlineFiles(): Promise<TFile[]>;
-    buildChapterMapInBackground(cursor: LibraryCursor): Promise<void>;
+    buildChapterMapInBackground(cursor: LibraryCursor, signal?: AbortSignal): Promise<void>;
     onChapterMapReady(cb: (cursor: LibraryCursor) => void): () => void;
 }
 

@@ -36,10 +36,16 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
 import type { SearchExecution } from './SearchExecution';
 
 export interface QueryState {
+    /** Version-guarded page text shared by parent and rescue rounds of this query. */
+    parentPageTextMemo?: { entries: Map<string, { text: string | undefined; bytes: number; current: () => boolean }>; bytes: number };
     /** Per-request linear page results. Shared with rescue, never shared across requests. */
     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
+    /** Driver-page positions are outline-independent; chapter bounds are always re-resolved. */
+    bodyDriverPagesMemo?: Map<string, Map<string, number[]>>;
     /** Supplemental linear search, continued after a verified foreground hit. */
     deferredBodySearch?: () => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
+    /** Indexed candidates deferred after the first useful source; query-local. */
+    deferredBodyIndexedPaths?: string[];
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;
@@ -121,7 +127,9 @@ export interface QueryState {
     parentRoundConcepts?: Concept[];
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
-        resume: () => Promise<Candidate[] | null>;
+        resume: (mode?: { synchronous?: boolean; maxTurns?: number }) => Promise<Candidate[] | null>;
+        /** Pending verification, not the broader count of unavailable sources. */
+        hasPending?: () => boolean;
         getIncomplete?: () => import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
         concepts: Concept[];
         opts: LibraryGatherOptions;

@@ -1513,6 +1513,14 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
     public cancelSearch(channel?: string): void { this.searchExecutions.cancel(channel); }
 
+    public deferredBodyStatus(cursorId?: string): 'running' | 'paused' | undefined {
+        return this.extendedPass.deferredBodyStatus(cursorId);
+    }
+
+    public resumeDeferredBodySearch(cursorId?: string): boolean {
+        return this.extendedPass.resumeDeferredBodySearch(cursorId);
+    }
+
     private async finalizeQueryQuality(bundle: LibraryBundle, qs: QueryState): Promise<LibraryBundle> {
         const cursor = bundle.cursor;
         const original = bundle;
@@ -1605,7 +1613,36 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 this.endTrace(trace, initial);
                 return initial;
             }
-            const bundle0 = await this.finalizeQueryQuality(initial, qs);
+            let bundle0 = await this.finalizeQueryQuality(initial, qs);
+            // A shortened parent pass must not be abandoned when body/other
+            // channels fail to create a usable result and shelf. In that case
+            // finish the same queue synchronously, then resolve its confirmed
+            // candidates through the ordinary deep extraction and quality gate.
+            // With a usable shelf the continuation is launched after return.
+            if (opts.deepMode === true && opts.rescueRound !== true && qs.parentBodyContinuation
+                && (!bundle0.hits.length || !bundle0.cursor)) {
+                const continuation = qs.parentBodyContinuation;
+                qs.parentBodyContinuation = undefined;
+                try {
+                    const resumed = await awaitSearch(execution, () => continuation.resume({ synchronous: true }));
+                    const incomplete = continuation.getIncomplete?.();
+                    if (qs.searchIncomplete?.reason === 'parent-incomplete') qs.searchIncomplete = incomplete;
+                    if (resumed?.length) {
+                        const recovered = await awaitSearch(execution, () => this.deep.gatherDeep(
+                            input, opts, resumed, continuation.scoreTokens, [], freshSearchBundle(bundle0), continuation.concepts, qs));
+                        const checked = await this.finalizeQueryQuality(recovered, qs);
+                        if (checked.hits.length && (!bundle0.hits.length
+                            || checked.hits.some(hit => hit.retrievalQuality?.status === 'direct'))) bundle0 = checked;
+                    }
+                    DebugLogger.lib.info('parents: unfinished queue completed before empty result', {
+                        resumed: resumed?.length ?? 0, hits: bundle0.hits.length,
+                    });
+                } catch (error) {
+                    execution.check();
+                    qs.searchIncomplete ??= { reason: 'parent-incomplete', total: 1, remaining: 1 };
+                    DebugLogger.lib.warn('parents: synchronous continuation failed', { error: String(error) });
+                }
+            }
             // [ВОЛНА 6 / RS] Точка схождения всех путей (rs-rescue-wave6-spec
             // §2): пост-rescue полку видит endTrace (воронка честна) и
             // deferred-пасс (двойного расширения нет). Guard обёртки — первая
@@ -1613,7 +1650,111 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // поведение байт-в-байт); внутренние guard'ы/try/catch — в стейдже
             // (K24: раунд 2 — замыкание в gatherInner МИМО обёртки).
             let bundle = bundle0;
-            if (qs.se.rescueEnabled === true && opts.rescueRound !== true
+            // A source-backed partial body result is useful immediately. Keep
+            // its delivered context stable; run an initial body wave, then
+            // recovery, before continuing the remaining body queue.
+            // Explicit full search, scoped searches and empty results retain
+            // their synchronous semantics.
+            const progressivePartial = opts.deepMode === true && opts.forceBodySearch !== true
+                && !opts.forceBook && opts.rescueRound !== true && !!qs.deferredBodySearch
+                && !!bundle0.cursor && bundle0.hits.some(h => h.retrievalQuality?.status === 'partial');
+            if (progressivePartial) {
+                const bodyTask = qs.deferredBodySearch!;
+                const retriever = this;
+                const snapshot: LibraryBundle = { ...bundle0, hits: bundle0.hits.map(hit => ({ ...hit })),
+                    alternatives: bundle0.alternatives?.map(alt => ({ ...alt })),
+                    cursor: bundle0.cursor ? { ...bundle0.cursor, shelf: bundle0.cursor.shelf.map(entry => ({ ...entry })) } : undefined,
+                    qualityDiagnostics: bundle0.qualityDiagnostics ? { ...bundle0.qualityDiagnostics,
+                        rejected: [...bundle0.qualityDiagnostics.rejected] } : undefined };
+                qs.deferredBodySearch = async function* () {
+                    const bodyIterator = bodyTask()[Symbol.asyncIterator]();
+                    let bodyDone = false;
+                    const parentRounds: Array<{ qs: QueryState; options: LibraryGatherOptions;
+                        continuation: NonNullable<QueryState['parentBodyContinuation']> }> = [];
+                    const failedBodyWave = (error: unknown) => {
+                        qs.execution?.check();
+                        bodyDone = true;
+                        qs.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                        bundle0.searchIncomplete ??= qs.searchIncomplete;
+                        DebugLogger.lib.warn('progressive body waves failed', { error: String(error) });
+                    };
+                    try {
+                        try {
+                            const first = await bodyIterator.next();
+                            bodyDone = first.done === true;
+                            if (!first.done) yield first.value;
+                        } catch (error) {
+                            // A failed body wave is incomplete, not proof of absence;
+                            // still allow independently useful rescue/terminal work.
+                            failedBodyWave(error);
+                        }
+                        qs.execution?.check();
+                        const backgroundQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined,
+                            deferredCtx: null, parentBodyContinuation: undefined, deferredPassScheduled: false,
+                            supplementalBundle: undefined };
+                        if (backgroundQs.se.rescueEnabled === true) {
+                            const rescued = await retriever.rescue.maybeRescue(input, opts, backgroundQs, snapshot,
+                                (roundOpts: LibraryGatherOptions) => {
+                                    const roundQs: QueryState = { ...backgroundQs, extendedPassTried: false, deferredCtx: null,
+                                        parentBodyContinuation: undefined, deferredBodySearch: undefined,
+                                        deferredPassScheduled: false, supplementalBundle: undefined };
+                                    (roundQs as any).rescueRound = true;
+                                    const options: LibraryGatherOptions = { ...roundOpts, backgroundParentPass: false,
+                                        allowRescueContinuation: true };
+                                    return retriever.gatherInner(input, options, roundQs).then(result => {
+                                        if (roundQs.parentBodyContinuation) parentRounds.push({ qs: roundQs, options,
+                                            continuation: roundQs.parentBodyContinuation });
+                                        return retriever.finalizeQueryQuality(result, roundQs);
+                                    });
+                                });
+                            if (rescued.cursor?.shelf.length) yield rescued.cursor.shelf;
+                        }
+                        qs.execution?.check();
+                        if (backgroundQs.se.obsidianTerminalFallbackEnabled !== false && backgroundQs.resolvedConcepts?.length
+                            && !(opts.forceLibraryMode === true && opts.forceBodySearch !== true)
+                            && !isLowConfidenceMainAnchor(backgroundQs.resolvedConcepts)) {
+                            const fallback = await retriever.obsidianFallback.tryObsidianSearchFallback(
+                                backgroundQs.resolvedConcepts, opts, freshSearchBundle(snapshot), backgroundQs);
+                            if (fallback.hits.length) {
+                                const checked = await retriever.finalizeQueryQuality(fallback, backgroundQs);
+                                if (checked.cursor?.shelf.length) yield checked.cursor.shelf;
+                            }
+                        }
+                        // Rescue parents are resumed one small turn per emitted
+                        // wave, with the same cancellation and user-controlled budget.
+                        for (const round of parentRounds) {
+                            try {
+                                while (round.continuation.hasPending?.()) {
+                                    qs.execution?.check();
+                                    const candidates = await round.continuation.resume({ maxTurns: 1 });
+                                    if (!candidates?.length) { yield []; continue; }
+                                    const recovered = await retriever.deep.gatherDeep(input, round.options, candidates,
+                                        round.continuation.scoreTokens, [], freshSearchBundle(snapshot),
+                                        round.continuation.concepts, round.qs);
+                                    const checked = await retriever.finalizeQueryQuality(recovered, round.qs);
+                                    yield checked.cursor?.shelf ?? [];
+                                }
+                            } catch (error) {
+                                qs.execution?.check();
+                                bundle0.searchIncomplete ??= { reason: 'parent-incomplete', total: 1, remaining: 1 };
+                                DebugLogger.lib.warn('progressive rescue parents failed', { error: String(error) });
+                            }
+                        }
+                        try {
+                            while (!bodyDone) {
+                                qs.execution?.check();
+                                const next = await bodyIterator.next();
+                                bodyDone = next.done === true;
+                                if (!next.done) yield next.value;
+                            }
+                        } catch (error) { failedBodyWave(error); }
+                    } finally {
+                        if (!bodyDone) await bodyIterator.return?.();
+                    }
+                };
+                DebugLogger.lib.info('progressive search: partial result ready; remaining body and recovery deferred');
+            }
+            if (!progressivePartial && qs.se.rescueEnabled === true && opts.rescueRound !== true
                 && bundle0 && Array.isArray(bundle0.hits)) {
                 // [F1 FIX / ВОЛНА 5] Раунд 2 работает с КЛОНОМ per-round полей qs
                 // (эталон: ComparisonSearch:135-136, InChapterSearch:288; общий qs
@@ -1683,7 +1824,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // post-терминальная полка видна endTrace (воронка честна — паттерн
             // волны 6); maybeLaunchDeferredExtendedPass ниже не конфликтует
             // (guard deferredCtx/source — §5.5 дизайна).
-            if (bundle && Array.isArray(bundle.hits)
+            if (!progressivePartial && bundle && Array.isArray(bundle.hits)
                     && !bundle.hits.some(h => h.retrievalQuality?.status === 'direct')
                     && qs.resolvedConcepts && qs.resolvedConcepts.length > 0
                     // [FIX P3-37 / OVERHAUL] forceBodySearch побеждает
@@ -2213,7 +2354,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // Uses buildChapterMapInBackground (unified method) — populates both
             // cursor.chapterMap AND chapter text cache in one pass.
             if (bundle.cursor && bundle.source === 'library') {
-                void this.buildChapterMapInBackground(bundle.cursor);
+                void this.buildChapterMapInBackground(bundle.cursor, qs.execution?.signal);
             }
 
             DebugLogger.lib.info('gather() complete', {
@@ -2325,8 +2466,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     }
 
     /** [Э3.3] Делегат → LibraryChapterMapIndex.buildChapterMapInBackground (перенос, карта §5.1); тип возврата выводится. */
-    public async buildChapterMapInBackground(cursor: LibraryCursor) {
-        return this.chapterMap.buildChapterMapInBackground(cursor);
+    public async buildChapterMapInBackground(cursor: LibraryCursor, signal?: AbortSignal) {
+        return this.chapterMap.buildChapterMapInBackground(cursor, signal);
     }
 
     /** [Э3.3] Делегат → LibraryChapterMapIndex.listOutlineFiles (перенос, карта §5.1); тип возврата выводится. */

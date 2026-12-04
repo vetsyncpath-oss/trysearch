@@ -5,6 +5,7 @@ import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
+import { newCursorId } from './LibraryRetrieverTypes';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
 //  (S3): fallback-цепочка при 0 результатах, раунд родителей, explosion,
@@ -125,6 +126,91 @@ function mergeExtendedCandidates(primary: Candidate[], extra: Candidate[]): Cand
 
 export class LibraryExtendedPass {
     constructor(public readonly host: LibraryRetriever) {}
+
+    /** Live continuation state stays outside serializable / structured-cloned cursors. */
+    private bodyContinuations = new Map<string, {
+        qs: QueryState; bundle: LibraryBundle; cursor: NonNullable<LibraryBundle['cursor']>;
+        iterator: AsyncIterator<ShelfEntry[]>; running: boolean; done: boolean; autoPending: boolean; detach?: () => void;
+    }>();
+
+    public deferredBodyStatus(cursorId?: string): 'running' | 'paused' | undefined {
+        const state = cursorId ? this.bodyContinuations.get(cursorId) : undefined;
+        return state && !state.qs.execution?.signal.aborted ? state.running ? 'running' : 'paused' : undefined;
+    }
+
+    public resumeDeferredBodySearch(cursorId?: string): boolean {
+        const state = cursorId ? this.bodyContinuations.get(cursorId) : undefined;
+        if (!state || state.running || state.qs.execution?.signal.aborted || state.bundle.cursor !== state.cursor) return false;
+        state.autoPending = false;
+        void this.driveDeferredBodySearch(state, false);
+        return true;
+    }
+
+    private notifyBodyContinuation(cursor: NonNullable<LibraryBundle['cursor']>): void {
+        this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
+        for (const cb of this.host.expansionReadyCallbacks) {
+            try { cb(cursor, 0); } catch { /* an observer cannot stop the search */ }
+        }
+    }
+
+    private hasSufficientBodySources(cursor: NonNullable<LibraryBundle['cursor']>, bundle?: LibraryBundle): boolean {
+        if (bundle?.hits?.length && !bundle.hits.some(hit => hit.retrievalQuality?.status === 'direct')) return false;
+        const supported = cursor.shelf.filter(row => !row.needsSourceCheck
+            && row.retrievalQuality?.status === 'direct' && (row.retrievalQuality.proximity?.level ?? 0) >= 2);
+        const sources = new Set(supported.map(row => row.transFilePath || row.pdfLinktext || row.outlinePath).filter(Boolean));
+        return supported.length >= 5 && sources.size >= 3;
+    }
+
+    private async driveDeferredBodySearch(state: {
+        qs: QueryState; bundle: LibraryBundle; cursor: NonNullable<LibraryBundle['cursor']>;
+        iterator: AsyncIterator<ShelfEntry[]>; running: boolean; done: boolean; autoPending: boolean; detach?: () => void;
+    }, automatic: boolean): Promise<void> {
+        const { qs, bundle, cursor, iterator } = state;
+        if (state.running || qs.execution?.signal.aborted || bundle.cursor !== cursor) return;
+        state.running = true;
+        this.notifyBodyContinuation(cursor);
+        const start = Date.now();
+        let waves = 0;
+        let reason = 'wave-budget';
+        try {
+            const self = this;
+            await this.runDeferredBodySearch(qs, bundle, cursor, async function* () {
+                // An adequately supported initial shelf needs no automatic L1 scan.
+                if (automatic && self.hasSufficientBodySources(cursor, bundle)) { reason = 'sufficient-sources'; return; }
+                for (let wave = 0; wave < 2; wave++) {
+                    qs.execution?.check();
+                    if (bundle.cursor !== cursor) return;
+                    const next = await iterator.next();
+                    if (cursor.cursorId && self.bodyContinuations.get(cursor.cursorId) !== state) return;
+                    if (next.done) { state.done = true; reason = 'complete'; return; }
+                    waves++;
+                    yield next.value;
+                    if (automatic && self.hasSufficientBodySources(cursor, bundle)) { reason = 'sufficient-sources'; return; }
+                    if (Date.now() - start >= 2500) { reason = 'time-budget'; return; }
+                    // Give scroll and navigation a chance between waves.
+                    if (qs.execution) await qs.execution.yield();
+                }
+            });
+        } catch (error) {
+            if (!isSearchCancelled(error)) {
+                state.done = true;
+                bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
+                DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
+            }
+        } finally {
+            state.running = false;
+            if (state.done || qs.execution?.signal.aborted || bundle.cursor !== cursor) {
+                if (cursor.cursorId && this.bodyContinuations.get(cursor.cursorId) === state) this.bodyContinuations.delete(cursor.cursorId);
+                state.detach?.();
+            }
+            if (!qs.execution?.signal.aborted) DebugLogger.lib?.info?.('deferred body search: continuation', {
+                cursorId: cursor.cursorId, automatic, reason, waves, shelfCount: cursor.shelf.length,
+                remainingFiles: qs.searchIncomplete?.remaining,
+                elapsedMs: Date.now() - start,
+            });
+            if (!qs.execution?.signal.aborted && bundle.cursor === cursor) this.notifyBodyContinuation(cursor);
+        }
+    }
 
     private async executeDomainScopedBodySearch(
         concepts: Concept[],
@@ -1884,49 +1970,79 @@ export class LibraryExtendedPass {
         const cursor = bundle?.cursor;
         if (!task || !bundle || !cursor || !Array.isArray(cursor.shelf) || qs.execution?.signal.aborted) return;
         qs.deferredBodySearch = undefined;
+        const id = cursor.cursorId ?? (cursor.cursorId = newCursorId());
+        const old = this.bodyContinuations.get(id);
+        old?.detach?.();
+        const state = { qs, bundle, cursor, iterator: task()[Symbol.asyncIterator](), running: false, done: false, autoPending: true, detach: undefined as (() => void) | undefined };
+        this.bodyContinuations.set(id, state);
+        const abort = () => {
+            if (this.bodyContinuations.get(id) === state) this.bodyContinuations.delete(id);
+            state.detach?.();
+            if (!state.running) void state.iterator.return?.().catch(() => {});
+        };
+        qs.execution?.signal.addEventListener('abort', abort, { once: true });
+        state.detach = () => qs.execution?.signal.removeEventListener('abort', abort);
+        while (this.bodyContinuations.size > 8) {
+            const oldest = [...this.bodyContinuations].find(([, item]) => item !== state && !item.running);
+            if (!oldest) break;
+            this.bodyContinuations.delete(oldest[0]); oldest[1].detach?.();
+            void oldest[1].iterator.return?.().catch(() => {});
+        }
         const schedule = (attempt: number): void => {
             scheduleSearchTask(qs.execution, () => {
-                if (bundle.cursor !== cursor) return;
+                if (bundle.cursor !== cursor || this.bodyContinuations.get(id) !== state || !state.autoPending) return;
                 if (this.llmBusy() && attempt < DEFERRED_PASS_IDLE_RETRY_CAP) {
                     schedule(attempt + 1);
                     return;
                 }
-                void this.runDeferredBodySearch(qs, bundle, cursor, task).catch(error => {
-                    if (!isSearchCancelled(error)) {
-                        bundle.searchIncomplete ??= { reason: 'linear-files', total: 1, remaining: 1 };
-                        DebugLogger.lib?.warn?.('Deferred body search failed', { error: String(error) });
-                    }
-                });
+                state.autoPending = false;
+                void this.driveDeferredBodySearch(state, true);
             }, attempt ? DEFERRED_PASS_IDLE_RETRY_MS : DEFERRED_PASS_START_DELAY_MS);
         };
         schedule(0);
     }
 
     private async runDeferredBodySearch(qs: QueryState, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
-        task: () => AsyncIterable<ShelfEntry[]>): Promise<void> {
+        task: () => AsyncIterable<ShelfEntry[]>): Promise<{ added: number; updated: number }> {
+        let totalAdded = 0, totalUpdated = 0;
         for await (const entries of task()) {
             qs.execution?.check();
-            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return;
+            if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return { added: totalAdded, updated: totalUpdated };
             // A later page can provide stronger evidence for a chapter already
             // on the shelf. Update that row in place, preserving navigation.
             const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
-            const improvements = entries.flatMap(entry => {
+            const possibleImprovements = entries.flatMap(entry => {
                 const old = existing.get(shelfEntryKey(entry));
                 return old && compareEvidencePriority(old, entry) > 0 ? [{ old, entry }] : [];
             });
-            const updated = improvements.length;
             const pending = this.mergeDomainShelfEntries(entries, cursor.shelf);
-            if (!pending.length && !updated) continue;
+            if (!pending.length && !possibleImprovements.length) continue;
             try { await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(pending)); }
             catch { qs.execution?.check(); }
             qs.execution?.check();
-            if (bundle.cursor !== cursor) return;
-            for (const { old, entry } of improvements) {
-                if (!cursor.shelf.includes(old) || compareEvidencePriority(old, entry) <= 0) continue;
-                const navigation = { visited: old.visited, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
-                Object.assign(old, entry, navigation);
+            if (bundle.cursor !== cursor) return { added: totalAdded, updated: totalUpdated };
+            // Re-evaluate after the await: a different search channel may
+            // have inserted an entry that this wave can improve meanwhile.
+            const live = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
+            let updated = 0;
+            for (const entry of entries) {
+                const old = live.get(shelfEntryKey(entry));
+                if (!old || compareEvidencePriority(old, entry) <= 0) continue;
+                const navigation = { visited: old.visited, selected: old.selected, isTopMatch: old.isTopMatch, currentPage: old.currentPage };
+                // Replace the source of evidence as well as its score: keeping
+                // an old parent guard or unchecked marker would make a later
+                // validation ignore the stronger body/domain proof.
+                Object.assign(old, entry, {
+                    parentCandidate: entry.parentCandidate,
+                    originalBodyEvidence: entry.originalBodyEvidence,
+                    chapterEvidence: entry.chapterEvidence,
+                    needsSourceCheck: entry.needsSourceCheck,
+                    isWeakAlternative: entry.isWeakAlternative,
+                }, navigation);
+                updated++;
             }
             const added = this.mergeDomainShelfEntries(pending, cursor.shelf);
+            if (!added.length && !updated) continue;
             const selected = cursor.shelf[cursor.currentIndex];
             cursor.shelf.push(...added);
             // Scale linear and indexed lanes against their GLOBAL maxima,
@@ -1942,15 +2058,38 @@ export class LibraryExtendedPass {
             // Preserve the selected entry and the already delivered hit.
             cursor.shelf.sort((a, b) => compareEvidencePriority(a, b)
                 || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+            // This is a global shelf limit, applied after merging every wave.
+            // Keep navigation/selection stable even if the shelf was already larger.
+            const pinned = cursor.shelf.filter(row => row === selected || row.selected || row.visited);
+            const keep = new Set(pinned);
+            const directCount = cursor.shelf.filter(row => !row.needsSourceCheck && row.retrievalQuality?.status === 'direct').length;
+            const specificSpecies = new Set((cursor.searchRequirements ?? []).filter(r => r.species && r.terms.some(t =>
+                (t.match(/[\p{L}\p{N}]+/gu) ?? []).length >= 2)).map(r => r.source));
+            const topicOnly = (row: ShelfEntry) => row.retrievalQuality?.status === 'partial'
+                && row.retrievalQuality.missing?.some(source => specificSpecies.has(source));
+            let partialCount = pinned.filter(topicOnly).length;
+            const cap = Math.max(24, pinned.length);
+            for (const row of cursor.shelf) {
+                if (keep.has(row) || keep.size >= cap) continue;
+                if (topicOnly(row)) {
+                    if (partialCount >= (directCount ? 3 : 5)) continue;
+                    partialCount++;
+                }
+                keep.add(row);
+            }
+            cursor.shelf.splice(0, cursor.shelf.length, ...cursor.shelf.filter(row => keep.has(row)));
             if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
-            this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
-            DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
+            const keptAdded = added.filter(row => keep.has(row)).length;
+            totalAdded += keptAdded; totalUpdated += updated;
+            this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: keptAdded, shelf: cursor.shelf, at: Date.now() };
+            DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: keptAdded, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
-                if (bundle.cursor !== cursor) return;
-                try { cb(cursor, added.length); } catch { qs.execution?.check(); }
+                if (bundle.cursor !== cursor) return { added: totalAdded, updated: totalUpdated };
+                try { cb(cursor, keptAdded); } catch { qs.execution?.check(); }
             }
         }
+        return { added: totalAdded, updated: totalUpdated };
     }
 
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
@@ -2134,7 +2273,14 @@ export class LibraryExtendedPass {
         qs.execution?.check();
         const debug = DebugLogger.lib;
         try {
-            await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
+            const cursor = bundle.cursor;
+            do {
+                await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
+                qs.execution?.check();
+                if (!cursor || bundle.cursor !== cursor) return;
+                // Drain every parent wave even if the shelf is already full;
+                // a late source can improve its ordering or evidence.
+            } while (qs.parentBodyContinuation?.hasPending?.());
         } catch (e) {
             qs.execution?.check();
             debug?.warn?.('[ВОЛНА 9 / DEEP-YIELD] раунд 1 упал (non-fatal)', {
@@ -2267,12 +2413,14 @@ export class LibraryExtendedPass {
             const continuation = qs.parentBodyContinuation;
             qs.parentBodyContinuation = undefined;
             let candidates = continuation
-                ? await awaitSearch(qs.execution, continuation.resume)
+                ? await awaitSearch(qs.execution, () => continuation.resume(
+                    continuation.hasPending ? { maxTurns: 12 } : undefined))
                 : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
                 ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
                 null, ctx.qs,
             ));
+            if (continuation?.hasPending?.()) qs.parentBodyContinuation = continuation;
             // A parent queue can now finish work that was incomplete when
             // the answer was returned. Update only its own status and only
             // while the original cursor is still current.
@@ -2379,8 +2527,18 @@ export class LibraryExtendedPass {
             } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
             qs.execution?.check();
             if (bundle.cursor !== cursor) return 0;
-            newEntries = newEntries.filter(e => !e.parentCandidate ||
-                (e.originalBodyEvidence?.status === 'confirmed' && e.originalBodyEvidence.current?.() === true));
+            // Another background channel may have appended the same source
+            // while translation metadata was being resolved. Recheck against
+            // the live shelf immediately before committing this wave.
+            const liveKeys = new Set(cursor.shelf.map(shelfEntryKey));
+            newEntries = newEntries.filter(e => {
+                if (e.parentCandidate && !(e.originalBodyEvidence?.status === 'confirmed'
+                    && e.originalBodyEvidence.current?.() === true)) return false;
+                const key = shelfEntryKey(e);
+                if (liveKeys.has(key)) return false;
+                liveKeys.add(key);
+                return true;
+            });
             // A resumed parent route may strengthen evidence for a chapter that
             // is already displayed. Refresh that entry in place without moving
             // the cursor or adding another row. Do this only after the last
@@ -2558,35 +2716,16 @@ export class LibraryExtendedPass {
                 });
                 return 0;
             }
-            const newEntries = this.mergeDomainShelfEntries(entries, cursor.shelf);
-            if (newEntries.length === 0) {
-                debug?.info?.('[Ф3/HF11-R2D] раунд 2: все записи уже на полке (дедуп)', {
-                    entries: entries.length, durationMs: Date.now() - t0,
-                });
-                return 0;
-            }
-            try {
-                await awaitSearch(qs.execution, () => this.host.shelfAssembly.preResolveShelfTranslations(newEntries));
-            } catch { qs.execution?.check(); /* non-fatal: бейджи останутся undefined */ }
-            qs.execution?.check();
-            if (bundle.cursor !== cursor) return 0;
-            cursor.shelf.push(...newEntries);
-            this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
+            // Use the same live-shelf merge as progressive body waves: a
+            // concurrent parent/body insertion is deduplicated after awaits,
+            // and a stronger domain result upgrades its existing row.
+            const merged = await this.runDeferredBodySearch(qs, bundle, cursor, async function* () { yield entries; });
             debug?.info?.('[Ф3/HF11-R2D] раунд 2: доменные главы ПОДГРУЖЕНЫ в полку (форс-домен по оригинальным концептам)', {
-                added: newEntries.length,
+                added: merged.added, updated: merged.updated,
                 shelfCount: cursor.shelf.length,
-                topAdded: newEntries.slice(0, 5).map(e => ({
-                    heading: e.heading.slice(0, 50), book: e.bookName.slice(0, 30), page: e.page, score: Math.round(e.score),
-                })),
                 durationMs: Date.now() - t0,
             });
-            for (const cb of this.host.expansionReadyCallbacks) {
-                qs.execution?.check();
-                if (qs.execution?.needsYield()) await qs.execution.yield();
-
-                try { cb(cursor, newEntries.length); } catch { qs.execution?.check(); /* подписчик не валит движок */ }
-            }
-            return newEntries.length;
+            return merged.added;
         } catch (e) {
             qs.execution?.check();
             debug?.warn?.('[Ф3/HF11-R2D] раунд 2 упал (non-fatal)', {

@@ -40,6 +40,11 @@ test('chapter AND keeps page evidence separate and selects the rare anchor',asyn
  assert.equal(found.length,1);assert.equal(found[0].page,2);assert.deepEqual(found[0].perConcept,[false,true]);
  assert.deepEqual(found[0].chapterEvidence.perConcept,[true,true]);assert.deepEqual(found[0].chapterEvidence.pages.map(p=>p.page),[1,2]);assert.deepEqual(input[1].perConcept,[false,true]);
 });
+test('chapter evidence chooses the closest driver cluster, not the strongest distant anchor',async()=>{
+ const a=(page,score,perConcept)=>({pdfPath:'book.pdf',transFilePath:'book',page,score,perConcept,snippet:String(page)});
+ const [found]=await chapter.collectChapterMatches([a(1,10,[true,false]),a(80,5,[true,false]),a(81,6,[false,true])],[0,1],0,async()=>({from:1,to:100,verified:true}));
+ assert.equal(found.page,80);assert.deepEqual(found.chapterEvidence.pages.map(p=>p.page),[80,81]);
+});
 test('chapter AND never combines different chapters, files or unknown boundaries',async()=>{
  const a={pdfPath:'book.pdf',transFilePath:'book',page:1,perConcept:[true,false],snippet:'a',score:1},b={...a,page:4,perConcept:[false,true]};
  assert.deepEqual(await chapter.collectChapterMatches([a,b],[0,1],1,resolve),[]);

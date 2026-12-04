@@ -32,8 +32,10 @@ import type NoteAIAssistantPlugin from '../main';
 import type { RagScope, SourceRef } from '../types';
 import type { ContextScope, RouterState } from './ContextRouter';
 import { DebugLogger } from '../DebugLogger';
+import { checkSearchSignal, isSearchCancelled } from '../library/SearchExecution';
 import { ContextRouter } from './ContextRouter';
 import type { LibraryCursor, LibrarySearchPath } from '../library/LibraryRetriever';
+import type { LibraryBundle } from '../library/LibraryRetrieverTypes';
 import type { Retriever, ChapterReader } from '../library/LibraryRetrieverInterfaces';
 // [a2] resolveIntent больше НЕ нужен в ContextAssembler — continuation/within-cursor
 // обрабатываются в ChatView.sendMessage (канонический путь короткого замыкания).
@@ -79,6 +81,7 @@ export interface AltSource {
 }
 
 export interface AssembledContext {
+    searchIncomplete?: LibraryBundle['searchIncomplete'];
     /** Единый дедуплицированный блок (selection/page/note → library → mentions → rag). */
     contextText: string;
     /** Составной честный ярлык («Литература: X + Mentions + RAG (Папка)»). */
@@ -126,6 +129,9 @@ export interface AssembledContext {
 }
 
 export interface AssemblerState {
+    /** The owning chat turn and its independent search channel. */
+    signal?: AbortSignal;
+    libraryCancellationKey?: string;
     /** Сырой вопрос пользователя (НЕ finalUserText — без шаблона команды). */
     rawQuestion: string;
     /** Активный файл (заметка или PDF). */
@@ -314,6 +320,7 @@ export class ContextAssembler {
         const endGroup = DebugLogger.ctx.group(`assemble() — q="${(state.rawQuestion || '').slice(0, 60)}"`);
         const t0 = Date.now();
         try {
+            checkSearchSignal(state.signal);
             const seen = new Set<string>();  // дедуп по path или pdfPath#page
             const parts: AssembledPart[] = [];
             const textParts: { text: string; part: AssembledPart }[] = [];
@@ -329,6 +336,7 @@ export class ContextAssembler {
             // [Ф1 / контракт] единый union LibrarySearchPath (синхронизирован с типом бандла).
             let librarySearchPath: LibrarySearchPath | undefined;
             let libraryAdditionalNotFound = false;
+            let librarySearchIncomplete: LibraryBundle['searchIncomplete'];
 
             const maxChars = opts.maxChars ?? this.DEFAULT_MAX_CHARS;
             const noteMaxChars = opts.noteMaxChars ?? this.DEFAULT_NOTE_MAX_CHARS;
@@ -370,6 +378,7 @@ export class ContextAssembler {
 
             // ── 1. Pre-stages: selection / page / note (через ContextRouter) ──────
             await this.runPreStages(state, opts, seen, parts, textParts, sources, labels);
+            checkSearchSignal(state.signal);
             if (parts.length > 0) coverage = 'grounded';
             DebugLogger.ctx.debug('pre-stage done', {
                 parts: parts.filter(p => p.kind === 'selection' || p.kind === 'page' || p.kind === 'note').length,
@@ -383,11 +392,13 @@ export class ContextAssembler {
             // разрешает library даже при 'none', если есть запрос.
             if (allowLibrary || wantRetrieval) {
                 const libResult = await this.runLibraryStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels, alternatives);
+                checkSearchSignal(state.signal);
                 if (libResult?.cursor) libraryCursor = libResult.cursor;
                 if (libResult?.firstHit) libraryFirstHit = libResult.firstHit;
                 // [P0-FIX-20] Сохраняем searchPath для Notice в ChatView.
                 if (libResult?.searchPath) librarySearchPath = libResult.searchPath;
                 if (libResult?.additionalNotFound) libraryAdditionalNotFound = true;
+                librarySearchIncomplete = libResult?.searchIncomplete;
                 if (parts.some(p => p.kind === 'library')) coverage = 'grounded';
                 DebugLogger.ctx.debug('library stage done', {
                     hit: parts.some(p => p.kind === 'library'),
@@ -401,6 +412,7 @@ export class ContextAssembler {
             // ── 3. Mentions ────────────────────────────────────────────────────────
             if (wantRetrieval) {
                 await this.runMentionsStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
+                checkSearchSignal(state.signal);
                 if (parts.some(p => p.kind === 'mentions')) coverage = 'grounded';
                 DebugLogger.ctx.debug('mentions stage done', {
                     hit: parts.some(p => p.kind === 'mentions'),
@@ -432,6 +444,7 @@ export class ContextAssembler {
             });
             if (ragWillRun) {
                 await this.runRagStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
+                checkSearchSignal(state.signal);
                 if (parts.some(p => p.kind === 'rag')) coverage = 'grounded';
                 DebugLogger.ctx.debug('rag stage done', {
                     chars: textParts.filter(tp => tp.part.kind === 'rag').reduce((n, tp) => n + tp.text.length, 0),
@@ -456,6 +469,7 @@ export class ContextAssembler {
                 // [P0-FIX-20] Прокидываем searchPath для Notice в ChatView.
                 searchPath: librarySearchPath,
                 additionalNotFound: libraryAdditionalNotFound,
+                searchIncomplete: librarySearchIncomplete,
             };
 
             DebugLogger.ctx.info('assemble() complete', {
@@ -556,7 +570,7 @@ export class ContextAssembler {
         sources: SourceRef[],
         labels: string[],
         alternatives: AltSource[],
-    ): Promise<{ cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean }> {
+    ): Promise<{ cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean; searchIncomplete?: LibraryBundle['searchIncomplete'] }> {
         try {
             const lr: Retriever & ChapterReader = this.plugin.libraryRetriever;  // [Э3.3 / 3.x] сегрегация + R-3 (без as any)
             if (!lr?.available?.()) return { cursor: undefined, firstHit: undefined };
@@ -582,6 +596,8 @@ export class ContextAssembler {
             // кнопка «🔍 Force Deep Search» пропускает Phase 1 и сразу
             // уходит в tryBodyFallback (TranslationIndex.findRareTerms).
             const libBundle = await lr.gather(rawQuestion, {
+                signal: state.signal,
+                cancellationKey: state.libraryCancellationKey,
                 maxHits: opts.libraryMaxHits ?? this.DEFAULT_LIB_HITS,
                 anchorFile: state.anchorFile ?? state.activeFile ?? null,
                 extraTerms: state.libraryExtraTerms,
@@ -596,7 +612,7 @@ export class ContextAssembler {
                 // when user disabled secondary word search.
                 enableSecondaryWordSearch: (this.plugin as any).settings?.enableSecondaryWordSearch !== false,
                 deep: {
-                    pageMaxChars: 50000,
+                    pageMaxChars: this.plugin.settings?.libraryPageMaxChars ?? 50000,
                     nextBookOnOverflow: true,
                     // [D-Э3-1 / Э3.3-3.x — ЛАТЕНТНЫЙ БАГ, вскрыт сегрегацией]
                     // wholeChapterMode / maxWholeChapterPages / maxChapterChars
@@ -610,17 +626,18 @@ export class ContextAssembler {
                     // дефолта 3-vs-5, в runtime никогда не действовал).
                 },
             });
-            if (!libBundle || libBundle.source === 'none') return { cursor: undefined, firstHit: undefined };
+            checkSearchSignal(state.signal);
+            if (!libBundle || libBundle.source === 'none') return { cursor: undefined, firstHit: undefined, searchIncomplete: libBundle?.searchIncomplete };
 
             // [PHASE-2-CHAPTER-MAP] Fire background keyword extraction.
             // Runs while LLM processes the first response. By the time user
             // asks a follow-up, chapterMap + chapter text cache are ready.
             if (libBundle.cursor && libBundle.cursor.availablePages.length > 1) {
-                void lr.buildChapterMapInBackground(libBundle.cursor);
+                void lr.buildChapterMapInBackground(libBundle.cursor, state.signal);
             }
 
             const t = lr.asGroundingText(libBundle);
-            if (!t) return { cursor: undefined, firstHit: undefined };
+            if (!t) return { cursor: undefined, firstHit: undefined, searchIncomplete: libBundle.searchIncomplete };
 
             const label = `Литература${libBundle.note ? `: ${libBundle.note.basename}` : ''}`;
             const part: AssembledPart = {
@@ -679,8 +696,12 @@ export class ContextAssembler {
             // [DEEP] Возвращаем курсор для продолжения.
             // [P0-FIX-20] Также возвращаем searchPath из libBundle — для Notice.
             // [Phase 9 / v24] LibraryBundle.additionalNotFound is now declared in the interface (no `as any` cast).
-            return { cursor: libBundle.cursor, firstHit, searchPath: libBundle.searchPath, additionalNotFound: libBundle.additionalNotFound === true };
+            return { cursor: libBundle.cursor, firstHit, searchPath: libBundle.searchPath, additionalNotFound: libBundle.additionalNotFound === true, searchIncomplete: libBundle.searchIncomplete };
         } catch (e) {
+            if (isSearchCancelled(e) || state.signal?.aborted) {
+                checkSearchSignal(state.signal);
+                throw e;
+            }
             console.warn('[ContextAssembler] library stage failed:', e);
             return { cursor: undefined, firstHit: undefined, searchPath: undefined, additionalNotFound: false };
         }

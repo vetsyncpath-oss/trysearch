@@ -286,13 +286,16 @@ export class LibraryUIController {
                     this.showWholeChapterContextMenu(fakeEvent, msgId);
                 }
             }, 500);
-        });
+        }, { passive: true });
         wholeChapterBtn.addEventListener('touchend', () => {
             if (wcTouchTimer) { clearTimeout(wcTouchTimer); wcTouchTimer = null; }
-        });
+        }, { passive: true });
+        wholeChapterBtn.addEventListener('touchcancel', () => {
+            if (wcTouchTimer) { clearTimeout(wcTouchTimer); wcTouchTimer = null; }
+        }, { passive: true });
         wholeChapterBtn.addEventListener('touchmove', () => {
             if (wcTouchTimer) { clearTimeout(wcTouchTimer); wcTouchTimer = null; }
-        });
+        }, { passive: true });
 
         // [FIX 2] Кнопка "Обновить границы главы" убрана — recomputeChapterRange
         // вызывается автоматически в gatherChapterSummary/stepInBook (PR-11).
@@ -387,13 +390,16 @@ export class LibraryUIController {
                     this.view.showEnrichPresetMenu(msgId, fakeEvent);
                 }
             }, 500);
-        });
+        }, { passive: true });
         enrichBtn.addEventListener('touchend', () => {
             if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
-        });
+        }, { passive: true });
+        enrichBtn.addEventListener('touchcancel', () => {
+            if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
+        }, { passive: true });
         enrichBtn.addEventListener('touchmove', () => {
             if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
-        });
+        }, { passive: true });
 
         // Pin — original 'pin'/'pin-off' icons, .ai-lib-pill-btn class (key fix).
         // [RESTORED] Original pin/pin-off icons + original --nai-tonal-pin color.
@@ -1160,6 +1166,7 @@ export class LibraryUIController {
         footerEl: HTMLElement;
         dropdownEl: HTMLElement;
         renderList: () => void;
+        scheduleRefresh?: () => void;
     } | null = null;
 
     /**
@@ -1176,7 +1183,8 @@ export class LibraryUIController {
             // (1) Открытый dropdown — перерисовка списка из живой полки.
             const active = this.activeShelfDropdown;
             if (active && active.footerEl === footerEl && active.dropdownEl.isConnected) {
-                active.renderList();
+                if (active.scheduleRefresh) active.scheduleRefresh();
+                else active.renderList();
             }
             // (2) Бейдж «+N» на кнопке полки (единственный .is-standalone в футере).
             const shelfBtn = footerEl.querySelector('.ai-lib-pill-btn.is-standalone');
@@ -1345,12 +1353,35 @@ export class LibraryUIController {
         // Keep the rendered snapshot separate from the mutable live array.
         // It lets us preserve a keyboard selection when the live shelf changes.
         let renderedShelf = shelf.slice();
+        const pageSize = 40;
+        let visibleCount = pageSize;
+        let refreshTimer: number | null = null;
+        let lastScrollAt = 0;
+        const scheduleRefresh = () => {
+            if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+            const flush = () => {
+                refreshTimer = null;
+                if (!dropdown.isConnected || this.activeShelfDropdown?.dropdownEl !== dropdown) return;
+                const remaining = 180 - (Date.now() - lastScrollAt);
+                if (remaining > 0) {
+                    refreshTimer = window.setTimeout(flush, remaining);
+                    return;
+                }
+                renderList();
+            };
+            refreshTimer = window.setTimeout(flush, 120);
+        };
+        const noteScroll = () => { lastScrollAt = Date.now(); };
+        listContainer.addEventListener('scroll', noteScroll, { passive: true });
+        listContainer.addEventListener('wheel', noteScroll, { passive: true });
+        listContainer.addEventListener('touchmove', noteScroll, { passive: true });
 
         // Функция для рендеринга списка entries (с учётом фильтра).
         // [HOTFIX-14] Читает ЖИВУЮ полку (getShelf) — выделение (клон массива)
         // и фоновая подгрузка видны сразу, без переоткрытия dropdown'а.
         const renderList = () => {
             const shelf = getShelf();
+            const previousScrollTop = listContainer.scrollTop;
             const selected = renderedShelf[searchState.filteredIndices[searchState.selectedIdx]];
             const queryLow = searchState.query.toLowerCase();
             searchState.filteredIndices = shelf.map((entry, index) => ({
@@ -1400,7 +1431,8 @@ export class LibraryUIController {
                 const topMatches = shelf
                     .map((entry, index) => ({ entry, index }))
                     .filter(({ entry }) => entry.isTopMatch === true)
-                    .sort((a, b) => b.entry.score - a.entry.score);
+                    .sort((a, b) => b.entry.score - a.entry.score)
+                    .slice(0, 5);
 
                 if (topMatches.length > 0 && shelf.length > 10) {
                     const topSection = listContainer.createDiv({ cls: 'ai-lib-shelf-top-section' });
@@ -1415,10 +1447,11 @@ export class LibraryUIController {
             }
 
             // Фильтруем shelf по query и hasTranslation.
-            const filteredEntries = searchState.filteredIndices
+            const visibleIndices = searchState.filteredIndices.slice(0, visibleCount);
+            const filteredEntries = visibleIndices
                 .map(idx => ({ entry: shelf[idx], index: idx }))
                 .filter(({ entry }) => entry.hasTranslation !== false);
-            const filteredNoTrans = searchState.filteredIndices
+            const filteredNoTrans = visibleIndices
                 .map(idx => ({ entry: shelf[idx], index: idx }))
                 .filter(({ entry }) => entry.hasTranslation === false);
 
@@ -1532,6 +1565,34 @@ export class LibraryUIController {
             // с каждым рендером списка: счётчик «Сравнить выбранные (N)» и
             // наличие кнопки «Очистить» отражают ТЕКУЩЕЕ выделение (живую
             // полку), а не состояние на момент открытия dropdown'а.
+            if (visibleCount < searchState.filteredIndices.length) {
+                const remaining = searchState.filteredIndices.length - visibleCount;
+                const more = listContainer.createEl('button', {
+                    cls: 'ai-lib-shelf-show-more',
+                    text: `Показать ещё (осталось ${remaining})`,
+                    attr: { type: 'button' },
+                });
+                more.onclick = (event: MouseEvent) => {
+                    event.stopPropagation();
+                    visibleCount += pageSize;
+                    renderList();
+                };
+            }
+            const retriever = this.view.plugin?.libraryRetriever;
+            const continuation = retriever?.deferredBodyStatus?.(footer.cursor?.cursorId);
+            if (continuation) {
+                const resume = listContainer.createEl('button', {
+                    cls: 'ai-lib-shelf-show-more ai-lib-shelf-resume-search',
+                    text: continuation === 'running' ? 'Поиск дополнительных источников…' : 'Найти ещё источники',
+                    attr: { type: 'button' },
+                });
+                resume.disabled = continuation === 'running';
+                resume.onclick = (event: MouseEvent) => {
+                    event.stopPropagation();
+                    if (retriever.resumeDeferredBodySearch?.(footer.cursor?.cursorId)) renderList();
+                };
+            }
+            listContainer.scrollTop = previousScrollTop;
             updateActionsBar();
         };
 
@@ -1539,6 +1600,8 @@ export class LibraryUIController {
         const performSearch = (query: string) => {
             searchState.query = query.trim();
             searchState.selectedIdx = -1;
+            visibleCount = pageSize;
+            listContainer.scrollTop = 0;
             renderList();
 
             // Подсвечиваем выбранную entry.
@@ -1573,6 +1636,10 @@ export class LibraryUIController {
                     searchState.selectedIdx + 1,
                     searchState.filteredIndices.length - 1,
                 );
+                if (searchState.selectedIdx >= visibleCount) {
+                    visibleCount += pageSize;
+                    renderList();
+                }
                 this.highlightSelectedShelfEntry(listContainer,
                 searchState.filteredIndices[searchState.selectedIdx] ?? -1);
             } else if (e.key === 'ArrowUp') {
@@ -1667,7 +1734,7 @@ export class LibraryUIController {
         // [HOTFIX-11] Регистрируем хук обновления открытого dropdown — для
         // мгновенной подгрузки записей расширенного пасса (renderList читает
         // живой массив footer.shelf === cursor.shelf, мутация видна сразу).
-        this.activeShelfDropdown = { footerEl, dropdownEl: dropdown, renderList };
+        this.activeShelfDropdown = { footerEl, dropdownEl: dropdown, renderList, scheduleRefresh };
 
         // Фокус на input после отрисовки.
         window.setTimeout(() => searchInput.focus(), 0);

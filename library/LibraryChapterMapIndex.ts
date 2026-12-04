@@ -14,6 +14,7 @@
 
 import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
+import { checkSearchSignal, isSearchCancelled, waitForSearch } from './SearchExecution';
 import { wbContainsStem, extractPseudoHeadingTopics, yieldToEventLoop, mapStemContains, buildStemSet } from '../TextUtils';
 import { STRUCTURAL_TERMS, FALLBACK_MEDICAL_TRANSLATIONS } from './LibraryAliasDictionary';
 import type { LibraryCursor, OutlineMatch, ChapterMapEntry } from './LibraryRetrieverTypes';
@@ -22,6 +23,7 @@ import type { LibraryRetriever } from './LibraryRetriever';
 
 export class LibraryChapterMapIndex {
     constructor(public readonly host: LibraryRetriever) {}
+    private readonly chapterMapInFlight = new WeakMap<LibraryCursor, { task: Promise<void>; signal?: AbortSignal }>();
 
     /**
      * Извлечение структурных ключевых слов и тем из сырого текста страницы.
@@ -98,7 +100,17 @@ export class LibraryChapterMapIndex {
      * Вызывается после того, как gather() нашёл главу; работает, пока LLM
      * готовит первый ответ — к моменту follow-up вопроса карта уже готова.
      */
-    async buildChapterMapInBackground(cursor: LibraryCursor): Promise<void> {
+    async buildChapterMapInBackground(cursor: LibraryCursor, signal?: AbortSignal): Promise<void> {
+        if (!cursor || signal?.aborted) return;
+        const running = this.chapterMapInFlight.get(cursor);
+        if (running && !running.signal?.aborted) return running.task;
+        const task = this.buildChapterMap(cursor, signal);
+        this.chapterMapInFlight.set(cursor, { task, signal });
+        try { await task; }
+        finally { if (this.chapterMapInFlight.get(cursor)?.task === task) this.chapterMapInFlight.delete(cursor); }
+    }
+
+    private async buildChapterMap(cursor: LibraryCursor, signal?: AbortSignal): Promise<void> {
         const cacheGeneration = this.host.chapterCacheGeneration;
         const debug = DebugLogger.lib;
         // [W2 / OVERHAUL v3] МГНОВЕННОЕ заполнение из eager-кеша (topicPages
@@ -107,12 +119,13 @@ export class LibraryChapterMapIndex {
         // ДОСТРОИТ карту (добавит keywords по STRUCTURAL_TERMS через
         // aliasCache) и атомарно перезапишет в finally — все 4 call-сайта
         // фасада получают поведение автоматически.
-        await this.fillChapterMapFromEagerCache(cursor);
         // Результат копим в ЛОКАЛЬНУЮ переменную и присваиваем в общий
         // cursor.chapterMap ОДИН раз в finally: параллельные читатели
         // (рендер футера, re-check) не видят промежуточных состояний.
         let result: ChapterMapEntry[] = [];
         try {
+            await waitForSearch(this.fillChapterMapFromEagerCache(cursor, signal), signal);
+            checkSearchSignal(signal);
             // При любом раннем выходе chapterMap всё равно проставится ниже
             // (пусть пустой) — футер перестаёт показывать спиннер
             // «Загружаю карту главы...».
@@ -127,7 +140,7 @@ export class LibraryChapterMapIndex {
             if (!(pdfFile instanceof TFile)) {
                 return;
             }
-            const transFile = await this.host.pdfHelper.findTranslationFile(pdfFile);
+            const transFile = await waitForSearch(this.host.pdfHelper.findTranslationFile(pdfFile), signal);
             if (!transFile) {
                 return;
             }
@@ -140,10 +153,11 @@ export class LibraryChapterMapIndex {
                 textMap = cached;
                 debug?.info?.('buildChapterMap: cache hit', { pagesCount: textMap.size });
             } else {
-                textMap = await this.host.pdfHelper.getTranslationForPages(
+                textMap = await waitForSearch(this.host.pdfHelper.getTranslationForPages(
                     transFile, cursor.availablePages, pdfFile,
                     this.host.headingForExtraction(cursor.heading),
-                );
+                ), signal);
+                checkSearchSignal(signal);
                 this.host.inChapter.populateChapterCache(cursor, textMap, cacheGeneration);
             }
 
@@ -157,7 +171,9 @@ export class LibraryChapterMapIndex {
             // (только тайминг; result — локальная переменная цикла).
             let pageYieldCounter = 0;
             for (const page of cursor.availablePages) {
+                checkSearchSignal(signal);
                 if (++pageYieldCounter % 5 === 0) await yieldToEventLoop();
+                checkSearchSignal(signal);
                 const pageText = textMap.get(page) || '';
                 if (!pageText.trim()) continue;
                 const { keywords, topics } = this.extractPageKeywords(pageText);
@@ -172,6 +188,7 @@ export class LibraryChapterMapIndex {
                 topicsTotal: result.reduce((n, e) => n + e.topics.length, 0),
             });
         } catch (e) {
+            if (isSearchCancelled(e) || signal?.aborted) return;
             debug?.warn?.('buildChapterMap: failed (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });
@@ -183,12 +200,12 @@ export class LibraryChapterMapIndex {
             // затирает мгновенное заполнение из eager-кеша — пилюли остаются;
             // спиннер-семантика сохранена: chapterMap проставляется всегда,
             // когда его ещё нет (undefined).
-            if (cursor && (result.length > 0 || cursor.chapterMap === undefined || cursor.chapterMap === null)) {
+            if (!signal?.aborted && cursor && (result.length > 0 || cursor.chapterMap === undefined || cursor.chapterMap === null)) {
                 cursor.chapterMap = result;
             }
             // Оповещение подписчиков: они проверяют идентичность курсора,
             // устаревшие события (от старых курсоров) игнорируются.
-            if (cursor && this.host.chapterMapReadyCallbacks.size > 0) {
+            if (!signal?.aborted && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
                 for (const cb of this.host.chapterMapReadyCallbacks) {
                     try { cb(cursor); } catch (e) {
                         DebugLogger.lib?.warn?.('onChapterMapReady callback failed', {
@@ -219,8 +236,9 @@ export class LibraryChapterMapIndex {
      * отсутствии кеша/записи/topicPages (v4-кеш) — просто возвращает управление,
      * спиннер работает как прежде. Non-fatal: любая ошибка глушится.
      */
-    public async fillChapterMapFromEagerCache(cursor: LibraryCursor): Promise<void> {
+    public async fillChapterMapFromEagerCache(cursor: LibraryCursor, signal?: AbortSignal): Promise<void> {
         try {
+            checkSearchSignal(signal);
             if (!cursor || !cursor.availablePages || cursor.availablePages.length === 0) return;
             if (cursor.chapterMap) return; // уже заполнена (мгновенно ранее/фон)
             const bodySearchCache = (this.host.plugin as any)?.bodySearchCache;
@@ -235,9 +253,11 @@ export class LibraryChapterMapIndex {
             } else if (cursor.pdfLinktext) {
                 transPath = await bodySearchCache.findTransPathByPdfName(cursor.pdfLinktext);
             }
+            checkSearchSignal(signal);
             if (!transPath) return;
 
             const entry = await bodySearchCache.get(transPath);
+            checkSearchSignal(signal);
             if (!entry?.topicPages || typeof entry.topicPages.get !== 'function') return;
 
             const result: ChapterMapEntry[] = [];
@@ -255,6 +275,7 @@ export class LibraryChapterMapIndex {
                 });
             }
         } catch (e) {
+            if (isSearchCancelled(e) || signal?.aborted) return;
             DebugLogger.lib?.warn?.('fillChapterMapFromEagerCache: failed (non-fatal)', {
                 error: e instanceof Error ? e.message : String(e),
             });

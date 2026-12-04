@@ -9,6 +9,35 @@ const c=(source,terms,cls='nosology')=>({source,terms,class:cls,isMain:true,weig
 const bundle=(hits=[])=>({note:null,hits,source:hits.length?'library':'none',alternatives:[]});
 const hit=(heading,text,path='book.md')=>({filePath:path,noteName:path,heading,text,source:'section'});
 
+test('domain background merge rechecks the live shelf after metadata resolution',async()=>{
+ const entry={outlinePath:'book.md',bookName:'book',heading:'Topic',score:10};
+ const current={outlinePath:'current.md',bookName:'current',heading:'Current',score:1};
+ const cursor={cursorId:'cursor',shelf:[current],currentIndex:0},result={source:'library',cursor};
+ const host={intake:{detectDomainsFromConcepts:()=>['medicine']},
+  bodyContour:{searchDomainShelfEntries:async()=>[entry]},
+  shelfAssembly:{preResolveShelfTranslations:async()=>{cursor.shelf.push({...entry});}},expansionReadyCallbacks:new Set()};
+ const ext=new LibraryExtendedPass(host);ext.deferredRoundBoundaryYield=async()=>{};
+ ext.resolveDomainScope=async()=>({scopeTransPaths:new Set(['book.translations.md'])});
+ const count=await ext.runDeferredDomainRound({qs:{se:{}},opts:{},concepts:[c('topic',['topic'])],scoreTokens:[],minHits:5},result);
+ assert.equal(count,0);assert.equal(cursor.shelf.filter(row=>row.outlinePath==='book.md').length,1);
+ assert.equal(cursor.shelf[cursor.currentIndex],current);
+});
+
+test('domain evidence improves an existing source without duplicating or changing selection',async()=>{
+ const old={outlinePath:'book.md',bookName:'book',heading:'Topic',score:1,visited:true,retrievalQuality:{status:'partial'}};
+ const better={outlinePath:'book.md',bookName:'book',heading:'Topic',score:10,retrievalQuality:{status:'direct'},matchExcerpt:'proof'};
+ const cursor={cursorId:'cursor',shelf:[old],currentIndex:0},result={source:'library',cursor};
+ const events=[];const host={intake:{detectDomainsFromConcepts:()=>['medicine']},
+  bodyContour:{searchDomainShelfEntries:async()=>[better]},shelfAssembly:{preResolveShelfTranslations:async()=>{}},
+  expansionReadyCallbacks:new Set([(_cursor,n)=>events.push(n)])};
+ const ext=new LibraryExtendedPass(host);ext.deferredRoundBoundaryYield=async()=>{};
+ ext.resolveDomainScope=async()=>({scopeTransPaths:new Set(['book.translations.md'])});
+ const count=await ext.runDeferredDomainRound({qs:{se:{}},opts:{},concepts:[c('topic',['topic'])],scoreTokens:[],minHits:5},result);
+ assert.equal(count,0);assert.equal(cursor.shelf.length,1);assert.equal(cursor.shelf[cursor.currentIndex],old);
+ assert.equal(old.retrievalQuality.status,'direct');assert.equal(old.matchExcerpt,'proof');assert.equal(old.visited,true);
+ assert.deepEqual(events,[0]);
+});
+
 test('domain scope resolves identical relative links from each outline before deduplication',async()=>{
  const outlines=new Map(['A','B'].map(p=>[`${p}/outline.md`,new TFile(`${p}/outline.md`)]));
  const resolved=[]; const translated=[];
