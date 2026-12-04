@@ -82,3 +82,82 @@ test('background continuation publishes related heading even without confirmed p
  assert.equal(cursor.shelf[0].needsSourceCheck,true);
  assert.deepEqual(callbacks,[1]);
 });
+test('early specific retrieval returns proof and continues to full parent union',async()=>{
+ const {SearchExecution}=load('library/SearchExecution');
+ const {LibraryExtendedPass}=load('library/LibraryExtendedPass');
+ const calls=[];
+ const scoped={filePath:'first',noteName:'first',heading,headingRaw:heading,sectionText:'',score:40,bookPrior:0,chapterEvidence:0,matchKind:'heading'};
+ const qs={se:{deferredExtendedPass:true},execution:new SearchExecution(),exhaustiveCoverage:true};
+ const pass=new LibraryExtendedPass({plugin:{},collector:{collectCandidates:async(rows)=>{calls.push(['collect',rows]);return [scoped];}}});
+ const api={searchByTerms:async terms=>{calls.push(['specific',terms]);return [
+  {filePath:'first',matches:[{kind:'heading',label:heading}]},
+  {filePath:'noise',matches:[{kind:'heading',label:'Tumors of the skin'}]}
+ ];}};
+ let remaining=true;
+ pass.verifyParentBodies=async(_c,_concepts,original)=>{
+  original.parentBodyContinuation={resume:async()=>{remaining=false;calls.push(['resume-specific']);return null;},hasPending:()=>remaining};
+  return [scoped];
+ };
+ pass.executeParentsConceptRound=async(_concepts,opts,_terms,_trace,state)=>{
+  assert.equal(opts.backgroundParentPass,true);
+  calls.push(['broad']);
+  state.parentBodyContinuation={resume:async()=>null,hasPending:()=>false};
+  return [{...scoped,filePath:'broad'}];
+ };
+ const parents=[concepts[1]];
+ const early=await pass.executeSpecificParentFirst(api,parents,['гепатоидная железа'],concepts,{},[],null,qs);
+ assert.equal(early[0],scoped);
+ assert.equal(calls[1][1].length,1);
+ assert.equal(qs.parentBodyContinuation.hasPending(),true);
+ assert.equal(await qs.parentBodyContinuation.resume({execution:qs.execution}),null);
+ const broad=await qs.parentBodyContinuation.resume({execution:qs.execution});
+ assert.equal(broad[0].filePath,'broad');
+ assert.equal(qs.parentBodyContinuation.hasPending(),false);
+ assert.deepEqual(calls.map(c=>c[0]),['specific','collect','resume-specific','broad']);
+});
+test('an unconfirmed early wave preserves the original continuation and falls through',async()=>{
+ const {SearchExecution}=load('library/SearchExecution');
+ const {LibraryExtendedPass}=load('library/LibraryExtendedPass');
+ const scoped={filePath:'first',noteName:'first',heading,headingRaw:heading,sectionText:'',score:40,bookPrior:0,chapterEvidence:0,matchKind:'heading'};
+ const existing={resume:async()=>null,hasPending:()=>true};
+ const qs={se:{},execution:new SearchExecution(),parentBodyContinuation:existing};
+ const pass=new LibraryExtendedPass({plugin:{},collector:{collectCandidates:async()=>[scoped]}});
+ const api={searchByTerms:async()=>[{filePath:'first',matches:[{kind:'heading',label:heading}]}]};
+ pass.verifyParentBodies=async(_c,_concepts,state)=>{state.parentBodyContinuation={hasPending:()=>true};state.searchIncomplete={reason:'parent-incomplete',total:2,remaining:2};return null;};
+ const found=await pass.executeSpecificParentFirst(api,[concepts[1]],['гепатоидная железа'],concepts,{},[],null,qs);
+ assert.equal(found,null);
+ assert.equal(qs.parentBodyContinuation,existing);
+ assert.equal(qs.searchIncomplete,undefined);
+ assert.equal(qs.shelfCandidates[0].relatedTopic,true);
+ assert.equal(qs.shelfCandidates[0].retrievalQuality.reason,'related-heading');
+});
+test('cancelling a pending specific provider stops the early wave',async()=>{
+ const {SearchExecution,SearchCancelledError}=load('library/SearchExecution');
+ const {LibraryExtendedPass}=load('library/LibraryExtendedPass');
+ let release;
+ const blocked=new Promise(resolve=>{release=resolve;});
+ const qs={se:{},execution:new SearchExecution()};
+ const pass=new LibraryExtendedPass({plugin:{}});
+ const api={searchByTerms:()=>blocked};
+ const pending=pass.executeSpecificParentFirst(api,[concepts[1]],['гепатоидная железа'],concepts,{},[],null,qs);
+ const rejected=assert.rejects(pending,SearchCancelledError);
+ qs.execution.cancel();
+ await rejected;
+ release([]);
+});
+test('comparison and explicit synchronous modes always use the normal parent round',async()=>{
+ const {methodClass,DebugLogger,u,planner}=require('./runtime.cjs');
+ const scoring=load('library/LibraryScoring');
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeParentsConceptRound'],{
+  DebugLogger,...u,...scoring,...planner,isMainConcept:c=>c.isMain===true,
+  buildParentRoundConcepts:()=>({parentConcepts:[concepts[1]],parentNames:['гепатоидная железа'],sourceConcepts:[concepts[0].source]})
+ });
+ for(const [opts,parentBodyFullPass] of [[{},true],[{deferredExtendedPass:false},false]]){
+  const p=new C();let early=0, broad=0;
+  p.executeSpecificParentFirst=async()=>{early++;return [];};
+  p.host={plugin:{},libraryApi:()=>({searchByTerms:async()=>[]}),cascade:{executeMultiPassSearch:async()=>{broad++;return {results:[]};}}};
+  await p.executeParentsConceptRound(concepts,opts,[],null,{se:{},exhaustiveCoverage:true,parentBodyFullPass});
+  assert.equal(early,0);
+  assert.equal(broad,1);
+ }
+});

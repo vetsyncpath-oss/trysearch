@@ -1,3 +1,4 @@
+import { resultKey } from './ResultIdentity';
 import { SearchDiagnosticsStore } from './SearchDiagnostics';
 import { completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
@@ -923,6 +924,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         topicAligned: e.retrievalQuality?.topicAligned,
                     })),
                 });
+                for (const entry of bundle?.cursor?.shelf ?? []) {
+                    trace.diagnostics.recordCandidate?.(resultKey(entry.outlinePath, entry.heading, entry.headingRaw), {
+                        stage: 'foreground.shelf', status: entry.retrievalQuality?.status,
+                        reason: entry.retrievalQuality?.reason, score: entry.score,
+                        qualityRank: qualityRank(entry.retrievalQuality),
+                    });
+                }
                 trace.diagnostics.finish(snapshot);
             }
             if (trace.summaryOnly) return;
@@ -1877,6 +1885,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         qs.execution?.diagnostics?.record('query.plan', {
             concepts: qs.plan.R.map(p => ({
                 source: p.concept.source, class: p.concept.class, terms: p.concept.terms,
+                retrievalAliases: p.concept.retrievalAliases,
                 parents: p.concept.parents, hard: !p.soft, indexed: !p.unindexed, rarity: p.r,
             })),
             driver: qs.plan.driver?.concept.source, coldStart: qs.plan.coldStart, domains: qs.domains,

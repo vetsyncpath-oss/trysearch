@@ -10,10 +10,23 @@ interface StageSummary {
     totals: Record<string, number>;
 }
 
+interface CandidateDiagnosticPoint extends DiagnosticFields { stage: string; }
+interface CandidateDiagnostic {
+    key: string;
+    heading: string;
+    path: string;
+    stages: Map<string, StageSummary>;
+}
+
+const MAX_TRACKED_CANDIDATES = 24;
+const MAX_CANDIDATE_STAGES = 8;
+
 export class SearchDiagnosticRun {
     private readonly startedAt = new Date().toISOString();
     private readonly startedMs = performance.now();
     private readonly stages = new Map<string, StageSummary>();
+    private readonly candidates = new Map<string, CandidateDiagnostic>();
+    private ignoredCandidateRegistrations = 0;
     private trace?: QueryTrace;
 
     constructor(
@@ -41,6 +54,32 @@ export class SearchDiagnosticRun {
         }
     }
 
+    watchCandidate(key: string, { heading, path, ...point }: CandidateDiagnosticPoint & { heading: string; path: string }): void {
+        if (!this.candidates.has(key)) {
+            if (this.candidates.size >= MAX_TRACKED_CANDIDATES) {
+                this.ignoredCandidateRegistrations++;
+                return;
+            }
+            this.candidates.set(key, { key, heading, path, stages: new Map() });
+        }
+        this.recordCandidate(key, point);
+    }
+
+    isCandidateWatched(key: string): boolean { return this.candidates.has(key); }
+
+    recordCandidate(key: string, { stage, ...data }: CandidateDiagnosticPoint): void {
+        const candidate = this.candidates.get(key);
+        if (!candidate) return;
+        const checkpoint = { ms: Math.round(performance.now() - this.startedMs), data };
+        const previous = candidate.stages.get(stage);
+        if (previous) {
+            previous.latest = checkpoint;
+            previous.occurrences++;
+        } else if (candidate.stages.size < MAX_CANDIDATE_STAGES) {
+            candidate.stages.set(stage, { stage, first: checkpoint, latest: checkpoint, occurrences: 1, totals: {} });
+        }
+    }
+
     finish(trace: QueryTrace): void {
         const { candidates: _candidates, ...summary } = trace;
         this.trace = summary;
@@ -51,6 +90,10 @@ export class SearchDiagnosticRun {
             requestId: this.id, query: this.query, mode: this.mode, startedAt: this.startedAt,
             foreground: this.trace ?? null,
             checkpoints: [...this.stages.values()],
+            trackedCandidates: [...this.candidates.values()].map(({ stages, ...candidate }) => ({
+                ...candidate, checkpoints: [...stages.values()],
+            })),
+            ignoredCandidateRegistrations: this.ignoredCandidateRegistrations,
         };
     }
 }

@@ -91,6 +91,7 @@ interface ParentRoute {
 export async function verifyParentBodyCandidates(host: LibraryRetriever, candidates: Candidate[],
     concepts: Concept[], qs: QueryState, boundary: (background: boolean, execution?: QueryState['execution']) => Promise<void>,
     opts: LibraryGatherOptions = {}, scoreTokens: string[] = [], parentConcepts: readonly Concept[] = [],
+    foregroundMaxTurns: number = PARENT_BODY_LIMITS.candidates,
 ): Promise<Candidate[] | null> {
     let execution = qs.execution;
     execution?.check();
@@ -153,15 +154,22 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         c.originalBodyEvidence = { status: 'unavailable', from: 0, to: 0,
             perConcept: concepts.map(() => false), pages: [] };
     }
+    const routeKey = (candidate: Candidate) => resultKey(candidate.filePath, candidate.heading, candidate.headingRaw);
     const prepare = async (candidate: Candidate): Promise<ParentRoute | null> => {
         stats.prepared++;
+        const diag = execution?.diagnostics;
+        const key = diag ? routeKey(candidate) : '';
+        const unavailable = (reason: string): null => {
+            diag?.recordCandidate?.(key, { stage: 'parent.proof', status: 'unavailable', reason });
+            return null;
+        };
         const link = await awaitSearch(execution, () => host.extractPdfLink(
             candidate.filePath, candidate.heading, candidate.headingRaw, contentCache));
-        if (!link) return null;
+        if (!link) return unavailable('no-pdf-link');
         const pdf = host.resolvePdfFileCached(link.linktext, candidate.filePath);
-        if (!pdf) return null;
+        if (!pdf) return unavailable('pdf-not-resolved');
         const trans = await awaitSearch(execution, () => host.pdfHelper.findTranslationFile(pdf, execution));
-        if (!trans) return null;
+        if (!trans) return unavailable('no-translation');
         const path = trans.path, mtime = trans.stat.mtime, size = trans.stat.size;
         const translationCurrent = host.app?.vault?.on
             ? getTranslationDocumentStore(host.app).captureVersion(trans)
@@ -169,7 +177,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
         const rawRange = await awaitSearch(execution, () => host.getChapterRange(
             candidate.filePath, candidate.heading, link.page, link.linktext, { strict: true, pdfPath: pdf.path }).catch(() => null));
         const current = () => translationCurrent() && (rawRange?.current?.() ?? true);
-        if (!current()) return null;
+        if (!current()) return unavailable('source-changed');
         const range = chapterBounds(rawRange, link.page);
         // Parent terms may occur in the real heading chain or in translated
         // chapter pages. Keep each field separate and never count PDF filenames.
@@ -340,6 +348,18 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 if (!routes.has(candidate)) { route = await prepare(candidate); routes.set(candidate, route); }
                 if (route) {
                     await advance(route);
+                    const diagnostic = execution?.diagnostics;
+                    const key = diagnostic ? routeKey(candidate) : '';
+                    if (diagnostic?.isCandidateWatched?.(key)) {
+                        const evidence = candidate.originalBodyEvidence;
+                        diagnostic.recordCandidate(key, {
+                            stage: 'parent.proof', status: evidence?.status ?? 'pending',
+                            sourceRange: [route.range.from, route.range.to], verifiedRange: route.verifiedRange,
+                            checkedPages: route.proof.checkedPages, complete: route.done,
+                            matchedPages: evidence?.pages.slice(0, 8).map(page => page.page),
+                            missing: required.filter(i => !evidence?.perConcept[i]).map(i => concepts[i].source),
+                        });
+                    }
                     const ready = route.candidate.originalBodyEvidence?.status === 'confirmed';
                     if (ready && (!route.reported || (includeReported && route.done))) {
                         confirmed.push(route);
@@ -366,6 +386,10 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
                 execution?.check();
                 routes.set(candidate, null);
                 outcomes.unavailable = (outcomes.unavailable ?? 0) + 1;
+                const diagnostic = execution?.diagnostics;
+                if (diagnostic) diagnostic.recordCandidate?.(routeKey(candidate), {
+                    stage: 'parent.proof', status: 'unavailable', reason: 'source-read-error',
+                });
                 if (route) discardStale(route);
                 DebugLogger.lib?.warn?.('parents: original body evidence unavailable', {
                     heading: candidate.heading.slice(0, 80), error: String(error) });
@@ -416,7 +440,7 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     const progressiveBackground = background && (prioritized || qs.exhaustiveCoverage) && !qs.parentBodyFullPass;
     let result = progressiveBackground
         ? await run(PARENT_BODY_LIMITS.foregroundResults, PARENT_BODY_LIMITS.foregroundLookahead, true, qs.exhaustiveCoverage ? 4 : 12)
-        : await run(target, lookahead, fullPass, fullPass ? Infinity : PARENT_BODY_LIMITS.candidates);
+        : await run(target, lookahead, fullPass, fullPass ? Infinity : foregroundMaxTurns);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.
     while (fullPass && !progressiveBackground && !result && pending(fullPass)) result = await run(target, lookahead, fullPass);

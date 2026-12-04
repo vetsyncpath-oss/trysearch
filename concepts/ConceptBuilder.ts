@@ -118,8 +118,10 @@ export { createEmptyClassifierCache };
  * structural typing (it accesses only `terms` + `weight` + `class`).
  */
 export interface Concept {
-    /** Aliases (RU + EN after reverse lookup). Index 0 is the source term. */
+    /** Equivalent names used to verify evidence. Index 0 is the source term. */
     terms: string[];
+    /** Broader names usable for provider candidate discovery only. */
+    retrievalAliases?: string[];
     abbreviations?: string[];
     /** Original word/phrase from query (preserves casing). */
     source: string;
@@ -820,9 +822,9 @@ function enrichWithReverseAliases(concept: Concept, aliasState: AliasState): voi
  * discoverDomainHeadings). Параметр _domainRegistry не используется.
  */
 function resolveDomainMetadata(
-    aliasEntry: { domain?: string | string[]; parents?: string[]; abbreviations?: string[] } | undefined,
+    aliasEntry: Pick<Concept, 'domain' | 'parents' | 'abbreviations' | 'retrievalAliases'> | undefined,
     _domainRegistry: Map<string, { tags: string[]; chapterPatterns: string[] }> | undefined,
-): { domain?: string | string[]; parents?: string[]; abbreviations?: string[] } {
+): Pick<Concept, 'domain' | 'parents' | 'abbreviations' | 'retrievalAliases'> {
     // [v3.3 / Fix A-бис — найдено гейтом verify_v33 B6d] Прежний guard
     // `if (!aliasEntry?.domain) return {}` выбрасывал parents бес-domain
     // записей: НИ одна запись фолбэк-словаря не имеет domain — W4-патч
@@ -834,8 +836,9 @@ function resolveDomainMetadata(
     // (DOM-Q2), от наличия domain не зависит: возвращаем оба поля
     // независимо; пусто обоих — прежний {} (нулевое поведение).
     if (!aliasEntry) return {};
-    if (aliasEntry.domain === undefined && aliasEntry.parents === undefined && !aliasEntry.abbreviations?.length) return {};
-    return { domain: aliasEntry.domain, parents: aliasEntry.parents, abbreviations: aliasEntry.abbreviations };
+    const { domain, parents, abbreviations, retrievalAliases } = aliasEntry;
+    if (domain === undefined && parents === undefined && !abbreviations?.length && !retrievalAliases?.length) return {};
+    return { domain, parents, abbreviations, ...(retrievalAliases?.length ? { retrievalAliases } : {}) };
 }
 
 /**
@@ -921,7 +924,8 @@ export async function buildConcepts(
             phrase, aliasState, cache, plugin,
             { useVaultContext: options.useVaultContext },
         );
-        const aliasEntry = aliasState.aliasMetadata?.get(lower);
+        const aliasEntry = aliasState.aliasMetadata?.get(classification.canonical ?? lower)
+            ?? aliasState.aliasMetadata?.get(lower);
         // classification.aliases (из Tier 1a/1b/1c) предпочтительнее —
         // покрывает и стем-матчнутые случаи. Цепочка: classification.aliases
         // → aliasCache.get(lower) → [phrase].
@@ -1405,6 +1409,9 @@ export async function buildConcepts(
                 survivor.synonyms = [...new Set([
                     ...(survivor.synonyms ?? []), ...(c.synonyms ?? []),
                 ])];
+                if (c.retrievalAliases?.length) {
+                    survivor.retrievalAliases = [...new Set([...(survivor.retrievalAliases ?? []), ...c.retrievalAliases])];
+                }
                 synonymMerges.push({ absorbed: String(c.source), into: String(survivor.source) });
             }
             if (mergedConcepts.length !== concepts.length) {

@@ -45,3 +45,24 @@ test('the export command saves JSON while processing is still active', async () 
     assert.equal(exports[0].report.searches[0].foreground, null);
     assert.equal(exports[0].report.searches[0].checkpoints[0].first.data.driver, 'запрос');
 });
+
+
+test('candidate tracking keeps the first disposition and the latest proof without dumping untracked rows', () => {
+    const store = new SearchDiagnosticsStore();
+    const signal = new AbortController().signal;
+    const diagnostics = store.start(42, 'аденома гепатоидной железы', {}, signal);
+    diagnostics.watchCandidate('a', { stage: 'related.queue', path: 'withrow.md', heading: 'Perianal Gland Tumors' });
+    for (let attempt = 0; attempt < 500; attempt++) {
+        diagnostics.recordCandidate('a', { stage: 'parent.proof', status: attempt === 499 ? 'confirmed' : 'pending' });
+        diagnostics.recordCandidate('untracked', { stage: 'parent.proof', status: 'not-found' });
+        diagnostics.watchCandidate('other-' + attempt, { stage: 'related.queue', path: 'book.md', heading: 'Other' });
+    }
+    const search = store.snapshot().searches[0];
+    assert.equal(search.trackedCandidates.length, 24);
+    assert.equal(search.ignoredCandidateRegistrations, 477);
+    const [queued, proof] = search.trackedCandidates[0].checkpoints;
+    assert.equal(queued.stage, 'related.queue');
+    assert.equal(proof.first.data.status, 'pending');
+    assert.equal(proof.latest.data.status, 'confirmed');
+    assert.equal(proof.occurrences, 500);
+});

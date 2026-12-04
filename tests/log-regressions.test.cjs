@@ -52,10 +52,16 @@ test('topics pass exports only verified original-query pages and evidence contra
  let verified=true;
  const cache={cache:{files:new Map([['a.md',{pdfPath:'a.pdf',topicPages:new Map([['7',['reticulocytes']]])}]])},get:async()=>{},getDfCorpus:()=>null,getConceptPageEvidence:async()=>({verified,perConceptPages:[[7]]})};
  p.host={plugin:{bodySearchCache:cache},chapterMap:{resolveOutlineChapterForPdfPage:async()=>({outlinePath:'outline.md',bookName:'Hematology',heading:'Erythrocytes'})}};
- const qs={se:{},plan:planner.buildSearchPlan([c],null)};
+ const funnel=[];
+ const qs={se:{},plan:planner.buildSearchPlan([c],null),execution:{
+  check(){},needsYield:()=>false,run:work=>Promise.resolve().then(work),
+  diagnostics:{record(stage,data){if(stage==='topics.funnel')funnel.push(data);}},
+ }};
  const result=await p.executeTopicsPass([c],qs);
  assert.equal(result.length,1);assert.equal(result[0].queryEvidence,'topic');assert.deepEqual(result[0].mapRescuePages,[7]);assert.equal(supportedResultCount(result),1);
  verified=false;assert.equal(await p.executeTopicsPass([c],qs),null);
+ assert.equal(funnel[0].matchedLines,1);assert.equal(funnel[0].fullProof,1);
+ assert.equal(funnel[1].proofMissing,1);assert.equal(funnel[1].examples[0].heading,'Erythrocytes');
 });
 test('a short morphology topic becomes a page hint only under matching anatomy',async()=>{
  const {methodClass,DebugLogger}=require('./runtime.cjs');
