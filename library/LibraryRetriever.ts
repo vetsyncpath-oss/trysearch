@@ -1,3 +1,4 @@
+import { SearchDiagnosticsStore } from './SearchDiagnostics';
 import { completeSearchBundle, freshSearchBundle, validateSearchBundle } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
@@ -288,6 +289,7 @@ import { buildSearchPlan } from './LibrarySearchPlanner';
 // PDF resolution helpers
 import {
     type PdfResolutionState,
+    type StrictChapterRangeOptions,
     resolvePdfFile as resolvePdfFileHelper,
     resolvePdfFileCached as resolvePdfFileCachedHelper,
     extractPdfLink as extractPdfLinkHelper,
@@ -732,38 +734,24 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         heading: string,
         headingPage: number,
         linktext?: string | null,
-    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5'; verified: boolean; evidenceTo?: number } | null> {
-        // Основной путь — существующий chapterPageRange (переводческий плагин:
-        // границы по PDF-структуре, точнее outline-эвристики).
+        strict?: StrictChapterRangeOptions,
+    ): Promise<{ from: number; to: number; fallback: 'chapter-range' | 'forward-5'; verified: boolean; evidenceTo?: number; current?: () => boolean } | null> {
         if (linktext) {
             try {
-                // [C-1 FIX / ВОЛНА 0] Убран лишний первый аргумент `this.app`:
-                // обёртка ShelfAssembly.chapterPageRange(outlinePath, link, cache, headingText?)
-                // не принимает App (ShelfAssembly:178). С app первым аргументом
-                // параметры сдвигались → getChapterRange тихо откатывался на
-                // эвристику (tsc-сигнал TS2345). Спутники: N4-фикс (ВОЛНА 0,
-                // Collector/ExtendedPass) передаёт linktext — этот основной
-                // путь оживает для L1-пирамиды.
-                // [C-1 FIX, часть 2] cache — это кеш КОНТЕНТА outline-файла
-                // (Map<path, string>), а не pdfResolutionState.cache (кеш
-                // PDF-резолюции, Map<string, TFile|null>): прежний аргумент
-                // дал бы helper'у TFile вместо строки. Свежая Map на вызов —
-                // эталонный паттерн корректных caller'ов; повторные чтения
-                // гасит vault.cachedRead.
                 const range = await this.shelfAssembly.chapterPageRange(
-                    outlinePath,
-                    { linktext, page: headingPage },
-                    new Map<string, string>(),
+                    outlinePath, { linktext, page: headingPage }, new Map(), heading, strict,
                 );
                 if (range && Number.isFinite(range.from)) {
-                    // [S2-B / KH-6] range — ChapterRange (toInclusive — всегда
-                    // число, инклюзивная конвенция).
-                    return { from: range.from, to: range.toInclusive, fallback: 'chapter-range',
-                        verified: range.fallback !== true && !!range.nextHeading,
-                        evidenceTo: range.nextHeading ? Math.min(range.toInclusive, range.nextHeading.page - 1) : undefined };
+                    const verified = range.fallback !== true && !!range.nextHeading;
+                    return { from: range.from, to: range.toInclusive, fallback: 'chapter-range', verified,
+                        evidenceTo: verified && range.nextHeading ? Math.min(range.toInclusive, range.nextHeading.page - 1) : undefined,
+                        current: range.current };
                 }
-            } catch { /* fallthrough to outline heuristic */ }
+            } catch { /* fall through when no verified range is available */ }
         }
+        // Parent verification may read the anchor page, but must not use a
+        // heuristic range as proof for a different section.
+        if (strict) return null;
         // Outline-эвристика: страница заголовка известна (headingPage — из
         // ссылки [[PDF#page=N]] строки заголовка, extractHeadingsWithPages);
         // точная граница «следующий заголовок» требует чтения файла — для
@@ -862,11 +850,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         try {
             const se = this.getSearchEngineSnapshot();
             const want = se.debugScoreTrace === true || opts.collectTrace === true;
-            if (!want) return null;
+            if (!want && !opts.execution?.diagnostics) return null;
             const trace = new TraceCollector({
                 query: typeof input === 'string' ? input : (input?.basename ?? ''),
                 inputType: typeof input === 'string' ? 'string' : 'TFile',
                 settings: se,
+                summaryOnly: !want,
+                diagnostics: opts.execution?.diagnostics,
             });
             // [F8 FIX / ВОЛНА 7] Пометка ВСЕХ активных трейсов (не только
             // «последнего» — прежнее одиночное _trace теряло A в A→B→C):
@@ -911,6 +901,28 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 } : null,
                 error,
             );
+            const quality = bundle?.qualityDiagnostics;
+            if (trace.diagnostics) {
+                const rejectedByReason: Record<string, number> = {};
+                for (const entry of quality?.rejected ?? []) {
+                    rejectedByReason[entry.reason] = (rejectedByReason[entry.reason] ?? 0) + 1;
+                }
+                trace.diagnostics.record('foreground.result', {
+                    source: bundle?.source, path: bundle?.searchPath, incomplete: bundle?.searchIncomplete,
+                    rejectedByReason,
+                    rejectedExamples: quality?.rejected.slice(0, 12).map(({ heading, reason, status, missing }) =>
+                        ({ heading, reason, status, missing })),
+                    hits: bundle?.hits?.map(h => ({
+                        heading: h.heading, path: h.filePath, page: h.pdfPage, quality: h.retrievalQuality?.status,
+                    })),
+                    shelf: bundle?.cursor?.shelf?.slice(0, 30).map(e => ({
+                        heading: e.heading, path: e.outlinePath, quality: e.retrievalQuality?.status,
+                        reason: e.retrievalQuality?.reason, parent: e.parentCandidate,
+                    })),
+                });
+                trace.diagnostics.finish(snapshot);
+            }
+            if (trace.summaryOnly) return;
             this._lastTrace = snapshot;
             if (bundle) bundle.trace = snapshot;
             if (trace.settings.debugScoreTrace) {
@@ -1511,6 +1523,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      *      resolvePdfAndAlternatives → gatherDeep (полка с секциями и тегами).
      */
     private searchExecutions = new SearchExecutionRegistry();
+    private readonly searchDiagnostics = new SearchDiagnosticsStore();
+
+    public getSearchDiagnostics() { return this.searchDiagnostics.snapshot(); }
 
     public cancelSearch(channel?: string): void { this.searchExecutions.cancel(channel); }
 
@@ -1539,6 +1554,11 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     async gather(input: TFile | string, opts: LibraryGatherOptions = {}): Promise<LibraryBundle> {
         const execution = this.searchExecutions.begin(opts.cancellationKey, opts.signal);
         opts = { ...opts, signal: execution.signal, execution };
+        execution.diagnostics = this.searchDiagnostics?.start(execution.requestId,
+            typeof input === 'string' ? input : input?.basename ?? '', {
+                deep: opts.deepMode === true, bodyOnly: opts.forceBodySearch === true,
+                forceLibrary: opts.forceLibraryMode === true, book: opts.forceBook,
+            }, execution.signal);
         // [FIX C1.2 / OVERHAUL = noteGatherViaBasename, ВП-4] TFile-вход
         // мапится на basename заметки и идёт обычным строковым конвейером —
         // публичный контракт gather(TFile | string) (RetrieverInterfaces:33)
@@ -1842,6 +1862,13 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             DebugLogger.lib?.debug?.('Search statistics unavailable; using cold-start plan', { error: String(error) });
         }
         qs.plan = buildSearchPlan(concepts, statistics);
+        qs.execution?.diagnostics?.record('query.plan', {
+            concepts: qs.plan.R.map(p => ({
+                source: p.concept.source, class: p.concept.class, terms: p.concept.terms,
+                parents: p.concept.parents, hard: !p.soft, indexed: !p.unindexed, rarity: p.r,
+            })),
+            driver: qs.plan.driver?.concept.source, coldStart: qs.plan.coldStart, domains: qs.domains,
+        });
         qs.trace?.funnel?.({
             planDriver: qs.plan.driver ? `${qs.plan.driver.concept.source}@${qs.plan.driver.r.toFixed(4)}` : 'none',
             planHard: qs.plan.R_hard.length,

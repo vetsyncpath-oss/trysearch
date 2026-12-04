@@ -757,6 +757,8 @@ export interface Candidate {
      * заголовков по parents, верифицирован в главе). Тег даёт bypass L0-
      * префильтра пирамиды (Ф5) и метку на полке.
      */
+    /** Priority for original-query verification within the parent round. */
+    parentRoutePriority?: 0 | 1 | 2;
     parentCandidate?: boolean;
     /**
      * [Ф4 / domainPriorityMode — Док. 5, III.5.3] Доменный приоритет: буст

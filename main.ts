@@ -2040,6 +2040,27 @@ export default class NoteAIAssistantPlugin extends Plugin {
 
     private registerDebugCommands() {
         registerPluginDebugCommands(this);
+        (this as Plugin).addCommand({
+            id: 'export-library-search-diagnostics',
+            name: 'Librarian: Export search diagnostics',
+            callback: async () => {
+                const report = this.libraryRetriever?.getSearchDiagnostics();
+                if (!report?.searches.length) {
+                    new Notice('Сначала выполните поиск по библиотеке.');
+                    return;
+                }
+                const stamp = report.capturedAt.replace(/[:.]/g, '-');
+                const path = `trysearch-diagnostics-${stamp}.json`;
+                try {
+                    await (this as Plugin).app.vault.create(path, JSON.stringify({
+                        ...report, pluginVersion: (this as Plugin).manifest.version,
+                    }, null, 2));
+                    new Notice(`Диагностика поиска сохранена в ${path}`, 8000);
+                } catch (error) {
+                    new Notice(`Не удалось сохранить диагностику поиска. ${String(error)}`, 8000);
+                }
+            },
+        });
     }
 
     // =================================================================================================

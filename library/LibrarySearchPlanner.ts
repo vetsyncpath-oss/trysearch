@@ -31,7 +31,7 @@
 // ============================================================================
 
 import { detectIntentConcepts } from '../concepts/IntentResolver';
-import { foldYo } from '../TextUtils';
+import { foldYo, searchAliasCount } from '../TextUtils';
 import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 import type { Concept } from '../concepts/ConceptBuilder';
 
@@ -105,6 +105,23 @@ export function planMatchesConcepts(plan: SearchPlan, concepts: readonly Concept
         && plan.R.every(p => concepts[p.idx] && p.id === searchConceptId(concepts[p.idx]));
 }
 
+/** A named diagnosis may already express an anatomy phrase through its own dictionary entry. */
+function isDictionaryEmbeddedAnatomy(anatomy: Concept, concepts: readonly Concept[]): boolean {
+    if (anatomy.class !== 'anatomy' || anatomy.isMain === true) return false;
+    const phrases = [...new Set([anatomy.source, ...anatomy.terms, ...(anatomy.synonyms ?? [])])]
+        .filter(term => term.trim().split(/\s+/u).length > 1);
+    if (!phrases.length) return false;
+    return concepts.some(main => {
+        if (main.isMain !== true || main.class !== 'nosology') return false;
+        const declaresAnatomy = main.parents?.some(parent => phrases.some(phrase =>
+            foldYo(parent.trim().toLowerCase()) === foldYo(phrase.trim().toLowerCase())));
+        const dictionaryTerms = [...main.terms, ...(main.synonyms ?? [])]
+            .filter(term => term.toLowerCase().trim() !== main.source.toLowerCase().trim());
+        if (declaresAnatomy) dictionaryTerms.push(main.source);
+        return dictionaryTerms.some(diagnosis => phrases.some(phrase => searchAliasCount(diagnosis, phrase, [], 1) > 0));
+    });
+}
+
 function conceptR(concept: Concept, stats: CorpusStatistics | null): { r: number; unindexed: boolean } {
     if (!stats || stats.corpusPages <= 0) return { r: 0, unindexed: true };
     const df = conceptFrequency(concept.terms, stats);
@@ -146,6 +163,7 @@ export function buildSearchPlan(
         const { r, unindexed } = conceptR(c, dfCorpus);
         // The enclosing phrase already requires these words together.
         const soft = c.isPhraseFragment === true
+            || isDictionaryEmbeddedAnatomy(c, concepts)
             || (hasSubject && isIntent(c))
             || (SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD);
         R.push({ concept: c, id: searchConceptId(c), idx: i, r, unindexed, soft });

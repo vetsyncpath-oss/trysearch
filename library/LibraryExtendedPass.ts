@@ -6,6 +6,7 @@ import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
+import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
 //  (S3): fallback-цепочка при 0 результатах, раунд родителей, explosion,
@@ -941,6 +942,30 @@ export class LibraryExtendedPass {
         // A heading-only gate would discard combinations that appear in the
         // chapter itself. Verify candidate pages once for both the parent
         // combination and the mandatory original-query evidence.
+        const specificParents = parentConcepts.filter(c => c.class === 'anatomy'
+            || c.source.trim().split(/\s+/u).length > 1);
+        const routeCounts = { exact: 0, specific: 0, broad: 0 };
+        const highPriority: Array<{ heading: string; file: string; priority: number }> = [];
+        for (const candidate of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+            const title = stripPdfWikilinks(candidate.heading);
+            const pathTitle = [...(candidate.headingChain ?? []), title].map(stripPdfWikilinks).join('\n');
+            const exact = originalMainConcepts.length > 0
+                && checkConceptsCoverage(title, originalMainConcepts).perConcept.some(Boolean);
+            const specific = !exact && specificParents.length > 0
+                && checkConceptsCoverage(pathTitle, specificParents).perConcept.some(Boolean);
+            const priority = exact ? 2 : specific ? 1 : 0;
+            candidate.parentRoutePriority = priority;
+            routeCounts[exact ? 'exact' : specific ? 'specific' : 'broad']++;
+            if (priority && highPriority.length < 12) {
+                highPriority.push({ heading: title, file: candidate.filePath, priority });
+            }
+        }
+        qs.execution?.diagnostics?.record('parents.routes', {
+            providerRows: results.length, candidates: candidates.length, parents: parentNames,
+            specificParents: specificParents.map(c => c.source), tiers: routeCounts, highPriority,
+        }, routeCounts);
         const verified = await this.verifyParentBodies(candidates, concepts, originalQs, opts, scoreTokens, parentConcepts);
         trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: verified?.length ?? 0 });
         return verified;
@@ -953,8 +978,8 @@ export class LibraryExtendedPass {
         parentConcepts?: Concept[],
     ): Promise<Candidate[] | null> {
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
-            background => background ? this.deferredRoundBoundaryYield(qs)
-                : qs.execution ? qs.execution.yield() : Promise.resolve(), opts, scoreTokens, parentConcepts);
+            (background, execution) => background ? this.deferredRoundBoundaryYield({ ...qs, execution })
+                : execution?.yield() ?? Promise.resolve(), opts, scoreTokens, parentConcepts);
     }
 
     public async runExtendedPass(
@@ -1258,11 +1283,13 @@ export class LibraryExtendedPass {
             const topicsMinHits = qs.se.unifiedExtendedPass === true
                 ? Math.max(1, Math.round(qs.se.extendedPassMinCandidates))
                 : 1;
-            // Only spend extra page reads when the bounded proof pass can
-            // reach the threshold required to stop the cascade.
-            if (topicCandidates && topicCandidates.length >= topicsMinHits && topicsMinHits <= CANDIDATE_PAGE_READ_LIMIT) {
+            if (topicCandidates?.length) {
                 await verifyCandidatePages(this.host, topicCandidates, concepts, qs);
                 const verified = topicCandidates.filter(candidate => candidate.retrievalQuality?.status === 'direct');
+                qs.execution?.diagnostics?.record('topics.proof', {
+                    candidates: topicCandidates.length, verified: verified.length,
+                    threshold: topicsMinHits, readLimit: CANDIDATE_PAGE_READ_LIMIT,
+                });
                 if (supportedResultCount(verified) >= topicsMinHits && topicsPassCoversMain(concepts, verified)) {
                     qs.trace?.pass('topicsPassWon');
                     finalizeShelfScores(topicCandidates, 'explosion', { stashRawScore: true });
@@ -1541,6 +1568,10 @@ export class LibraryExtendedPass {
             cacheFiles: cacheData.files.size,
         });
         qs.trace?.funnel?.({ topicsScanFiles: scanFiles, topicsScanMs: Date.now() - tScanStart });
+        qs.execution?.diagnostics?.record('topics.scan', {
+            scopedBook: qs.forceBook, indexedFiles: cacheData.files.size,
+            scanned: scanFiles, matchedLines: hits.length, elapsedMs: Date.now() - tScanStart,
+        }, { scanned: scanFiles, matchedLines: hits.length });
         if (hits.length === 0) return null;
 
         // Антишум ([TextUtils] topicsPassKeyAllowed — единый источник):
@@ -1937,9 +1968,9 @@ export class LibraryExtendedPass {
     }
 
     private async runDeferredBodySearch(qs: QueryState, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
-        task: () => AsyncIterable<ShelfEntry[]>): Promise<{ added: number; updated: number }> {
+        task: (execution?: import('./SearchExecution').SearchExecution) => AsyncIterable<ShelfEntry[]>): Promise<{ added: number; updated: number }> {
         const progress = { added: 0, updated: 0 };
-        for await (const entries of task()) {
+        for await (const entries of task(qs.execution)) {
             qs.execution?.check();
             if (bundle.cursor !== cursor || !Array.isArray(cursor.shelf)) return progress;
             const existing = new Map(cursor.shelf.map(entry => [shelfEntryKey(entry), entry]));
@@ -1988,6 +2019,9 @@ export class LibraryExtendedPass {
                 || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
             if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
             this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
+            qs.execution?.diagnostics?.record('shelf.body-publication', {
+                newRows: added.length, proofUpdates: updated, shelf: cursor.shelf.length,
+            }, { newRows: added.length, proofUpdates: updated });
             DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
@@ -2001,7 +2035,7 @@ export class LibraryExtendedPass {
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
         if (qs.execution?.signal.aborted || qs.deferredPassScheduled) return;
         const continuation = qs.parentBodyContinuation;
-        const ctx: DeferredPassCtx | null = qs.deferredCtx ?? (continuation ? {
+        const ctx: DeferredPassCtx | null = qs.deferredCtx ? { ...qs.deferredCtx, qs } : (continuation ? {
             concepts: continuation.concepts, opts: continuation.opts, scoreTokens: continuation.scoreTokens,
             minHits: qs.se.extendedPassMinCandidates ?? 5, qs,
         } : null);
@@ -2034,6 +2068,10 @@ export class LibraryExtendedPass {
         }
         qs.deferredCtx = ctx;
         qs.deferredPassScheduled = true;
+        qs.execution?.diagnostics?.record('expansion.scheduled', {
+            cursorId: cursor.cursorId, continuation: !!continuation, shelf: shelf.length,
+            supported: supportedResultCount(shelf), target: ctx.minHits, sources: sourceCount, sourceTarget: ctx.minSources,
+        });
         DebugLogger.lib?.info?.('[Ф3/HF11] запуск ФОНОВОГО расширенного пасса', {
             parentContinuation: !!continuation,
             shelfCount: shelf.length,
@@ -2083,8 +2121,19 @@ export class LibraryExtendedPass {
                             attemptsWaited: attempt,
                         });
                     }
-                    void this.runDeferredPassWithRounds(ctx, bundle).catch(error => {
-                        if (!isSearchCancelled(error)) DebugLogger.lib?.warn?.('Deferred search failed', { error: String(error) });
+                    const started = Date.now();
+                    void this.runDeferredPassWithRounds(ctx, bundle).then(() => {
+                        qs.execution?.diagnostics?.record('expansion.terminal', {
+                            outcome: supportedResultCount(bundle.cursor?.shelf ?? []) >= ctx.minHits ? 'sufficient' : 'finished-below-target',
+                            elapsedMs: Date.now() - started, incomplete: bundle.searchIncomplete, shelf: bundle.cursor?.shelf.length,
+                            waitForInteractionMs: qs.execution?.getInteractionWaitMs(),
+                        });
+                    }).catch(error => {
+                        const cancelled = isSearchCancelled(error);
+                        qs.execution?.diagnostics?.record('expansion.terminal', {
+                            outcome: cancelled ? 'cancelled' : 'failed', elapsedMs: Date.now() - started, error: String(error),
+                        });
+                        if (!cancelled) DebugLogger.lib?.warn?.('Deferred search failed', { error: String(error) });
                     });
                 } catch (e) {
                     DebugLogger.lib?.warn?.('[ВОЛНА 9 / DEEP-YIELD] планировщик фоновой подгрузки упал (non-fatal)', {
@@ -2179,7 +2228,17 @@ export class LibraryExtendedPass {
         qs.execution?.check();
         const debug = DebugLogger.lib;
         try {
-            await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
+            const cursor = bundle.cursor;
+            const chunkStarted = Date.now();
+            for (let chunk = 0; chunk < 12; chunk++) {
+                qs.execution?.check();
+                if (!cursor || bundle.cursor !== cursor) return;
+                await awaitSearch(qs.execution, () => this.runDeferredExtendedPass(ctx, bundle));
+                if (bundle.cursor !== cursor || !qs.parentBodyContinuation?.hasPending?.()
+                    || supportedResultCount(cursor.shelf) >= ctx.minHits) break;
+                if (Date.now() - chunkStarted >= 15000) break;
+                if (qs.execution) await qs.execution.yield();
+            }
         } catch (e) {
             qs.execution?.check();
             debug?.warn?.('[ВОЛНА 9 / DEEP-YIELD] раунд 1 упал (non-fatal)', {
@@ -2312,7 +2371,7 @@ export class LibraryExtendedPass {
             const continuation = qs.parentBodyContinuation;
             qs.parentBodyContinuation = undefined;
             let candidates = continuation
-                ? await awaitSearch(qs.execution, continuation.resume)
+                ? await awaitSearch(qs.execution, () => continuation.resume({ maxTurns: 12, execution: qs.execution }))
                 : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
                 ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',
@@ -2321,14 +2380,14 @@ export class LibraryExtendedPass {
             // A parent queue can now finish work that was incomplete when
             // the answer was returned. Update only its own status and only
             // while the original cursor is still current.
+            if (continuation?.hasPending?.()) qs.parentBodyContinuation = continuation;
             let parentStatusChanged = false;
-            if (continuation && bundle.cursor === cursor) {
+            if ((continuation || qs.parentBodyContinuation || qs.searchIncomplete?.reason === 'parent-incomplete')
+                && bundle.cursor === cursor) {
                 const previous = bundle.searchIncomplete;
-                const current = continuation.getIncomplete ? continuation.getIncomplete() : qs.searchIncomplete;
-                if (previous?.reason === 'parent-incomplete' || (!previous && current?.reason === 'parent-incomplete')) {
-                    bundle.searchIncomplete = current;
-                    parentStatusChanged = JSON.stringify(previous) !== JSON.stringify(current);
-                }
+                const current = continuation?.getIncomplete ? continuation.getIncomplete() : qs.searchIncomplete;
+                bundle.searchIncomplete = mergeSearchIncomplete(removeIncompleteReasons(previous, ['parent-incomplete']), current);
+                parentStatusChanged = JSON.stringify(previous) !== JSON.stringify(bundle.searchIncomplete);
             }
             // [REGRESSION-FIX v3.1 / TOPICS-SHORT-CIRCUIT] Раунд родителей
             // пуст (нет словарных parents — «острая задержка мочи»-класс) →
@@ -2338,7 +2397,7 @@ export class LibraryExtendedPass {
             // тонкой при живых map-строках в переводах. Анти-двойной-запуск:
             // topicsPassTried на qs исходного запроса (синхронная цепочка
             // могла уже исполнять pass — повторного скана корпуса нет).
-            if (!continuation && (!candidates || candidates.length === 0)
+            if (!continuation && !qs.parentBodyContinuation && (!candidates || candidates.length === 0)
                 && ctx.opts.forceLibraryMode !== true
                 && ctx.qs.se.topicsPass !== false
                 && (ctx.qs as any).topicsPassTried !== true) {
@@ -2473,6 +2532,12 @@ export class LibraryExtendedPass {
             parentPositions.forEach((position, index) => { cursor.shelf[position] = parentRows[index]; });
             if (currentEntry) cursor.currentIndex = cursor.shelf.indexOf(currentEntry);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };
+            qs.execution?.diagnostics?.record('shelf.publication', {
+                lane: 'parents/topics', newRows: newEntries.length, proofUpdates: updated,
+                shelf: cursor.shelf.length, supported: supportedResultCount(cursor.shelf),
+                examples: newEntries.slice(0, 8).map(entry => ({ heading: entry.heading, file: entry.outlinePath })),
+                incomplete: bundle.searchIncomplete,
+            }, { newRows: newEntries.length, proofUpdates: updated });
             debug?.info?.('[Ф3/HF11] фоновый проход: главы ПОДГРУЖЕНЫ в полку', {
                 added: newEntries.length,
                 updated,

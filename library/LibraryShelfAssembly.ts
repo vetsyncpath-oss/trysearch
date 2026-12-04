@@ -31,7 +31,7 @@ import type { LibraryHit, LibraryBundle, ShelfEntry, LibraryGatherOptions, Candi
 import type { Concept } from '../concepts/ConceptBuilder';
 import { candidateOrderComparator, extractSpeciesMentioned } from './LibraryScoring';
 
-import { resolveChapterRelevantPages as resolveChapterRelevantPagesHelper, chapterPageRange as chapterPageRangeHelper, checkNextChapterStart as checkNextChapterStartHelper } from './LibraryPdfResolution';
+import { resolveChapterRelevantPages as resolveChapterRelevantPagesHelper, chapterPageRange as chapterPageRangeHelper, checkNextChapterStart as checkNextChapterStartHelper, type StrictChapterRangeOptions } from './LibraryPdfResolution';
 import type { QueryState } from './LibraryQueryState';
 import type { LibraryRetriever } from './LibraryRetriever';
 
@@ -245,9 +245,10 @@ export class LibraryShelfAssembly {
         outlinePath: string, link: { linktext: string; page: number },
         cache: Map<string, string>,
         headingText?: string,
-    ): Promise<ChapterRange | null> {
+        strict?: StrictChapterRangeOptions,
+    ): Promise<(ChapterRange & { current?: () => boolean }) | null> {
         return chapterPageRangeHelper(
-            this.host.app, outlinePath, link, cache, headingText, this.host.MAX_CHAPTER_SPAN,
+            this.host.app, outlinePath, link, cache, headingText, this.host.MAX_CHAPTER_SPAN, strict,
         );
     }
 

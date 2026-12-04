@@ -61,6 +61,9 @@ export class LibraryChapterMapIndex {
         const eagerComplete = await this.fillChapterMapFromEagerCache(cursor, cacheGeneration, execution);
         if (execution?.signal.aborted || cacheGeneration !== this.host.chapterCacheGeneration) return;
         if (eagerComplete) {
+            execution?.diagnostics?.record('chapter-map', {
+                source: 'eager', path: cursor.outlinePath, mapped: cursor.chapterMap?.length ?? 0,
+            });
             if (!execution?.signal.aborted && cacheGeneration === this.host.chapterCacheGeneration && cursor && this.host.chapterMapReadyCallbacks.size > 0) {
                 for (const cb of this.host.chapterMapReadyCallbacks) {
                     if (execution?.signal.aborted) break;
@@ -142,6 +145,10 @@ export class LibraryChapterMapIndex {
                 result.push({ page, keywords, topics });
             }
 
+            execution?.diagnostics?.record('chapter-map', {
+                source: 'translated-text', path: cursor.outlinePath, mapped: result.length,
+                pagesChecked: cursor.availablePages.length,
+            });
             debug?.info?.('buildChapterMap: complete', {
                 pagesMapped: result.length,
                 totalPages: cursor.availablePages.length,

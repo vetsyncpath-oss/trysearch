@@ -120,6 +120,9 @@ export class LibraryCascadeSearch {
             const phase1SearchTerms = [...new Set([...retrievalTerms, ...forceTerms]
                 .map(t => t.trim().toLowerCase()).filter(Boolean))];
             const sent = new Set(phase1SearchTerms);
+            opts.execution?.diagnostics?.record('provider.request', {
+                retrievalMode, terms: phase1SearchTerms, required: plan?.R_hard.map(p => p.concept.source),
+            });
             DebugLogger.lib?.info?.('Phase 1: provider retrieval seed', {
                 retrievalMode, driver: plan?.driver?.concept.source ?? null,
                 requiredConcepts: plan?.R_hard.map(p => p.concept.source) ?? [],
@@ -145,6 +148,10 @@ export class LibraryCascadeSearch {
                 || (r.matches != null && !Array.isArray(r.matches)))) {
                 throw new TypeError('Library search provider returned an invalid result');
             }
+            opts.execution?.diagnostics?.record('provider.result', {
+                retrievalMode, path: searchPath, files: results.length,
+                top: results.slice(0, 6).map(r => ({ file: r.filePath, headings: r.matches?.length })),
+            }, { files: results.length });
             DebugLogger.lib?.debug?.('[V6] Phase 1 search complete', {
                 searchPath,
                 class1Terms: class1Terms.slice(0, 10),
@@ -192,6 +199,9 @@ export class LibraryCascadeSearch {
             // концепты уже построены и кеш тела доступен. Потребитель
             // searchFailed — единственный: gatherInner (Retriever).
             DebugLogger.lib.warn('search failed (фолбэк-цепочка продолжается — KM-10)', { searchPath, error: e });
+            opts.execution?.diagnostics?.record('provider.failure', {
+                retrievalMode, path: searchPath, error: e instanceof Error ? e.message : String(e),
+            });
             return { results: [], searchPath, shouldReturn: false, searchFailed: true,
                 searchTimedOut: e instanceof SearchProviderTimeoutError };
         }

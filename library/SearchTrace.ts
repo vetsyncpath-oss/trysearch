@@ -27,6 +27,7 @@
 //  импортирует ОТСЮДА тип QueryTrace для LibraryBundle.trace.
 // ============================================================================
 
+import type { SearchDiagnosticRun } from './SearchDiagnostics';
 import type { SearchEngineSettings } from '../types/searchEngine';
 // [ВОЛНА 4 / ТЕЛЕМЕТРИЯ РОЛЕЙ] K10: тип снимка ролей. Type-only импорт —
 // анти-цикл сохранён (не из ретривера; RoleTelemetry — чистый модуль concepts
@@ -328,6 +329,8 @@ export interface TraceBundleSummary {
  * права менять поведение измеряемого кода.
  */
 export class TraceCollector {
+    readonly summaryOnly: boolean;
+    readonly diagnostics?: SearchDiagnosticRun;
     readonly query: string;
     readonly inputType: 'string' | 'TFile';
     readonly settings: SearchEngineSettings;
@@ -353,7 +356,11 @@ export class TraceCollector {
         inputType: 'string' | 'TFile';
         settings: SearchEngineSettings;
         now?: () => number;
+        summaryOnly?: boolean;
+        diagnostics?: SearchDiagnosticRun;
     }) {
+        this.summaryOnly = opts.summaryOnly === true;
+        this.diagnostics = opts.diagnostics;
         this.query = opts.query;
         this.inputType = opts.inputType;
         this.settings = opts.settings;
@@ -426,7 +433,7 @@ export class TraceCollector {
      * @param cap потолок записей (размер снапшота; default 50)
      */
     harvestCandidates(cands: readonly any[], cap = 50): void {
-        if (this.finalized || !Array.isArray(cands)) return;
+        if (this.summaryOnly || this.finalized || !Array.isArray(cands)) return;
         try {
             const out: CandidateTraceEntry[] = [];
             for (let i = 0; i < Math.min(cands.length, cap); i++) {

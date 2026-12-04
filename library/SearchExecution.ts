@@ -1,3 +1,5 @@
+import type { SearchDiagnosticRun } from './SearchDiagnostics';
+
 /** Cancellation is a distinct outcome, never a search miss. */
 export class SearchCancelledError extends Error {
     readonly code = 'SEARCH_CANCELLED';
@@ -39,6 +41,7 @@ let nextRequestId = 0;
 /** A per-request budget shared by original, parent and deferred rounds. */
 export class SearchExecution {
     readonly requestId = ++nextRequestId;
+    diagnostics?: SearchDiagnosticRun;
     private controller = new AbortController();
     readonly signal = this.controller.signal;
     private sliceStart = now();
@@ -63,7 +66,9 @@ export class SearchExecution {
     check(): void { if (this.signal.aborted) throw new SearchCancelledError(this.requestId); }
     cancel(): void { this.controller.abort(); this.unlink?.(); this.unlink = undefined; }
     forkBackground(isInteractionActive: () => boolean): SearchExecution {
-        return new SearchExecution(this.signal, 4, isInteractionActive);
+        const background = new SearchExecution(this.signal, 4, isInteractionActive);
+        background.diagnostics = this.diagnostics;
+        return background;
     }
     getInteractionWaitMs(): number { return this.interactionWaitMs; }
     needsYield(): boolean {
