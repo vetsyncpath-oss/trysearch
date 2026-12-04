@@ -104,6 +104,35 @@ test('a later wave improves evidence for an existing chapter without duplicating
  assert.deepEqual(events, [0]);
 });
 
+test('a domain wave upgrades a weak shelf entry using only allowed translations', async () => {
+ const quality=load('library/RetrievalQuality');
+ const requirements=quality.searchRequirements([concept]);
+ const direct=quality.assessRetrieval('', 'Needle is present.', requirements);
+ const current={outlinePath:'book.md',heading:'Needle',score:1,needsSourceCheck:true,
+  selected:true,visited:true,currentPage:4,retrievalQuality:quality.assessRetrieval('Needle','',requirements)};
+ const cursor={cursorId:'c',shelf:[current],currentIndex:0};
+ const searched=[];
+ const ext=new LibraryExtendedPass({
+  intake:{detectDomainsFromConcepts:()=>['domain']},
+  bodyContour:{searchDomainShelfEntries:async(_cs,_opts,_tokens,_qs,paths)=>{
+   searched.push(paths);
+   return [{outlinePath:'book.md',heading:'Needle',score:20,retrievalQuality:direct}];
+  }},
+  shelfAssembly:{preResolveShelfTranslations:async()=>{}},expansionReadyCallbacks:[],
+ });
+ ext.deferredRoundBoundaryYield=async()=>{};
+ ext.resolveDomainScope=async()=>({scopeTransPaths:new Set(['allowed.translations.md','outside.translations.md'])});
+ const ctx={concepts:[concept],opts:{},scoreTokens:[],qs:{se:{},translationPaths:()=>new Set(['allowed.translations.md'])}};
+ assert.equal(await ext.runDeferredDomainRound(ctx,{cursor}),1);
+ assert.deepEqual(searched,[['allowed.translations.md']]);
+ assert.equal(cursor.shelf.length,1);
+ assert.equal(cursor.shelf[cursor.currentIndex],current);
+ assert.equal(current.retrievalQuality.status,'direct');
+ assert.equal(current.needsSourceCheck,undefined);
+ assert.equal(current.selected,true);
+ assert.equal(current.currentPage,4);
+});
+
 test('cancelling a background search prevents subsequent waves from updating the shelf', async () => {
  const ext = new LibraryExtendedPass({ shelfAssembly: { preResolveShelfTranslations: async () => {} }, expansionReadyCallbacks: [] });
  const cursor = { cursorId: 'c', shelf: [], currentIndex: -1 }, bundle = { cursor }, execution = new SearchExecution();

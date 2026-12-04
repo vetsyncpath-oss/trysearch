@@ -288,3 +288,21 @@ test('real comparison orchestrator isolates parent continuation state for both p
  assert.equal(seen.length,2);assert.ok(seen.every(s=>s.parentBodyFullPass&&s.parentBodyContinuation===undefined&&!s.deferredPassScheduled));
  assert.equal(qs.parentBodyContinuation,undefined);
 });
+
+test('specific parent routes yield a first result before the generic tail', async () => {
+ const books = {specific: {length: 1, texts: {1: 'задержка мочи'}}};
+ for (let i = 0; i < 150; i++) books['generic'+i] = {length: 1};
+ const f = fixture(books, {se: {deferredExtendedPass: true}});
+ const input = Object.keys(books).reverse().map(name => ({
+  ...candidate(name), parentRoutePriority: name === 'specific' ? 2 : 0,
+ }));
+ const first = await f.ext.verifyParentBodies(input, [main], f.qs, {backgroundParentPass: true});
+ assert.deepEqual(first?.map(c => c.filePath), ['specific']);
+ assert.equal(f.reads[0].path, 'specific.pdf.md');
+ assert.ok(f.reads.length <= 12 && f.qs.parentBodyContinuation.hasPending());
+ const continuation = f.qs.parentBodyContinuation;
+ for (let batch = 0; continuation.hasPending() && batch < 20; batch++) await continuation.resume({maxTurns: 12});
+ assert.equal(continuation.hasPending(), false);
+ assert.equal(f.reads.length, 97);
+ assert.deepEqual(continuation.getIncomplete(), {reason:'parent-incomplete', total:151, remaining:54});
+});

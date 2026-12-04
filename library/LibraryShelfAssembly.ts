@@ -31,7 +31,7 @@ import type { LibraryHit, LibraryBundle, ShelfEntry, LibraryGatherOptions, Candi
 import type { Concept } from '../concepts/ConceptBuilder';
 import { candidateOrderComparator, extractSpeciesMentioned } from './LibraryScoring';
 
-import { resolveChapterRelevantPages as resolveChapterRelevantPagesHelper, chapterPageRange as chapterPageRangeHelper, checkNextChapterStart as checkNextChapterStartHelper } from './LibraryPdfResolution';
+import { resolveChapterRelevantPages as resolveChapterRelevantPagesHelper, chapterPageRange as chapterPageRangeHelper, checkNextChapterStart as checkNextChapterStartHelper, type StrictChapterRangeOptions } from './LibraryPdfResolution';
 import type { QueryState } from './LibraryQueryState';
 import type { LibraryRetriever } from './LibraryRetriever';
 
@@ -112,8 +112,10 @@ export class LibraryShelfAssembly {
                 if (link) {
                     const chap = await this.resolveChapterRelevantPages(c.filePath, link, scoreTokens, contentCache);
                     if (chap) {
+                        const page = chap.pickedPages[0] ?? link.page;
                         hit = { noteName: c.noteName, filePath: c.filePath, heading: c.heading,
-                            text: chap.text, source: 'pdf', pdfName: link.linktext, pdfPage: chap.pickedPages[0], rawCite: link.raw };
+                            text: chap.text, source: 'pdf', pdfName: link.linktext, pdfPage: page,
+                            rawCite: this.host.makeCiteWithAlias(link.linktext, page) };
                     } else {
                         const pageText = await this.host.resolvePdfPage(c.filePath, link.linktext, link.page);
                         if (pageText) {
@@ -243,9 +245,10 @@ export class LibraryShelfAssembly {
         outlinePath: string, link: { linktext: string; page: number },
         cache: Map<string, string>,
         headingText?: string,
-    ): Promise<ChapterRange | null> {
+        strict?: StrictChapterRangeOptions,
+    ): Promise<(ChapterRange & { current?: () => boolean }) | null> {
         return chapterPageRangeHelper(
-            this.host.app, outlinePath, link, cache, headingText, this.host.MAX_CHAPTER_SPAN,
+            this.host.app, outlinePath, link, cache, headingText, this.host.MAX_CHAPTER_SPAN, strict,
         );
     }
 

@@ -31,7 +31,7 @@
 // ============================================================================
 
 import { detectIntentConcepts } from '../concepts/IntentResolver';
-import { foldYo } from '../TextUtils';
+import { foldYo, searchAliasCount } from '../TextUtils';
 import { conceptFrequency, type CorpusStatistics } from './SearchStatistics';
 import type { Concept } from '../concepts/ConceptBuilder';
 
@@ -58,7 +58,7 @@ export interface PlannedConcept {
     r: number;
     /** Терм вне индекса: df неизвестен. */
     unindexed: boolean;
-    /** Soft-концепт: class ∈ {subsubject, intent} ∧ r > 0,5. */
+    /** A ranking signal that is not separate evidence required by the query. */
     soft: boolean;
 }
 
@@ -93,14 +93,33 @@ export function isSearchableConceptTerm(concept: { abbreviations?: readonly stri
 export function searchConceptId(concept: Concept): string {
     return JSON.stringify([
         foldYo(concept.source.toLowerCase()), concept.class, concept.isMain === true,
+        concept.isImplicit === true, concept.isPhraseFragment === true,
         [...(concept.abbreviations ?? [])].sort(),
         [...new Set(concept.terms.map(t => foldYo(t.toLowerCase().trim())))].sort(),
+        [...new Set((concept.synonyms ?? []).map(t => foldYo(t.toLowerCase().trim())))].sort(),
     ]);
 }
 
 export function planMatchesConcepts(plan: SearchPlan, concepts: readonly Concept[]): boolean {
     return plan.R.length === concepts.filter(c => c.terms.some(t => isSearchableConceptTerm(c, t))).length
         && plan.R.every(p => concepts[p.idx] && p.id === searchConceptId(concepts[p.idx]));
+}
+
+/** A named diagnosis may already express an anatomy phrase through its own dictionary entry. */
+function isDictionaryEmbeddedAnatomy(anatomy: Concept, concepts: readonly Concept[]): boolean {
+    if (anatomy.class !== 'anatomy' || anatomy.isMain === true) return false;
+    const phrases = [...new Set([anatomy.source, ...anatomy.terms, ...(anatomy.synonyms ?? [])])]
+        .filter(term => term.trim().split(/\s+/u).length > 1);
+    if (!phrases.length) return false;
+    return concepts.some(main => {
+        if (main.isMain !== true || main.class !== 'nosology') return false;
+        const declaresAnatomy = main.parents?.some(parent => phrases.some(phrase =>
+            foldYo(parent.trim().toLowerCase()) === foldYo(phrase.trim().toLowerCase())));
+        const dictionaryTerms = [...main.terms, ...(main.synonyms ?? [])]
+            .filter(term => term.toLowerCase().trim() !== main.source.toLowerCase().trim());
+        if (declaresAnatomy) dictionaryTerms.push(main.source);
+        return dictionaryTerms.some(diagnosis => phrases.some(phrase => searchAliasCount(diagnosis, phrase, [], 1) > 0));
+    });
 }
 
 function conceptR(concept: Concept, stats: CorpusStatistics | null): { r: number; unindexed: boolean } {
@@ -142,7 +161,11 @@ export function buildSearchPlan(
         const c = concepts[i];
         if (!c.terms.some(t => isSearchableConceptTerm(c, t))) continue;
         const { r, unindexed } = conceptR(c, dfCorpus);
-        const soft = (hasSubject && isIntent(c)) || (SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD);
+        // The enclosing phrase already requires these words together.
+        const soft = c.isPhraseFragment === true
+            || isDictionaryEmbeddedAnatomy(c, concepts)
+            || (hasSubject && isIntent(c))
+            || (SOFT_CLASSES.has(String(c.class)) && r > SOFT_R_THRESHOLD);
         R.push({ concept: c, id: searchConceptId(c), idx: i, r, unindexed, soft });
     }
 
@@ -151,7 +174,7 @@ export function buildSearchPlan(
 
     // coldStart (§10.2): N_corpus = 0 ∨ df неизвестен ∀c → драйвер по
     // class-приоритету (как сегодня); источник выбора — трейс вызывателя.
-    const anyIndexed = R.some(p => !p.unindexed);
+    const anyIndexed = R_hard.some(p => !p.unindexed);
     const coldStart = corpusPages <= 0 || !anyIndexed;
 
     // driver = argmin r; unindexed (r̂=0 без окрестности) допускается к
@@ -205,7 +228,7 @@ export function buildSearchPlan(
     // retrieved pool (and loses chapters whose translation contains that modifier).
     const topic = R.find(p => p.concept.isMain === true && !p.soft && p.concept.class !== 'species')
         ?? R.find(p => p.concept.class === 'procedure' && !p.soft);
-    const seed = topic ?? driver ?? anchorHint ?? R[0] ?? null;
+    const seed = topic ?? driver ?? anchorHint ?? R.find(p => !p.concept.isPhraseFragment) ?? null;
     const terms = new Set((seed ? [seed.concept.source, ...seed.concept.terms, ...(seed.concept.synonyms ?? [])]
         .filter(t => isSearchableConceptTerm(seed.concept, t)) : []).map(t => t.toLowerCase()));
 

@@ -248,6 +248,7 @@ export class ChatView extends ItemView {
      * только прекращает ожидание ответа. Caller должен дополнительно
      * проверять signal.aborted перед тем, как мутировать DOM/state.
      */
+    private readonly librarySearchChannel = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     private activeRequestController: AbortController | null = null;
 
     /**
@@ -747,6 +748,7 @@ export class ChatView extends ItemView {
     getIcon(): string { return 'bot'; }
 
     async onOpen(): Promise<void> {
+        if (this.librarySearchScope.signal.aborted) this.librarySearchScope = new AbortController();
         const container = this.containerEl.children[1];
         container.empty();
         container.addClass('ai-chat-view');
@@ -921,6 +923,7 @@ export class ChatView extends ItemView {
     }
 
     onClose(): Promise<void> {
+        this.cancelLibrarySearch(false);
         // ── PERSIST: Save chat state before closing ──
         this.persistChatState();
         this.modelDropdown?.close();
@@ -968,22 +971,6 @@ export class ChatView extends ItemView {
             } catch (e) {
                 console.warn('[ChatView] disk-persist flush on close failed:', e);
             }
-        }
-
-        // [A6 FIX] Clear chapter map re-check timer to prevent leak after close.
-        // [SPRINT-4.3] Also unsubscribe from chapterMapReady event.
-        if (this.chapterMapReCheckTimer !== null) {
-            window.clearTimeout(this.chapterMapReCheckTimer);
-            this.chapterMapReCheckTimer = null;
-        }
-        if (this.chapterMapReadyUnsubscribe) {
-            this.chapterMapReadyUnsubscribe();
-            this.chapterMapReadyUnsubscribe = null;
-        }
-        // [HOTFIX-11] Clear expansion-ready subscription (same lifecycle point).
-        if (this.expansionReadyUnsubscribe) {
-            this.expansionReadyUnsubscribe();
-            this.expansionReadyUnsubscribe = null;
         }
 
         // [SPRINT-3] Clear slash-command debounce + autoresize rAF timers.
@@ -1355,6 +1342,7 @@ export class ChatView extends ItemView {
         // for autoresize to avoid layout thrashing (write height='auto' + read
         // scrollHeight in same tick forces sync reflow on every keystroke).
         this.inputTextArea.addEventListener('input', () => {
+            this.lastChatInputAt = Date.now();
             // Autoresize via requestAnimationFrame — batches layout reads/writes
             // across multiple keystrokes into one frame, avoiding forced reflow.
             if (this.autoResizeRaf !== null) cancelAnimationFrame(this.autoResizeRaf);
@@ -1602,7 +1590,7 @@ export class ChatView extends ItemView {
     //  {{quiz}} VARIABLE RESOLUTION
     // =========================================================================
 
-    private async resolveVariablesLocally(text: string): Promise<string> {
+    private async resolveVariablesLocally(text: string, owner: string, signal: AbortSignal): Promise<string> {
         // [REFACTOR] Variable resolution delegated to resolveChatVariables
         // (./ChatVariableResolver). Pure function — takes context object.
         return resolveChatVariables(text, {
@@ -1611,7 +1599,16 @@ export class ChatView extends ItemView {
             getLastRawQuestion: () => this.lastRawQuestion,
             getForceLibThisSend: () => this._forceLibThisSend === true,
             getLibrarySession: () => this.librarySession,
-            resolveLibraryVariable: (q, f, opts) => this.plugin.resolveLibraryVariable(q, f, opts),
+            resolveLibraryVariable: async (q, f, opts) => {
+                if (signal.aborted) throw new Error('Search cancelled');
+                this.librarySearchOwner = owner;
+                const result = await this.plugin.resolveLibraryVariable(q, f, {
+                    ...opts, signal, cancellationKey: this.librarySearchChannel,
+                    isInteractionActive: () => this.isLibraryInteractionActive(),
+                });
+                if (signal.aborted) throw new Error('Search cancelled');
+                return result;
+            },
             setQuizTriggered: (v) => { this.quizTriggered = v; },
             setForceLibThisSend: (v) => { this._forceLibThisSend = v; },
             setLibrarySession: (s) => { this.librarySession = s; },
@@ -2661,6 +2658,10 @@ export class ChatView extends ItemView {
      * Кнопка "новая тема" — явный force fresh search.
      */
     private forceNewTopic(): void {
+        if (this.isProcessing) {
+            new Notice('Дождитесь завершения текущей операции');
+            return;
+        }
         if (this.libraryCursor) {
             const prevBook = this.libraryCursor.bookName ?? '?';
             const prevPage = this.libraryCursor.currentPage ?? '?';
@@ -2670,22 +2671,13 @@ export class ChatView extends ItemView {
             this._previousMainForTransfer = (transferEnabled && oldMainConcept && oldMainConcept.length > 0)
                 ? oldMainConcept.map(c => ({ ...c }))
                 : null;
+            this.cancelLibrarySearch();
             // Reset cursor + session + footer
             this.libraryCursor = null;
             this.librarySession = resetSession();
             this.lastLibraryFooter = null;
             this.lastRoutedSources = [];
-            // [CHAT-P0-2 FIX] Clear chapterMapReady subscription — prevents stale
-            // callback from updating footer with old cursor's chapterMap.
-            if (this.chapterMapReadyUnsubscribe) {
-                this.chapterMapReadyUnsubscribe();
-                this.chapterMapReadyUnsubscribe = null;
-            }
-            // [HOTFIX-11] Clear expansion-ready subscription (same lifecycle point).
-            if (this.expansionReadyUnsubscribe) {
-                this.expansionReadyUnsubscribe();
-                this.expansionReadyUnsubscribe = null;
-            }
+
             new Notice(`Новая тема. Контекст «${prevBook}» стр. ${prevPage} сброшен.`, 4000);
         } else {
             new Notice('Нет активного контекста для сброса');
@@ -3494,22 +3486,13 @@ export class ChatView extends ItemView {
             new Notice('Дождитесь завершения текущей операции');
             return;
         }
+        this.cancelLibrarySearch();
         // [PR-23] Clear all cursor state — mainConcept, additionalConcepts, secondaryWords
         this.libraryCursor = null;
         this.lastLibraryFooter = null;
         this.librarySession = resetSession();
         this.lastRoutedSources = [];
-        // [CHAT-P0-2 FIX] Clear chapterMapReady subscription — prevents stale
-        // callback from updating footer with old cursor's chapterMap.
-        if (this.chapterMapReadyUnsubscribe) {
-            this.chapterMapReadyUnsubscribe();
-            this.chapterMapReadyUnsubscribe = null;
-        }
-        // [HOTFIX-11] Clear expansion-ready subscription (same lifecycle point).
-        if (this.expansionReadyUnsubscribe) {
-            this.expansionReadyUnsubscribe();
-            this.expansionReadyUnsubscribe = null;
-        }
+
         new Notice('Контекст сброшен. Следующий запрос — свежий поиск по библиотеке.', 3000);
         // Focus input for user to type new query
         this.inputTextArea?.focus();
@@ -3842,6 +3825,8 @@ export class ChatView extends ItemView {
     private async prepareSendInput(
         text: string,
         isRetry: boolean,
+        owner: string,
+        signal: AbortSignal,
     ): Promise<{ rawQuestion: string; finalUserText: string } | null> {
         const rawQuestion = text;
         let finalUserText = text;
@@ -3852,7 +3837,7 @@ export class ChatView extends ItemView {
                 finalUserText = `${promptTemplate}${instructions}`;
             }
         }
-        finalUserText = await this.resolveVariablesLocally(finalUserText);
+        finalUserText = await this.resolveVariablesLocally(finalUserText, owner, signal);
         return { rawQuestion, finalUserText };
     }
 
@@ -4533,19 +4518,18 @@ export class ChatView extends ItemView {
             // стартовал на оригинале, копия никогда не получала событие →
             // вечный спиннер «Загружаю карту главы…» (Ф5-В аудита).
             if (!isSameCursorTarget(readyCursor, cursorSnapshot)) return;
+            const msg = this.messages.find(m => m.id === botMsgId);
+            if (!msg || !this.libraryCursor || !isSameCursorTarget(this.libraryCursor, cursorSnapshot)) return;
             // Карта построена на (возможно) другом объекте той же сессии —
             // переносим результат в снапшот, на который подписан футер.
             cursorSnapshot.chapterMap = readyCursor.chapterMap;
             // chapterMap is now set (even if empty []) — update footer.
             this.lastLibraryFooter = buildFooterFromCursor(cursorSnapshot);
-            const msg = this.messages.find(m => m.id === botMsgId);
-            if (msg) {
-                msg.libraryFooter = this.lastLibraryFooter;
-                if (msg.libraryContext?.cursor) {
-                    msg.libraryContext.cursor.chapterMap = cursorSnapshot.chapterMap;
-                }
-                this.refreshChapterMapForMessage(botMsgId);
+            msg.libraryFooter = this.lastLibraryFooter;
+            if (msg.libraryContext?.cursor) {
+                msg.libraryContext.cursor.chapterMap = cursorSnapshot.chapterMap;
             }
+            this.refreshChapterMapForMessage(botMsgId);
             // Unsubscribe + clear safety timeout.
             if (this.chapterMapReadyUnsubscribe) {
                 this.chapterMapReadyUnsubscribe();
@@ -4568,17 +4552,16 @@ export class ChatView extends ItemView {
                 this.chapterMapReadyUnsubscribe = null;
             }
             // Check if cursor is still active and chapterMap still undefined.
-            if (this.libraryCursor === cursorSnapshot && cursorSnapshot.chapterMap === undefined) {
+            const msg = this.messages.find(m => m.id === botMsgId);
+            if (msg && this.libraryCursor && isSameCursorTarget(this.libraryCursor, cursorSnapshot)
+                && cursorSnapshot.chapterMap === undefined) {
                 cursorSnapshot.chapterMap = [];
-                const msg = this.messages.find(m => m.id === botMsgId);
-                if (msg?.libraryContext?.cursor) {
+                if (msg.libraryContext?.cursor) {
                     msg.libraryContext.cursor.chapterMap = [];
                 }
                 this.lastLibraryFooter = buildFooterFromCursor(cursorSnapshot);
-                if (msg) {
-                    msg.libraryFooter = this.lastLibraryFooter;
-                    this.refreshChapterMapForMessage(botMsgId);
-                }
+                msg.libraryFooter = this.lastLibraryFooter;
+                this.refreshChapterMapForMessage(botMsgId);
             }
         }, ChatView.CHAPTER_MAP_READY_TIMEOUT_MS);
     }
@@ -4597,6 +4580,30 @@ export class ChatView extends ItemView {
     //  ДО подписки (окно assemble→updateSessionFromAssembled).
     // ══════════════════════════════════════════════════════════════════════
     private expansionReadyUnsubscribe: (() => void) | null = null;
+    private librarySearchOwner: string | null = null;
+    private librarySearchScope = new AbortController();
+    private lastChatInputAt = 0;
+
+    private isLibraryInteractionActive(): boolean {
+        return Date.now() - this.lastChatInputAt < 120 || this.libraryUI?.isShelfInteracting() === true;
+    }
+
+    private cancelLibrarySearch(reopen = true): void {
+        this.librarySearchScope.abort();
+        if (reopen) this.librarySearchScope = new AbortController();
+        this.plugin.libraryRetriever?.cancelSearch(this.librarySearchChannel);
+        this.librarySearchOwner = null;
+        if (!this.isProcessing || !reopen) this.activeBotMsgId = null;
+        this.chapterMapReadyUnsubscribe?.();
+        this.chapterMapReadyUnsubscribe = null;
+        this.expansionReadyUnsubscribe?.();
+        this.expansionReadyUnsubscribe = null;
+        if (this.chapterMapReCheckTimer !== null) {
+            window.clearTimeout(this.chapterMapReCheckTimer);
+            this.chapterMapReCheckTimer = null;
+        }
+        this.libraryUI?.closeShelfDropdown();
+    }
 
     private subscribeExpansionReady(cursorSnapshot: LibraryCursor, botMsgId: string): void {
         // Clean up any previous subscription (from a prior send).
@@ -4617,8 +4624,8 @@ export class ChatView extends ItemView {
         // count can mean an existing row gained stronger evidence.
         const replay = lr.getLastExpansionFor?.(cursorSnapshot.cursorId);
         if (replay) {
-            if (replay.shelf) syncExpandedShelf(cursorSnapshot, { ...cursorSnapshot, shelf: replay.shelf });
-            this.applyExpansionToCursor(cursorSnapshot, cursorSnapshot, botMsgId, replay.addedCount);
+            const readyCursor = replay.shelf ? { ...cursorSnapshot, shelf: replay.shelf } : cursorSnapshot;
+            this.applyExpansionToCursor(readyCursor, cursorSnapshot, botMsgId, replay.addedCount);
         }
     }
 
@@ -4629,19 +4636,13 @@ export class ChatView extends ItemView {
         botMsgId: string,
         addedCount: number,
     ): void {
-        // Полка мутирована in-place в readyCursor.shelf; снапшот может быть
-        // копией ({...cursor} в «вся глава с вопросом») — переносим ссылку на
-        // актуальный массив, чтобы footer/msg видели подгруженные записи.
-        syncExpandedShelf(cursorSnapshot, readyCursor);
         const msg = this.messages.find(m => m.id === botMsgId);
+        if (!msg || !this.libraryCursor || !isSameCursorTarget(this.libraryCursor, cursorSnapshot)) return;
+        syncExpandedShelf(cursorSnapshot, readyCursor);
         this.lastLibraryFooter = buildFooterFromCursor(cursorSnapshot);
-        if (msg) {
-            if (this.lastLibraryFooter) {
-                msg.libraryFooter = this.lastLibraryFooter;
-            }
-            if (msg.libraryContext?.cursor && msg.libraryContext.cursor !== cursorSnapshot) {
-                syncExpandedShelf(msg.libraryContext.cursor, readyCursor);
-            }
+        if (this.lastLibraryFooter) msg.libraryFooter = this.lastLibraryFooter;
+        if (msg.libraryContext?.cursor && msg.libraryContext.cursor !== cursorSnapshot) {
+            syncExpandedShelf(msg.libraryContext.cursor, readyCursor);
         }
         // Инкрементальное обновление полки в футере (открытый dropdown +
         // бейдж «+N»); сообщения без отрендеренного футера — просто модель.
@@ -4874,13 +4875,9 @@ export class ChatView extends ItemView {
             sources: this.lastRoutedSources,
             parts: this.libraryContextParts,
         };
-        // [CRIT-3 FIX / ВОЛНА 0] Флаг «push в apiHistory выполнен» — объявлен
-        // ДО try-блока (как botMsgId выше), чтобы catch видел его независимо
-        // от того, в каком месте try произошёл throw. Раньше catch делал
-        // безусловный pop(): исключение ДО push (подготовка send-пайплайна)
-        // удаляло последнее сообщение ПРЕДЫДУЩЕГО хода — история молча теряла
-        // реплику. С флагом pop откатывает только собственный push.
-        let historyPushed = false;
+        // Track the exact history entry so a late failure leaves newer turns intact.
+        let pushedUserMessage: AIChatMessage | undefined;
+        const sendScope = this.librarySearchScope.signal;
         try {
         // [STREAMLINE-2.17] Prepare user text (command template + variable resolution)
         // [TAIL-CV-1 FIX] lastRawQuestion должен быть установлен ДО prepareSendInput,
@@ -4895,8 +4892,9 @@ export class ChatView extends ItemView {
         if (!overrideSysMsg) {
             this.lastUserQuery = text;
         }
-        const prepared = await this.prepareSendInput(text, isRetry);
-        if (!prepared) { return; }
+        const pendingBotMsgId = this.nextMsgId('assistant');
+        const prepared = await this.prepareSendInput(text, isRetry, pendingBotMsgId, sendScope);
+        if (!prepared || sendScope.aborted || !this.isProcessing) return;
         const { rawQuestion, finalUserText } = prepared;
         // Обновляем очищенным rawQuestion (после command template processing).
         this.lastRawQuestion = rawQuestion;
@@ -4924,7 +4922,7 @@ export class ChatView extends ItemView {
             this.updateInputPlaceholder();
         }
 
-        botMsgId = this.nextMsgId('assistant');
+        botMsgId = pendingBotMsgId;
         // [v1.2.2] Two-phase loading text: "Ищу информацию..." during library/RAG
         // search phase, "Генерирую ответ..." during LLM generation phase.
         // Lets user distinguish retrieval from generation.
@@ -4947,7 +4945,10 @@ export class ChatView extends ItemView {
 
             let messagesToSend: AIChatMessage[] = [];
             if (this.isHistoryEnabled) {
-                if (!isRetry) { this.apiHistory.push(userMsg); historyPushed = true; } // [CRIT-3 FIX] push под флагом
+                if (!isRetry) {
+                    this.apiHistory.push(userMsg);
+                    pushedUserMessage = userMsg;
+                }
                 messagesToSend = [...this.apiHistory];
             } else {
                 messagesToSend = [this.apiHistory[0] ?? this.buildStableSystemMessage(), userMsg];
@@ -5001,7 +5002,13 @@ export class ChatView extends ItemView {
                 }
             }
 
+            if (sendScope.aborted || !this.isProcessing || this.activeBotMsgId !== botMsgId) {
+                throw new Error('Search cancelled');
+            }
             await this.buildSystemMessageForSend(rawQuestion, overrideSys, messagesToSend);
+            if (sendScope.aborted || !this.isProcessing || this.activeBotMsgId !== botMsgId) {
+                throw new Error('Search cancelled');
+            }
 
             // [HOTFIX-11 / Ф3] Подписка на фоновую подгрузку расширенного пасса:
             // The background task may be scheduled but not yet running, so
@@ -5120,7 +5127,7 @@ export class ChatView extends ItemView {
                         // Прерывается только генерация ответа — сам поиск уже
                         // отработал, но его результат принадлежит ОТМЕНЁННОМУ
                         // обмену (apiHistory уже pop'нут выше по catch-ветке).
-                        if (!overrideSysMsg) {
+                        if (!sendScope.aborted && this.activeBotMsgId === botMsgId && !overrideSysMsg) {
                             this.rollbackLibraryStateAfterAbort(libStateBeforeRequest);
                         }
                     } else {
@@ -5160,39 +5167,35 @@ export class ChatView extends ItemView {
                 console.error('[sendMessage] failed to update bot message with error text:', innerErr);
             }
             if (!isCancelled) new Notice("AI Error: " + msg);
-            // [CRIT-3 FIX / ВОЛНА 0] pop только если push этого хода выполнен
-            // (раньше — безусловно: throw до push удалял чужую реплику).
-            if (historyPushed) {
-                try { this.apiHistory.pop(); } catch { /* ignore — best effort */ }
+            if (pushedUserMessage) {
+                const failedIndex = this.apiHistory.indexOf(pushedUserMessage);
+                if (failedIndex !== -1) this.apiHistory.splice(failedIndex, 1);
             }
         } finally {
-            this.setLoadingState(false);
-            this.updateContextIndicator();
-            this.quizTriggered = false;
-            // [CHAT-P0-1 FIX] Clear activeRequestController — request completed or aborted.
-            this.activeRequestController = null;
-            // [BUG-27 FIX] Clear activeBotMsgId ONLY if it still belongs to
-            // this sendMessage call. In the Stop+new-send race, msg1's finally
-            // block may run AFTER msg2 has already set activeBotMsgId='msg2'.
-            // Clearing it unconditionally would break msg2's stale-response guard.
-            if (botMsgId && this.activeBotMsgId === botMsgId) {
+            // A stopped send can finish after another send or a chat reset.
+            if (!sendScope.aborted && (botMsgId == null || this.activeBotMsgId === botMsgId)) {
+                this.setLoadingState(false);
+                this.updateContextIndicator();
+                this.quizTriggered = false;
+                // [CHAT-P0-1 FIX] Clear activeRequestController — request completed or aborted.
+                this.activeRequestController = null;
                 this.activeBotMsgId = null;
+                // [PR-22 / Q32] Anti-leak: clear _pillClickPending. Normal path
+                // (buildSystemMessageForSend) already captures-and-resets, but
+                // finally-block is safety net for early returns / exceptions
+                // after the flag was set but before buildSystemMessageForSend ran.
+                this._pillClickPending = null;
+                // [Phase 4.5b / R8 FIX] Also clear _pillClickPage.
+                this._pillClickPage = null;
+                // [v1.2.1] Anti-leak: clear pending whole chapter query flag.
+                this._pendingWholeChapterQuery = null;
+                // Normal path (buildSystemMessage Path 3 apply at line ~4142) already
+                // resets, but finally-block is safety net for early returns / exceptions
+                // after the buffer was captured (line ~3143) but before Path 3 apply ran.
+                // Without this, stale previous-mains leak to the next send →
+                // additionalConcepts polluted → coverage scoring distorted.
+                this._previousMainForTransfer = null;
             }
-            // [PR-22 / Q32] Anti-leak: clear _pillClickPending. Normal path
-            // (buildSystemMessageForSend) already captures-and-resets, but
-            // finally-block is safety net for early returns / exceptions
-            // after the flag was set but before buildSystemMessageForSend ran.
-            this._pillClickPending = null;
-            // [Phase 4.5b / R8 FIX] Also clear _pillClickPage.
-            this._pillClickPage = null;
-            // [v1.2.1] Anti-leak: clear pending whole chapter query flag.
-            this._pendingWholeChapterQuery = null;
-            // Normal path (buildSystemMessage Path 3 apply at line ~4142) already
-            // resets, but finally-block is safety net for early returns / exceptions
-            // after the buffer was captured (line ~3143) but before Path 3 apply ran.
-            // Without this, stale previous-mains leak to the next send →
-            // additionalConcepts polluted → coverage scoring distorted.
-            this._previousMainForTransfer = null;
             endGroup();
         }
     }
@@ -5330,7 +5333,12 @@ export class ChatView extends ItemView {
         // обрабатывается в sendMessage до вызова assemble.
         const intent = resolveIntent(questionForRetrieve, this.makeIntentCtx());
 
+        const owner = this.activeBotMsgId;
         const state: AssemblerState = {
+            onLibrarySearchStart: () => { this.librarySearchOwner = owner; },
+            librarySearchScope: this.librarySearchScope.signal,
+            isLibraryInteractionActive: () => this.isLibraryInteractionActive(),
+            libraryCancellationKey: this.librarySearchChannel,
             rawQuestion: questionForRetrieve,
             activeFile: this.lastActiveFile,
             activeView: this.lastActiveFileView,
@@ -5377,6 +5385,9 @@ export class ChatView extends ItemView {
             forceBodySearch: this._forceBodySearchThisSend === true,
         };
         const assembled = await this.contextAssembler.assemble(state);
+        if (state.librarySearchScope?.aborted) {
+            return { role: 'system', content: '' };
+        }
 
         // [P0-FIX-20] Notice при переходе на body search или Obsidian search.
         // Раньше Notice показывался только для {{library}} placeholder path
@@ -6083,6 +6094,9 @@ export class ChatView extends ItemView {
     /** Removes this.messages[index..end] and their DOM nodes.
      *  [chat-fix] Восстанавливает library state из последнего оставшегося сообщения. */
     private removeMessagesFrom(index: number): void {
+        if (this.messages.some((message, i) => i >= index && message.id === this.librarySearchOwner)) {
+            this.cancelLibrarySearch();
+        }
         for (let i = this.messages.length - 1; i >= index; i--) {
             const node = this.messagesContainer.querySelector(`[data-id="${this.messages[i].id}"]`);
             if (node) node.remove();
@@ -6294,6 +6308,8 @@ export class ChatView extends ItemView {
             if (!confirmed) return;
         }
 
+        if (this.librarySearchScope.signal.aborted || this.isProcessing || this.topicsGenerating) return;
+        this.cancelLibrarySearch();
         // [P0-FIX-5] Полный сброс library state.
         // resetSession() сбрасывает cursor + footer + sources, но НЕ трогает
         // поля, живущие вне librarySession (libraryContextParts,
@@ -6318,17 +6334,6 @@ export class ChatView extends ItemView {
         this._pillClickPending = null;
         // [Phase 4.5b / R8 FIX] Also clear _pillClickPage.
         this._pillClickPage = null;
-        // [CHAT-P0-2 FIX] Clear chapterMapReady subscription — prevents stale
-        // callback from updating footer with old cursor's chapterMap.
-        if (this.chapterMapReadyUnsubscribe) {
-            this.chapterMapReadyUnsubscribe();
-            this.chapterMapReadyUnsubscribe = null;
-        }
-        // [HOTFIX-11] Clear expansion-ready subscription (same lifecycle point).
-        if (this.expansionReadyUnsubscribe) {
-            this.expansionReadyUnsubscribe();
-            this.expansionReadyUnsubscribe = null;
-        }
 
         this.messages = [];
         this.apiHistory = [];

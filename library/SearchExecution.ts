@@ -1,3 +1,5 @@
+import type { SearchDiagnosticRun } from './SearchDiagnostics';
+
 /** Cancellation is a distinct outcome, never a search miss. */
 export class SearchCancelledError extends Error {
     readonly code = 'SEARCH_CANCELLED';
@@ -35,10 +37,13 @@ export function waitForSearch<T>(promise: Promise<T>, signal?: AbortSignal): Pro
 
 const now = () => typeof performance !== 'undefined' ? performance.now() : Date.now();
 let nextRequestId = 0;
+const INTERACTIVE_SLICE_MS = 4;
+const INTERACTIVE_YIELD_MS = 8;
 
 /** A per-request budget shared by original, parent and deferred rounds. */
 export class SearchExecution {
     readonly requestId = ++nextRequestId;
+    diagnostics?: SearchDiagnosticRun;
     private controller = new AbortController();
     readonly signal = this.controller.signal;
     private sliceStart = now();
@@ -48,8 +53,12 @@ export class SearchExecution {
     private waits = 0;
     private startedAt = now();
     private unlink?: () => void;
+    private nextInteractionCheckAt = 0;
+    private interactionWaitMs = 0;
+    private pendingYield?: Promise<void>;
 
-    constructor(external?: AbortSignal, private sliceBudgetMs = 8) {
+    constructor(external?: AbortSignal, private sliceBudgetMs = 8,
+        private isInteractionActive?: () => boolean) {
         if (external) {
             const abort = () => this.cancel();
             external.addEventListener('abort', abort, { once: true });
@@ -59,7 +68,21 @@ export class SearchExecution {
     }
     check(): void { if (this.signal.aborted) throw new SearchCancelledError(this.requestId); }
     cancel(): void { this.controller.abort(); this.unlink?.(); this.unlink = undefined; }
-    needsYield(): boolean { this.check(); return this.sliceWorkMs + now() - this.sliceStart >= this.sliceBudgetMs; }
+    forkBackground(isInteractionActive: () => boolean): SearchExecution {
+        const background = new SearchExecution(this.signal, 8, isInteractionActive);
+        background.diagnostics = this.diagnostics;
+        return background;
+    }
+    getInteractionWaitMs(): number { return this.interactionWaitMs; }
+    needsYield(): boolean {
+        this.check();
+        const current = now();
+        const active = this.isInteractionActive?.() === true;
+        const budget = active ? Math.min(this.sliceBudgetMs, INTERACTIVE_SLICE_MS) : this.sliceBudgetMs;
+        return this.pendingYield !== undefined
+            || this.sliceWorkMs + current - this.sliceStart >= budget
+            || (active && current >= this.nextInteractionCheckAt);
+    }
     private observe(): void {
         const current = now();
         this.sliceWorkMs += current - this.sliceStart;
@@ -67,9 +90,30 @@ export class SearchExecution {
         this.sliceStart = current;
     }
     async yield(): Promise<void> {
-        this.check(); this.observe(); this.yielded++;
-        await waitForSearch(new Promise<void>(resolve => setTimeout(resolve, 0)), this.signal);
-        this.sliceWorkMs = 0; this.sliceStart = now(); this.check();
+        this.check();
+        // Parallel readers share one event-loop pause and one work budget.
+        this.pendingYield ??= this.pauseForEventLoop().finally(() => { this.pendingYield = undefined; });
+        await this.pendingYield;
+        this.check();
+    }
+    private async pauseForEventLoop(): Promise<void> {
+        this.observe();
+        this.yielded++;
+        const active = this.isInteractionActive?.() === true;
+        const start = now();
+        await this.waitForTimer(active ? INTERACTIVE_YIELD_MS : 0);
+        if (active) this.interactionWaitMs += now() - start;
+        this.nextInteractionCheckAt = active ? now() + INTERACTIVE_SLICE_MS : 0;
+        this.sliceWorkMs = 0;
+        this.sliceStart = now();
+    }
+    private async waitForTimer(delay: number): Promise<void> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await waitForSearch(new Promise<void>(resolve => { timer = setTimeout(resolve, delay); }), this.signal);
+        } finally {
+            if (timer !== undefined) clearTimeout(timer);
+        }
     }
     async run<T>(work: () => T | PromiseLike<T>): Promise<T> {
         this.check(); this.observe(); this.waits++;
@@ -86,6 +130,7 @@ export class SearchExecution {
     stats() {
         return { requestId: this.requestId, cancelled: this.signal.aborted,
             elapsedMs: now() - this.startedAt, waits: this.waits, yields: this.yielded,
+            interactionWaitMs: this.interactionWaitMs,
             maxObservedSliceMs: this.maxObservedSliceMs };
     }
 }
@@ -171,4 +216,33 @@ export async function mapSearchLimited<T, R>(values: readonly T[], concurrency: 
         }
     })));
     return out;
+}
+
+/** Cooperative work shared by consumers with independent cancellation. */
+export class SharedSearchWork<T> {
+    private readonly execution = new SearchExecution();
+    private readonly result: Promise<T>;
+    private consumers = 0;
+    private settled = false;
+
+    constructor(work: (execution: SearchExecution) => Promise<T>, onSettled: () => void) {
+        this.result = Promise.resolve().then(() => {
+            this.execution.check();
+            return work(this.execution);
+        }).finally(() => {
+            this.settled = true;
+            onSettled();
+        });
+    }
+
+    get cancelled(): boolean { return this.execution.signal.aborted; }
+
+    async join(signal?: AbortSignal): Promise<T> {
+        this.consumers++;
+        try {
+            return await waitForSearch(this.result, signal);
+        } finally {
+            if (--this.consumers === 0 && !this.settled) this.execution.cancel();
+        }
+    }
 }

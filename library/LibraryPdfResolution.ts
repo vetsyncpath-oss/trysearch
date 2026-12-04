@@ -43,11 +43,12 @@
 //    resolveChapterRelevantPages, checkNextChapterStart.
 // ============================================================================
 
-import { App, TFile } from 'obsidian';
+import { App, TFile, type CachedMetadata } from 'obsidian';
 import type NoteAIAssistantPlugin from '../main';
 import type { PdfTranslationHelper } from '../pdf/PdfTranslationHelper';
 import { DebugLogger } from '../DebugLogger';
-import { wbContains, wbCountStem, extractPdfWikilink } from '../TextUtils';
+import { wbContains, wbCountStem, extractPdfWikilink, stripPdfWikilinks } from '../TextUtils';
+import { getTranslationDocumentStore } from '../pdf/TranslationDocumentStore';
 import { clip } from './LibraryScoring';
 import type { ChapterRange, NextChapterCheckResult } from './LibraryRetrieverTypes';
 
@@ -875,6 +876,101 @@ export async function checkNextChapterStart(
 //  chapterPageRange
 // ============================================================================
 
+export interface StrictChapterRangeOptions {
+    strict: true;
+    pdfPath: string;
+}
+
+type ChapterOutlineItem = {
+    level: number;
+    heading: string;
+    page: number | null;
+    linktext: string | null;
+};
+
+type ChapterOutlineHeadings = NonNullable<CachedMetadata['headings']>;
+type ChapterOutlineSnapshot = {
+    headings: ChapterOutlineHeadings;
+    current: () => boolean;
+    pending: Promise<ChapterOutlineItem[]>;
+};
+
+const chapterOutlines = new WeakMap<App, Map<string, ChapterOutlineSnapshot>>();
+
+function parseChapterOutline(content: string, headings: ChapterOutlineHeadings): ChapterOutlineItem[] {
+    const lines = content.split(/\r?\n/);
+    return headings.map(({ level, heading, position }) => {
+        const start = position.start;
+        let link = extractPdfWikilink(content.slice(start.offset, position.end.offset));
+        const row = Number.isInteger(start.line)
+            ? start.line : content.slice(0, start.offset).split(/\r?\n/).length - 1;
+        // A standalone PDF link can follow the heading before the first body line.
+        for (let i = row + 1; !link && i < Math.min(row + 4, lines.length); i++) {
+            if (/^#{1,6}\s/.test(lines[i])) break;
+            if (!lines[i].trim()) continue;
+            link = extractPdfWikilink(lines[i]);
+            break;
+        }
+        return { level, heading, page: link?.page ?? null, linktext: link?.linktext ?? null };
+    });
+}
+
+function getChapterOutline(app: App, file: TFile, path: string, headings: ChapterOutlineHeadings): ChapterOutlineSnapshot {
+    let snapshots = chapterOutlines.get(app);
+    if (!snapshots) chapterOutlines.set(app, snapshots = new Map());
+    const cached = snapshots.get(path);
+    if (cached?.headings === headings && cached.current()) {
+        snapshots.delete(path);
+        snapshots.set(path, cached);
+        return cached;
+    }
+
+    const fileCurrent = getTranslationDocumentStore(app).captureVersion(file);
+    const current = () => fileCurrent() && app.metadataCache.getFileCache(file)?.headings === headings;
+    const pending = Promise.resolve().then(async () => parseChapterOutline(await app.vault.cachedRead(file), headings));
+    const snapshot = { headings, current, pending };
+    snapshots.delete(path);
+    snapshots.set(path, snapshot);
+    if (snapshots.size > 32) snapshots.delete(snapshots.keys().next().value!);
+    void pending.catch(() => {
+        if (snapshots!.get(path) === snapshot) snapshots!.delete(path);
+    });
+    return snapshot;
+}
+
+async function strictChapterPageRange(
+    app: App, file: TFile, headings: ChapterOutlineHeadings, page: number,
+    headingText: string | undefined, maxChapterSpan: number, pdfPath: string,
+): Promise<(ChapterRange & { current?: () => boolean }) | null> {
+    if (!headingText || !pdfPath) return null;
+    const outlinePath = file.path;
+    const snapshot = getChapterOutline(app, file, outlinePath, headings);
+    const items = await snapshot.pending;
+    if (!snapshot.current()) return null;
+
+    const title = (s: string) => stripPdfWikilinks(s).replace(/\s+/gu, ' ').trim().toLowerCase();
+    const expected = title(headingText);
+    if (!expected) return null;
+    const targetsPdf = (linktext: string | null): boolean => {
+        if (!linktext) return false;
+        const path = linktext.replace(/\\/g, '/').replace(/^\.\//, '');
+        if (path === pdfPath) return true;
+        const linked = app.metadataCache.getFirstLinkpathDest(path, outlinePath);
+        return linked instanceof TFile && linked.path === pdfPath;
+    };
+    const anchors = items.filter(item => item.page === page && title(item.heading) === expected && targetsPdf(item.linktext));
+    if (anchors.length !== 1) return null;
+
+    const anchor = anchors[0];
+    const boundary = items.slice(items.indexOf(anchor) + 1).find(item => item.level <= anchor.level && item.page != null);
+    if (!boundary || boundary.page! <= page || boundary.page! - page > maxChapterSpan
+        || !targetsPdf(boundary.linktext)) {
+        return { from: page, toInclusive: page, fallback: true, current: snapshot.current };
+    }
+    return { from: page, toInclusive: boundary.page!, current: snapshot.current,
+        nextHeading: { heading: boundary.heading, page: boundary.page!, level: boundary.level } };
+}
+
 /**
  * Найти границы главы в outline-файле для данного PDF link.
  *
@@ -904,11 +1000,14 @@ export async function chapterPageRange(
     cache: Map<string, string>,
     headingText?: string,
     maxChapterSpan: number = 30,
-): Promise<ChapterRange | null> {
+    strict?: StrictChapterRangeOptions,
+): Promise<(ChapterRange & { current?: () => boolean }) | null> {
     const file = app.vault.getAbstractFileByPath(outlinePath);
     if (!(file instanceof TFile)) return null;
     const headings = app.metadataCache.getFileCache(file)?.headings;
     if (!headings || headings.length === 0) return null;
+
+    if (strict) return strictChapterPageRange(app, file, headings, link.page, headingText, maxChapterSpan, strict.pdfPath);
 
     let content = cache.get(outlinePath);
     if (content === undefined) {
@@ -916,36 +1015,10 @@ export async function chapterPageRange(
         cache.set(outlinePath, content);
     }
 
-    const lines = content!.split(/\r?\n/);
-
-    // Нормализация linktext к basename для сравнения: items[i].linktext из
-    // extractPdfWikilink — FULL PATH wikilink («Файлы книг и
-    // картинок/pdf-book.pdf», lowercase), а wantLink из caller'а может быть
-    // basename («pdf-book.pdf» — из pdfToOutline-индекса). Без нормализации
-    // exact-приоритет не матчится.
-    const normalizeLinktext = (lt: string | null): string | null => {
-        if (!lt) return null;
-        const base = lt.split('/').pop() ?? lt;
-        return base.toLowerCase();
-    };
-
-    const items = headings.map(h => {
-        const raw = content!.slice(h.position.start.offset, h.position.end.offset);
-        const direct = extractPdfWikilink(raw);
-        if (direct) return { level: h.level, heading: h.heading, page: direct.page, linktext: normalizeLinktext(direct.linktext) };
-        // Проверяем 3 следующие строки
-        const prefix = content!.slice(0, h.position.start.offset);
-        const startLine = prefix.split(/\r?\n/).length - 1;
-        for (let li = startLine + 1; li < Math.min(startLine + 4, lines.length); li++) {
-            const nl = lines[li];
-            if (/^#{1,6}\s/.test(nl)) break;
-            if (!nl.trim()) continue;
-            const sub = extractPdfWikilink(nl);
-            if (sub) return { level: h.level, heading: h.heading, page: sub.page, linktext: normalizeLinktext(sub.linktext) };
-            break;
-        }
-        return { level: h.level, heading: h.heading, page: null, linktext: null };
-    });
+    const normalizeLinktext = (lt: string | null): string | null => lt?.split('/').pop()?.toLowerCase() ?? null;
+    const items = parseChapterOutline(content, headings).map(item => ({
+        ...item, linktext: normalizeLinktext(item.linktext),
+    }));
 
     // wantLink тоже нормализован к basename — для консистентности.
     const wantLink = normalizeLinktext(link.linktext) ?? link.linktext.toLowerCase();

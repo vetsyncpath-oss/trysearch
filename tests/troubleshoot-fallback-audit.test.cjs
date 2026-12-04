@@ -11,7 +11,7 @@ function fixture(noteText){
  const bodyBundle={note:null,hits:[bodyHit],source:'library',alternatives:[]};
  const extended={runQueryFallbackChain:async()=>{fallbackCalls++;return {extendedCandidates:[],bodyBundle};},runBodyFallback:async()=>bodyBundle};
  const Collector=methodClass('library/LibraryCandidateCollector.ts','LibraryCandidateCollector',['filterAndFallbackCandidates'],{DebugLogger,...scoring,...evidence});
- const collector=new Collector();collector.host={extendedPass:extended};collector.collectCandidates=async()=>[{...candidate}];
+ const collector=new Collector();collector.host={extendedPass:extended};collector.collectCandidates=async()=>[{...candidate,sectionText:noteText ?? ''}];
  const Assembly=methodClass('library/LibraryShelfAssembly.ts','LibraryShelfAssembly',['resolvePdfAndAlternatives'],{DebugLogger,...q,extractSpeciesMentioned:()=>new Set()});
  const assembly=new Assembly();assembly.host={plugin:{settings:{}},bodyContour:{appendOutlineNoteFallback:async()=>{}},
   obsidianFallback:{extractNoteContent:async()=>noteText},clip:s=>s,SECTION_MAX_CHARS:1000,noteName:x=>x};

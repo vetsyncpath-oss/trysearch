@@ -126,6 +126,10 @@ export interface AssembledContext {
 }
 
 export interface AssemblerState {
+    librarySearchScope?: AbortSignal;
+    onLibrarySearchStart?: () => void;
+    isLibraryInteractionActive?: () => boolean;
+    libraryCancellationKey?: string;
     /** Сырой вопрос пользователя (НЕ finalUserText — без шаблона команды). */
     rawQuestion: string;
     /** Активный файл (заметка или PDF). */
@@ -581,7 +585,11 @@ export class ContextAssembler {
             // [Stage 6A] Пробрасываем forceBodySearch из AssemblerState —
             // кнопка «🔍 Force Deep Search» пропускает Phase 1 и сразу
             // уходит в tryBodyFallback (TranslationIndex.findRareTerms).
+            if (state.librarySearchScope?.aborted) return { cursor: undefined, firstHit: undefined };
+            state.onLibrarySearchStart?.();
             const libBundle = await lr.gather(rawQuestion, {
+                isInteractionActive: state.isLibraryInteractionActive,
+                cancellationKey: state.libraryCancellationKey,
                 maxHits: opts.libraryMaxHits ?? this.DEFAULT_LIB_HITS,
                 anchorFile: state.anchorFile ?? state.activeFile ?? null,
                 extraTerms: state.libraryExtraTerms,
@@ -610,13 +618,8 @@ export class ContextAssembler {
                     // дефолта 3-vs-5, в runtime никогда не действовал).
                 },
             });
-            if (!libBundle || libBundle.source === 'none') return { cursor: undefined, firstHit: undefined };
-
-            // [PHASE-2-CHAPTER-MAP] Fire background keyword extraction.
-            // Runs while LLM processes the first response. By the time user
-            // asks a follow-up, chapterMap + chapter text cache are ready.
-            if (libBundle.cursor && libBundle.cursor.availablePages.length > 1) {
-                void lr.buildChapterMapInBackground(libBundle.cursor);
+            if (state.librarySearchScope?.aborted || !libBundle || libBundle.source === 'none') {
+                return { cursor: undefined, firstHit: undefined };
             }
 
             const t = lr.asGroundingText(libBundle);

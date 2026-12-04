@@ -7,7 +7,9 @@ const { shelfPreview } = load('library/ShelfPreview');
 // Minimal Obsidian DOM: exercise the actual dropdown handlers and rerenders.
 class Element {
   constructor(cls = '', text = '') { this.cls = cls; this.text = text; this.children = []; this.listeners = {}; this.value = ''; this.isConnected = true; }
-  createDiv(opts = {}) { const c = new Element(opts.cls, opts.text); this.children.push(c); return c; }
+  createDiv(opts = {}) {
+    const child = new Element(opts.cls, opts.text); child.parent = this; this.children.push(child); return child;
+  }
   createSpan(opts = {}) { return this.createDiv(opts); }
   createEl(_tag, opts = {}) { return this.createDiv(opts); }
   addEventListener(name, cb) { this.listeners[name] = cb; }
@@ -21,6 +23,17 @@ class Element {
     return null;
   }
   all(cls) { return this.children.flatMap(c => [...(c.cls.split(/\s+/).includes(cls) ? [c] : []), ...c.all(cls)]); }
+  querySelectorAll(selector) {
+    const [cls, index] = selector.slice(1).split('[data-shelf-index="');
+    return this.all(cls).filter(el => index === undefined || el.dataset.shelfIndex === index.slice(0, -2));
+  }
+  closest(selector) { return this.cls.split(/\s+/).includes(selector.slice(1)) ? this : this.parent?.closest(selector); }
+  getBoundingClientRect() {
+    const list = this.closest('.ai-lib-shelf-list-container');
+    if (!list || list === this) return { top: 0, bottom: 100 };
+    const top = list.all('ai-lib-shelf-entry').indexOf(this) * 20 - (list.scrollTop || 0);
+    return { top, bottom: top + 20 };
+  }
   empty() { this.children = []; }
   setText(value) { this.text = value; }
   remove() { this.isConnected = false; }
@@ -28,22 +41,46 @@ class Element {
   focus() {}
 }
 const Notice = class { constructor() {} };
-const UI = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['toggleBooksDropdown', 'openShelfEntryDirect'], { Notice, shelfDisplayText });
+const UI = methodClass('library/LibraryUIController.ts', 'LibraryUIController', [
+  'toggleBooksDropdown', 'closeShelfDropdown', 'refreshShelfInFooter', 'isShelfInteracting',
+], { Notice, shelfDisplayText, HTMLElement: Element });
 
 function setupDropdown() {
-  const previous = { window: global.window, document: global.document, setTimeout: global.setTimeout };
-  const timers = new Map(); let next = 0;
-  global.window = { setTimeout(fn) { timers.set(++next, fn); return next; }, clearTimeout(id) { timers.delete(id); } };
-  global.setTimeout = global.window.setTimeout;
-  global.document = { addEventListener() {}, removeEventListener() {} };
-  const restore = () => { global.window = previous.window; global.document = previous.document; global.setTimeout = previous.setTimeout; };
+  const previous = { window: global.window, document: global.document, now: Date.now };
+  const timers = new Map(), documentListeners = new Map();
+  let next = 0, now = 10_000;
+  Date.now = () => now;
+  global.window = {
+    setTimeout(fn, delay) { timers.set(++next, { fn, at: now + delay }); return next; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  global.document = {
+    addEventListener(name, fn) { documentListeners.set(name, fn); },
+    removeEventListener(name, fn) { if (documentListeners.get(name) === fn) documentListeners.delete(name); },
+  };
+  const advance = (ms) => {
+    const end = now + ms;
+    while (true) {
+      const task = Array.from(timers).sort(([, a], [, b]) => a.at - b.at)[0];
+      if (!task || task[1].at > end) break;
+      timers.delete(task[0]); now = task[1].at; task[1].fn();
+    }
+    now = end;
+  };
+  const restore = () => { global.window = previous.window; global.document = previous.document; Date.now = previous.now; };
   const entry = (heading, page) => ({ heading, page, bookName: 'Book', outlinePath: 'book.md', pdfLinktext: 'book.pdf', score: 1 });
   const shelf = [entry('Alpha', 1)];
   const cursor = { cursorId: 'query-a' };
   const footer = { shelf, cursor, shelfVisitedCount: 0 };
   const live = { shelf, cursor, shelfVisitedCount: 0 };
   const root = new Element(); const ui = new UI(); ui.view = { lastLibraryFooter: live };
-  ui.renderShelfEntry = (parent, e) => parent.createDiv({ cls: 'rendered', text: e.heading });
+  let rendered = 0;
+  ui.renderShelfEntry = (parent, e, index) => {
+    rendered++;
+    const row = parent.createDiv({ cls: 'rendered ai-lib-shelf-entry', text: e.heading });
+    row.dataset = { shelfIndex: String(index) };
+    return row;
+  };
   ui.highlightSelectedShelfEntry = () => {};
   let switched; ui.switchShelfEntry = (_msg, e) => { switched = e; };
   ui.toggleBooksDropdown(root, footer, 'msg');
@@ -51,7 +88,9 @@ function setupDropdown() {
   const input = dropdown.querySelector('.ai-lib-shelf-search-input');
   const key = name => input.listeners.keydown({ key: name, preventDefault() {} });
   const inputText = text => { input.value = text; input.listeners.input(); };
-  return { restore, ui, live, root, dropdown, input, key, inputText, entry, switched: () => switched };
+  const list = dropdown.querySelector('.ai-lib-shelf-list-container');
+  return { restore, ui, live, root, dropdown, input, key, inputText, entry, list, advance, timers, documentListeners,
+    rendered: () => rendered, switched: () => switched };
 }
 
 test('bulk controls really toggle children as well as parent flags', async () => {
@@ -86,6 +125,65 @@ test('dropdown filters the current shelf and Enter flushes pending input', () =>
   } finally { f.restore(); }
 });
 
+test('body expansions coalesce and Enter still opens the displayed result while a repaint is pending', () => {
+  const f = setupDropdown();
+  try {
+    f.inputText('Alpha');
+    f.advance(150);
+    assert.equal(f.rendered(), 2);
+    f.live.shelf = [f.entry('Alpha replacement', 2), ...f.live.shelf];
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 1);
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0);
+    f.key('Enter');
+    assert.equal(f.switched().page, 1);
+    assert.equal(f.rendered(), 2);
+    f.advance(179);
+    assert.equal(f.rendered(), 2);
+    f.advance(1);
+    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Alpha replacement', 'Alpha']);
+    assert.equal(f.rendered(), 4);
+    f.key('Enter');
+    assert.equal(f.switched().page, 1);
+  } finally { f.restore(); }
+});
+
+test('scrolling delays the repaint and the same chapter stays at the viewport anchor', () => {
+  const f = setupDropdown();
+  try {
+    f.live.shelf = ['Alpha', 'Beta', 'Gamma'].map((title, i) => f.entry(title, i + 1));
+    f.ui.activeShelfDropdown.renderList();
+    f.list.scrollTop = 22;
+    f.live.shelf = [f.entry('New chapter', 4), ...f.live.shelf];
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 1);
+    f.list.listeners.scroll();
+    assert.equal(f.ui.isShelfInteracting(), true);
+    f.advance(179);
+    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Alpha', 'Beta', 'Gamma']);
+    f.advance(80);
+    assert.equal(f.ui.isShelfInteracting(), false);
+    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['New chapter', 'Alpha', 'Beta', 'Gamma']);
+    assert.equal(f.list.scrollTop, 42);
+  } finally { f.restore(); }
+});
+
+test('closing the dropdown disposes pending filter and refresh timers and outside listeners', () => {
+  const f = setupDropdown();
+  try {
+    f.advance(0);
+    f.inputText('Alpha');
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0);
+    assert.ok(f.documentListeners.size > 0);
+    assert.ok(f.timers.size > 0);
+    f.ui.closeShelfDropdown();
+    f.advance(500);
+    assert.equal(f.rendered(), 1);
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.documentListeners.size, 0);
+    assert.equal(f.ui.activeShelfDropdown, null);
+    assert.equal(f.ui.isShelfInteracting(), false);
+  } finally { f.restore(); }
+});
+
 test('direct open uses the outline as source and observes async rejection', async () => {
   let args, notices = [];
   class TestNotice { constructor(message) { notices.push(message); } }
@@ -114,7 +212,7 @@ test('candidate-only shelf shows an honest source label and opens the shelf', ()
 });
 
 test('weak shelf entries remain manually openable without a weak-candidate badge', () => {
-  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null, shelfDisplayText });
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry', 'closeShelfDropdown'], { shelfPreview: () => null, shelfDisplayText });
   const ui = new C(), root = new Element(), dropdown = new Element(), entry = {
     heading: 'Другая глава', outlinePath: 'book.md', score: 1,
     isWeakAlternative: true, retrievalQuality: { status: 'partial', reason: 'species-conflict', missing: [] },
@@ -127,7 +225,7 @@ test('weak shelf entries remain manually openable without a weak-candidate badge
 });
 
 test('an unchecked candidate has no weak or unchecked label', () => {
-  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry'], { shelfPreview: () => null, shelfDisplayText });
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderShelfEntry', 'closeShelfDropdown'], { shelfPreview: () => null, shelfDisplayText });
   const ui = new C(), root = new Element(); ui.view = {};
   const entry = { heading:'Treatment',outlinePath:'book.md',score:1,isWeakAlternative:true,needsSourceCheck:true,
     retrievalQuality:{status:'direct',reason:'local-source-evidence',missing:[]} };

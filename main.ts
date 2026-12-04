@@ -49,6 +49,7 @@ import { Orchestrator } from './chat/Orchestrator';
 import { AgentManager } from './agent/AgentManager';
 import { MentionsRetriever } from './MentionsRetriever';
 import { LibraryRetriever } from './library/LibraryRetriever';
+import { isSearchCancelled } from './library/SearchExecution';
 import type { LibraryCursor, LibrarySearchPath } from './library/LibraryRetriever';  // [C1] для типизации resolveLibraryVariable; [Ф1] единый union
 // [SEARCH-V2 / Ф0] Настройки поискового движка (Док. 5, Часть V) + верификационный каркас.
 import type { SearchEngineSettings } from './types';
@@ -279,7 +280,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
     public async resolveLibraryVariable(
         rawQuestion: string,
         anchorFile: TFile | null,
-        opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor } = {},
+        opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor;
+            signal?: AbortSignal; cancellationKey?: string; isInteractionActive?: () => boolean } = {},
     ): Promise<{ text: string; cursor?: LibraryCursor; searchPath?: LibrarySearchPath; navStatus?: string }> {
         const lr = this.libraryRetriever;
         // A missing outline provider does not imply that local body and note
@@ -306,6 +308,9 @@ export default class NoteAIAssistantPlugin extends Plugin {
             const pageMaxChars = this.settings.libraryPageMaxChars ?? 50000;
             const bundle = await lr.gather(gatherInput, {
                 anchorFile,
+                signal: opts.signal,
+                cancellationKey: opts.cancellationKey,
+                isInteractionActive: opts.isInteractionActive,
                 // [C2] Всегда deep mode для {{library}}.
                 deepMode: opts.deepMode ?? true,
                 deep: { pageMaxChars, nextBookOnOverflow: true },
@@ -415,6 +420,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 return { text: '', cursor: bundle.cursor, navStatus: bundle.navStatus };
             }
         } catch (e) {
+            if (isSearchCancelled(e)) throw e;
             console.warn('[Plugin] resolveLibraryVariable failed:', e);
         }
         return { text: '' };
@@ -2034,6 +2040,27 @@ export default class NoteAIAssistantPlugin extends Plugin {
 
     private registerDebugCommands() {
         registerPluginDebugCommands(this);
+        (this as Plugin).addCommand({
+            id: 'export-library-search-diagnostics',
+            name: 'Librarian: Export search diagnostics',
+            callback: async () => {
+                const report = this.libraryRetriever?.getSearchDiagnostics();
+                if (!report?.searches.length) {
+                    new Notice('Сначала выполните поиск по библиотеке.');
+                    return;
+                }
+                const stamp = report.capturedAt.replace(/[:.]/g, '-');
+                const path = `trysearch-diagnostics-${stamp}.json`;
+                try {
+                    await (this as Plugin).app.vault.create(path, JSON.stringify({
+                        ...report, pluginVersion: (this as Plugin).manifest.version,
+                    }, null, 2));
+                    new Notice(`Диагностика поиска сохранена в ${path}`, 8000);
+                } catch (error) {
+                    new Notice(`Не удалось сохранить диагностику поиска. ${String(error)}`, 8000);
+                }
+            },
+        });
     }
 
     // =================================================================================================

@@ -1563,9 +1563,9 @@ export function extractPseudoHeadingTopics(pageText: string): string[] {
     if (!pageText) return [];
     const topics: string[] = [];
     for (const line of pageText.split('\n')) {
-        const trimmed = line.trim();
+        const trimmed = line.trim().replace(/^#{1,6}\s+/u, '').replace(/:\s*$/u, '').trim();
         if (trimmed.length < 4 || trimmed.length > 60) continue;
-        if (/[,.;:!?]$/.test(trimmed)) continue;
+        if (/[,.;!?]$/.test(trimmed)) continue;
         if (trimmed.split(/\s+/).length > 8) continue;
         if (!/^[А-ЯЁA-Z]/.test(trimmed)) continue;
         if (/^\d+$/.test(trimmed)) continue;

@@ -30,6 +30,11 @@ test('q03/q06: topics map claims need co-page original-query proof; references e
  assert.deepEqual(confirmedTopicPages('Renal failure',[8],[],evidence),[]);
  assert.equal(supportedResultCount([{queryEvidence:'topic'}]),1);
 });
+test('chapter topics recognize Markdown headings and headings ending in a colon',()=>{
+ assert.deepEqual(u.extractPseudoHeadingTopics(
+  '## Солидная карцинома\nЖелезистые опухоли:\nХарактер роста\nОписание окончено.\nЧетвёртая тема'),
+  ['Солидная карцинома','Железистые опухоли','Характер роста']);
+});
 test('q06: collector does not return unrelated articles when recovery is empty',async()=>{
  const {methodClass,DebugLogger}=require('./runtime.cjs');
  const scoring=load('library/LibraryScoring');
@@ -51,6 +56,31 @@ test('topics pass exports only verified original-query pages and evidence contra
  const result=await p.executeTopicsPass([c],qs);
  assert.equal(result.length,1);assert.equal(result[0].queryEvidence,'topic');assert.deepEqual(result[0].mapRescuePages,[7]);assert.equal(supportedResultCount(result),1);
  verified=false;assert.equal(await p.executeTopicsPass([c],qs),null);
+});
+test('a short morphology topic becomes a page hint only under matching anatomy',async()=>{
+ const {methodClass,DebugLogger}=require('./runtime.cjs');
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['executeTopicsPass'],{
+  DebugLogger,...u,confirmedTopicPages,isMainConcept:c=>c.isMain===true,TOPICS_PASS_MAX_HITS:48,TOPICS_PASS_MAX_CANDIDATES:12,
+ });
+ const concepts=[concept('молочная железа','anatomy',false),
+  concept('карцинома молочной железы','nosology',true)];
+ const p=new C();
+ let heading='Образования молочной железы собак';
+ const cache={cache:{files:new Map([['a.translations.md',{pdfPath:'a.pdf',topicPages:new Map([['7',['Солидная карцинома']]])}]])},
+  get:async()=>{},getConceptPageEvidence:async(_path,verificationConcepts)=>{
+   assert.ok(verificationConcepts[2].terms.includes('карцинома'));
+   return {verified:true,perConceptPages:[[],[],[7]]};
+  }};
+ p.host={plugin:{bodySearchCache:cache},chapterMap:{resolveOutlineChapterForPdfPage:async()=>({
+  outlinePath:'outline.md',bookName:'Oncology',heading,chapterFrom:6,chapterTo:9,chapterEndKnown:true,
+ })}};
+ const qs={se:{},uncoveredTokens:['солидная'],plan:planner.buildSearchPlan(concepts,null)};
+ const result=await p.executeTopicsPass(concepts,qs);
+ assert.deepEqual(result?.[0].mapRescuePages,[7]);
+ assert.equal(supportedResultCount(result),0);
+ assert.equal(await p.executeTopicsPass(concepts,{...qs,translationPaths:()=>new Set()}),null);
+ heading='Образования простаты собак';
+ assert.equal(await p.executeTopicsPass(concepts,qs),null);
 });
 test('q07: increased GGT rejects decreased heading, not mixed or neutral headings',()=>{
  const {directionConflict}=load('library/QueryConstraints');

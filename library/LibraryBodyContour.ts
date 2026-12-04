@@ -329,7 +329,13 @@ export class LibraryBodyContour {
             ? 'domain' as const : 'body' as const;
         const result = await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
             bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath));
-        if (!qs.bodyLinearDeferred) return result;
+        if (!qs.bodyLinearDeferred) {
+            if (opts.forceBodySearch !== true || !qs.exhaustiveCoverage || result.cursor) return result;
+            // A forced pass with no shelf has nowhere to publish a deferred supplement.
+            const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, false, true));
+            return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
+                all, opts, before, scoreTokens, concepts, qs, cursorSearchPath)) : result;
+        }
         qs.bodyLinearDeferred = false;
         const requirements = searchRequirements(concepts, qs);
         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
@@ -339,13 +345,14 @@ export class LibraryBodyContour {
         const direct = result.hits.some(hit => assessRetrieval('', hit.text, requirements, query,
             hit.proximityContext ?? (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined)).status === 'direct');
         if (!result.cursor || !direct) {
-            const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope));
+            const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope,
+                false, opts.forceBodySearch === true && qs.exhaustiveCoverage === true));
             return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
                 all, opts, before, scoreTokens, concepts, qs, cursorSearchPath)) : result;
         }
         const self = this;
-        qs.deferredBodySearch = async function* () {
-            const bgQs: QueryState = { ...qs, trace: null, deferredBodySearch: undefined, bodyLinearDeferred: false };
+        qs.deferredBodySearch = async function* (execution = qs.execution) {
+            const bgQs: QueryState = { ...qs, execution, trace: null, deferredBodySearch: undefined, bodyLinearDeferred: false };
             const paths = [...new Set<string>(self.host.translationIndex.getAllTransPathsSync())]
                 .filter(translationScopePredicate(domainScope?.scopeFiles));
             const priority = new Set(bodyMatches.map(m => m.transFilePath));
@@ -353,14 +360,14 @@ export class LibraryBodyContour {
             // Bound each wave, not the complete search; emit each batch promptly.
             const waves = paths.length ? Array.from({ length: Math.ceil(paths.length / 20) }, (_, i) => paths.slice(i * 20, i * 20 + 20)) : [undefined];
             for (const wave of waves) {
-                qs.execution?.check();
+                execution?.check();
                 const scope = wave ? { ...domainScope, scopeFiles: wave } : domainScope;
-                const all = await awaitSearch(qs.execution, () => self.acquireBodyMatches(concepts, opts, bgQs, scope, false, true));
+                const all = await awaitSearch(execution, () => self.acquireBodyMatches(concepts, opts, bgQs, scope, false, true));
                 if (bgQs.searchIncomplete) result.searchIncomplete = bgQs.searchIncomplete;
                 if (!all.length) continue;
                 const maxHits = opts.maxHits ?? self.host.DEFAULT_MAX_HITS;
-                const built = await awaitSearch(qs.execution, () => self.bodyBuildShelf(all, scoreTokens, concepts, {
-                    execution: qs.execution, reverseLookupLimit: maxHits * 5,
+                const built = await awaitSearch(execution, () => self.bodyBuildShelf(all, scoreTokens, concepts, {
+                    execution, reverseLookupLimit: maxHits * 5,
                     queryState: bgQs,
                     kindWarmup: qs.se.kindAwareCollection === true,
                     concentrationMode: qs.se.deepSearchConcentrationMode === true,
@@ -390,6 +397,8 @@ export class LibraryBodyContour {
         exhaustiveSupplement = false,
     ): Promise<BodyMatch[]> {
         qs.execution?.check();
+        const scanStarted = Date.now();
+        let indexedMatches: number | undefined;
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
         // [DS-2 FIX] Raise minConcepts for multi-concept queries (≥3 concepts).
         // For 4-concept "алопеция, папулы, зуд, собака": minConcepts=2 → pages
@@ -439,6 +448,9 @@ export class LibraryBodyContour {
             // поле из этих opts.
             referencesPolicy: qs.se.bodyReferencesPolicy === 'badge' ? 'badge' : 'exclude',
         };
+        if (exhaustiveSupplement && domainScope?.scopeFiles?.length) {
+            bodySearchOpts.exactScopeFiles = domainScope.scopeFiles;
+        }
         if (opts.forceBodySearch === true || exhaustiveSupplement) {
             // The explicit/automatic full pass must not stop at the ordinary
             // default cold-cache budget or at exact-index candidate postings.
@@ -557,6 +569,7 @@ export class LibraryBodyContour {
                 }
                 if (transPaths.length > 0) {
                     const batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
+                    indexedMatches = batch.matches?.length;
                     bodyMatches = batch.matches;
                     DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
                         filesScanned: transPaths.length,
@@ -574,7 +587,7 @@ export class LibraryBodyContour {
                     // мердж (дедуп file+page, лучший скор). Гейт
                     // bodyLinearFallbackEnabled уважается (OFF → поведение
                     // прежнее, байт-в-байт).
-                    if (bodyMatches.length > 0
+                    if (bodyMatches.length > 0 && !exhaustiveSupplement
                         && qs.se.bodyLinearFallbackEnabled !== false
                         && Array.isArray(batch.conceptHitMask)
                         && batch.conceptHitMask.length === concepts.length
@@ -664,9 +677,10 @@ export class LibraryBodyContour {
                     // A global concept mask does not establish coverage of
                     // every file. When all concepts have postings somewhere,
                     // run a bounded vocabulary pass for independent recall.
-                    if (bodyMatches.length > 0 && opts.forceBodySearch !== true && qs.se.bodyLinearFallbackEnabled !== false
+                    if (bodyMatches.length > 0 && (exhaustiveSupplement || (opts.forceBodySearch !== true
+                        && qs.se.bodyLinearFallbackEnabled !== false
                         && (!Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
-                            || batch.conceptHitMask.every((hit: boolean) => hit))) {
+                            || batch.conceptHitMask.every((hit: boolean) => hit))))) {
                         const requirements = allowDeferredSupplement && opts.deepMode === true && !opts.forceBook && qs.execution
                             ? searchRequirements(concepts, qs) : [];
                         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
@@ -716,7 +730,7 @@ export class LibraryBodyContour {
                         // словарном индексе — для тега причины zero-hit записи
                         // (layer0-blindzone vs not-in-corpus) на терминале.
                         qs.bodyCacheAliasDiag = batch.aliasDiagnostics;
-                        if (qs.se.bodyLinearFallbackEnabled !== false || opts.forceBodySearch === true) {
+                        if (qs.se.bodyLinearFallbackEnabled !== false || opts.forceBodySearch === true || exhaustiveSupplement) {
                             const tLinear = Date.now();
                             bodyMatches = await awaitSearch(qs.execution, () => this.host.translationIndex.findRareTerms(concepts, bodySearchOpts));
                             // Кеш ВКЛЮЧЁН и searchInFiles отработал — emergency-IDF
@@ -825,6 +839,15 @@ export class LibraryBodyContour {
                 }
             }
         }
+        qs.execution?.diagnostics?.record('body.scan', {
+            scope: opts.forceBook ?? (domainScope?.scopeFiles?.length ? 'domain' : 'library'),
+            scopedFiles: domainScope?.scopeFiles?.length,
+            results: bodyMatches.length, indexedMatches,
+            linearRows: bodyMatches.filter(row => row.isLinear).length,
+            cacheEnabled: useCache, exhaustive: exhaustiveSupplement,
+            elapsedMs: Date.now() - scanStarted,
+            incomplete: qs.searchIncomplete,
+        }, { matchedPages: bodyMatches.length });
         return bodyMatches;
     }
 
@@ -847,12 +870,13 @@ export class LibraryBodyContour {
         scoreTokens: string[],
         qs: QueryState, // [Э3.1] состояние запроса
         scopeTransPaths: string[],
+        exhaustive = false,
     ): Promise<ShelfEntry[]> {
         qs.execution?.check();
         if (concepts.length === 0) return [];
         if (opts.forceLibraryMode === true) return [];
         if (!scopeTransPaths || scopeTransPaths.length === 0) return [];
-        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, { scopeFiles: scopeTransPaths }));
+        const bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, { scopeFiles: scopeTransPaths }, false, exhaustive));
         if (bodyMatches.length === 0) return [];
         const maxHits = opts.maxHits ?? this.host.DEFAULT_MAX_HITS;
         const { shelf } = await awaitSearch(qs.execution, () => this.bodyBuildShelf(bodyMatches, scoreTokens, concepts, {

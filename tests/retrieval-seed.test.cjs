@@ -17,6 +17,37 @@ test('soft morphology remains in the full plan but is not an OR retrieval branch
  const plan=planner.buildSearchPlan(concepts,{df:new Map([['трихобластома',2],['морфология',90]]),corpusPages:100});
  assert.equal(plan.R_soft.length,1);assert.deepEqual(plan.phase1SearchTerms,['трихобластома']);assert.equal(plan.R.length,2);
 });
+test('phrase fragments remain ranking signals without becoming independent query requirements',()=>{
+ const phrase=c('карцинома молочной железы','nosology',true);
+ const fragment={...c('желез','laboratory',false),isPhraseFragment:true};
+ const anatomy=c('молочная железа','anatomy',false);
+ const concepts=[phrase,fragment,anatomy];
+ const plan=planner.buildSearchPlan(concepts,null);
+ assert.deepEqual(plan.R_hard.map(p=>p.idx),[0,2]);
+ assert.deepEqual(plan.R_soft.map(p=>p.idx),[1]);
+ assert.deepEqual(plan.phase1SearchTerms,[phrase.source]);
+ assert.equal(planner.planMatchesConcepts(plan,[phrase,{...fragment,isPhraseFragment:false},anatomy]),false);
+ const quality=load('library/RetrievalQuality');
+ const roleTelemetry={tokens:[{token:'солидная',role:'modifier-adj',covered:false,consumedByPhrase:false}]};
+ const requirements=quality.searchRequirements(concepts,{plan,roleTelemetry});
+ assert.deepEqual(requirements.map(r=>r.source),[phrase.source,anatomy.source,'солидная']);
+ assert.equal(quality.assessRetrieval('','Солидная карцинома молочной железы',requirements).status,'direct');
+ assert.equal(quality.assessRetrieval('','Карцинома молочной железы',requirements).status,'partial');
+});
+test('the Consensus 2023 title does not substitute for the requested diagnosis and subtype',()=>{
+ const title='Consensus on the diagnosis, prognosis, and treatment of canine and feline mammary tumors solid arrangement – 2023';
+ const diagnosis=c('аденокарцинома молочных желез','nosology',true,[
+  'аденокарцинома молочных желез','mammary adenocarcinoma','mammary gland carcinoma','карцинома молочной железы',
+ ]);
+ const concepts=[diagnosis,c('молочная железа','anatomy',false,['молочная железа','mammary gland'])];
+ const quality=load('library/RetrievalQuality');
+ const roleTelemetry={tokens:[{token:'солидная',role:'modifier-adj',covered:false,consumedByPhrase:false}]};
+ const requirements=quality.searchRequirements(concepts,{roleTelemetry});
+ const generic=quality.assessRetrieval(title,'Solid arrangement of mammary tumors was discussed.',requirements);
+ assert.notEqual(generic.status,'direct');
+ const verified=quality.assessRetrieval(title,'Солидная карцинома молочной железы.',requirements);
+ assert.equal(verified.status,'direct');
+});
 test('rare species drives body verification while title retrieval retains the main topic',async()=>{
  const concepts=[c('ретикулоциты','laboratory',true),c('кролики','species',false,['кролики','rabbits'])];
  const plan=planner.buildSearchPlan(concepts,{df:new Map([['ретикулоциты',80],['кролики',2]]),corpusPages:100});

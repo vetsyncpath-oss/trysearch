@@ -69,9 +69,17 @@ export interface LibraryHit {
     tags?: string[];
 }
 
+export interface SearchIncompleteDetail {
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'translation-error' | 'parent-incomplete';
+    total: number;
+    remaining: number;
+}
+
+export type SearchIncomplete = SearchIncompleteDetail & { additional?: SearchIncompleteDetail[] };
+
 export interface LibraryBundle {
     /** At least one body-search pass left part of its scope unchecked. */
-    searchIncomplete?: { reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete'; total: number; remaining: number };
+    searchIncomplete?: SearchIncomplete;
     /** The two original participants; the instruction is added only at formatting time. */
     comparisonParticipants?: [string, string];
     qualityDiagnostics?: {
@@ -141,6 +149,14 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    /** Runtime progress of the background corpus scan for this cursor. */
+    searchCoverage?: {
+        status: 'running' | 'complete' | 'partial' | 'cancelled';
+        filesFinished: number;
+        filesTotal: number;
+        bodyUnavailable: number;
+        parentRemaining?: number;
+    };
     /** Candidate shelf is available but no source has been opened yet. */
     shelfOnly?: boolean;
     comparisonParticipants?: [string, string];
@@ -555,6 +571,8 @@ export interface LibraryGatherOptions {
     signal?: AbortSignal;
     /** Calls in the same channel supersede each other. Independent callers use different keys. */
     cancellationKey?: string;
+    /** Recent interaction in the view that owns this search. */
+    isInteractionActive?: () => boolean;
     /** @internal Shared lifecycle propagated to round/helper calls. */
     execution?: import('./SearchExecution').SearchExecution;
     /** @internal True only while the parent queue actually runs in background. */
@@ -747,6 +765,8 @@ export interface Candidate {
      * заголовков по parents, верифицирован в главе). Тег даёт bypass L0-
      * префильтра пирамиды (Ф5) и метку на полке.
      */
+    /** Priority for original-query verification within the parent round. */
+    parentRoutePriority?: 0 | 1 | 2;
     parentCandidate?: boolean;
     /**
      * [Ф4 / domainPriorityMode — Док. 5, III.5.3] Доменный приоритет: буст

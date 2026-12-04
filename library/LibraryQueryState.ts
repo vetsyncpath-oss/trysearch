@@ -39,10 +39,13 @@ export interface QueryState {
     /** Per-request linear page results. Shared with rescue, never shared across requests. */
     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
     /** Supplemental linear search, continued after a verified foreground hit. */
-    deferredBodySearch?: () => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
+    exhaustiveCoverage?: boolean;
+    deferredBodySearch?: (execution?: import('./SearchExecution').SearchExecution) => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;
+    /** Allowed translation paths when the caller has resolved a source scope. */
+    translationPaths?: () => Set<string>;
     searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
     maxDeliveredHits?: number;
     rescueAliases?: Record<string, string[]>;
@@ -121,7 +124,8 @@ export interface QueryState {
     parentRoundConcepts?: Concept[];
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
-        resume: () => Promise<Candidate[] | null>;
+        resume: (options?: { synchronous?: boolean; maxTurns?: number; execution?: SearchExecution }) => Promise<Candidate[] | null>;
+        hasPending?: () => boolean;
         getIncomplete?: () => import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
         concepts: Concept[];
         opts: LibraryGatherOptions;

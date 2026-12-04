@@ -33,6 +33,15 @@ for(const mode of ['L0','L1'])test(`${mode}: real linear retrieval finds the inf
  const matches=await linear(mode,pages,cache).findRareTerms(concepts,{minConcepts:2,hardConceptIdx:[0,1]});
  assert.equal(matches.length,1);assert.equal(matches[0].page,7);
 });
+test('numeric clinical tables remain searchable while index-like lists are excluded',async()=>{
+ const table=Array.from({length:22},(_,i)=>`| ${i+1} | ${sentence} |`).join('\n');
+ const index=Array.from({length:22},(_,i)=>`${sentence} ${i+1}`).join('\n');
+ assert.equal(score.isLikelyIndexPage(table),false);
+ assert.equal(score.isLikelyIndexPage(index),true);
+ const pages=new Map([[7,{ru:table,en:''}],[8,{ru:index,en:''}]]);
+ const matches=await linear('L1',pages,null).findRareTerms(concepts,{minConcepts:2,hardConceptIdx:[0,1]});
+ assert.deepEqual(matches.map(match=>match.page),[7]);
+});
 test('file-level phrase co-occurrence is only a candidate, not source proof',async()=>{
  const pages=new Map([[7,{ru:'Разрыв сосудов. Мочевой канал. Пузырь наполнен.',en:''}]]);
  // The production planner marks anatomy and nosology as hard. The legacy
@@ -71,4 +80,12 @@ test('fallback respects maxHits without losing confirmed shelf alternatives',asy
  const candidates=await p.obsidianScanMarkdownFiles(concepts);
  const b=p.obsidianBuildResult(candidates,concepts,{note:null,hits:[],source:'none'},Date.now(),1);
  assert.equal(b.hits.length,1);assert.equal(b.cursor.shelf.length,2);assert.equal(b.alternatives.length,1);
+});
+test('terminal fallback preserves identical titles under distinct parent sections',async()=>{
+ const p=fallback({'book.md':`# Хирургия\n## Разрыв мочевого пузыря\n\n${sentence}\n\n# Диагностика\n## Разрыв мочевого пузыря\n\n${sentence}`});
+ const candidates=await p.obsidianScanMarkdownFiles(concepts);
+ const b=p.obsidianBuildResult(candidates,concepts,{note:null,hits:[],source:'none'},Date.now());
+ load('library/RetrievalQuality').validateSearchBundle(b,concepts,{});
+ assert.equal(b.cursor.shelf.length,2);
+ assert.notEqual(b.cursor.shelf[0].headingRaw,b.cursor.shelf[1].headingRaw);
 });

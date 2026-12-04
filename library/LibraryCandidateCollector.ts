@@ -1826,13 +1826,16 @@ export class LibraryCandidateCollector {
         c: Candidate,
         bodySearchCache: BodySearchCache,
     ): Promise<{ transPath: string; headingPage: number; linktext: string | null } | null> {
-        const pdfLink = extractPdfWikilink(c.heading);
+        const pdfLink = extractPdfWikilink(c.headingRaw || c.heading) ?? extractPdfWikilink(c.heading);
         if (c.filePath && c.filePath.endsWith('.translations.md')) {
             return { transPath: c.filePath, headingPage: pdfLink?.page ?? 1, linktext: pdfLink?.linktext ?? null };
         }
         if (pdfLink?.linktext) {
             try {
-                const transPath = await bodySearchCache.findTransPathByPdfName(pdfLink.linktext);
+                const pdf = this.host.resolvePdfFileCached?.(pdfLink.linktext, c.filePath);
+                const transPath = pdf
+                    ? await bodySearchCache.getTransPathForPdf(pdf.path) ?? await bodySearchCache.findTransPathByExactPdfPath(pdf.path)
+                    : await bodySearchCache.findTransPathByPdfName(pdfLink.linktext);
                 if (transPath) {
                     return { transPath, headingPage: pdfLink.page, linktext: pdfLink.linktext };
                 }

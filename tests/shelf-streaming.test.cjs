@@ -26,7 +26,8 @@ test('replay of an existing update does not prevent subscription to later waves'
  const shelf = [{ heading: 'new' }], f = fixture({ addedCount: 0, shelf });
  const cursor = { cursorId: 'a', shelf: [] };
  f.view.subscribeExpansionReady(cursor, 'message'); f.emit(cursor, 2);
- assert.equal(cursor.shelf, shelf); assert.deepEqual(f.updates.map(x => x.n), [0, 2]);
+ assert.equal(f.updates[0].ready.shelf, shelf); assert.equal(f.updates[0].snapshot, cursor);
+ assert.deepEqual(f.updates.map(x => x.n), [0, 2]);
 });
 
 test('reordered shared shelf preserves the selected chapter on cloned cursors',()=>{

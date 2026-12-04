@@ -17,7 +17,7 @@ test('unknown or crossed chapter boundaries cannot prove joint coverage',()=>{
 test('soft aspect aliases influence proximity without excluding the disease chapter',()=>{
  const cs=[{source:'трихобластома',terms:['trichoblastoma','hair germ tumor'],class:'nosology',isMain:true},{source:'морфология',terms:['morphology','histologic appearance'],class:'subsubject',isMain:false}];const r=q.searchRequirements(cs);
  const near=q.assessRetrieval('Tumor','hair germ tumor histologic appearance',r);
- const only=q.assessRetrieval('Trichoblastoma','General information',r);
+ const only=q.assessRetrieval('Trichoblastoma','Trichoblastoma: general information',r);
  assert.equal(near.proximity.tier,'phrase');assert.equal(only.status,'direct');assert.ok(q.qualityRank(near)>q.qualityRank(only));
 });
 test('proximity cannot override explicit species or direction conflicts',()=>{

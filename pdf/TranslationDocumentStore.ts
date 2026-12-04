@@ -1,4 +1,4 @@
-import { checkSearchSignal, waitForSearch } from '../library/SearchExecution';
+import { checkSearchSignal, SharedSearchWork, waitForSearch, type SearchExecution } from '../library/SearchExecution';
 // Structural vault contract keeps the store testable without an Obsidian runtime.
 interface DocumentFile { path: string; stat: { mtime: number; size: number }; }
 interface DocumentApp {
@@ -27,13 +27,14 @@ export interface TranslationDocument {
 }
 
 /** One store per vault, independent of the persistent dictionary/postings cache.
- * Views are synchronous, immutable by convention and keyed by parser/consumer
+ * Views are immutable by convention and keyed by parser/consumer
  * identity plus processing parameters. Different extraction semantics stay separate.
  */
 export class TranslationDocumentStore {
     private documents = new Map<string, TranslationDocument>();
     private pending = new Map<string, { file: DocumentFile; mtime: number; size: number;
         valid: boolean; promise: Promise<TranslationDocument> }>();
+    private pendingViews = new WeakMap<TranslationDocument, Map<object, Map<string, SharedSearchWork<unknown>>>>();
     private retainedBytes = 0;
     private eventVersion = 0;
     // Detached tokens keep query/shelf guards from pinning whole document snapshots.
@@ -141,6 +142,35 @@ export class TranslationDocumentStore {
             this.trim();
         }
         return value;
+    }
+
+    /** Build a larger view cooperatively and share it until the last consumer leaves. */
+    async viewAsync<T>(doc: TranslationDocument, owner: object, key: string,
+        build: (content: string, execution: SearchExecution) => Promise<T>, estimate: (value: T) => number,
+        signal?: AbortSignal): Promise<T> {
+        checkSearchSignal(signal);
+        if (!this.isCurrent(doc)) throw new StaleTranslationDocumentError();
+        const cached = doc.views.get(owner);
+        if (cached?.has(key)) return cached.get(key) as T;
+
+        let owners = this.pendingViews.get(doc);
+        if (!owners) this.pendingViews.set(doc, owners = new Map());
+        let views = owners.get(owner);
+        if (!views) owners.set(owner, views = new Map());
+        const pending = views.get(key);
+        if (pending && !pending.cancelled) return await pending.join(signal) as T;
+
+        const work = new SharedSearchWork(async execution => {
+            const value = await build(doc.content, execution);
+            execution.check();
+            return this.view(doc, owner, key, () => value, estimate);
+        }, () => {
+            if (views.get(key) !== work) return;
+            views.delete(key);
+            if (!views.size) owners.delete(owner);
+        });
+        views.set(key, work);
+        return await work.join(signal);
     }
 
     invalidate(path: string): void {

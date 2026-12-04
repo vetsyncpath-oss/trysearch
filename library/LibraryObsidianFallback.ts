@@ -151,13 +151,15 @@ export class LibraryObsidianFallback {
         const debug = DebugLogger.lib;
         const top1 = candidates[0];
         const maxChars = 200000;
+        const sectionLink = (candidate: typeof top1) => candidate.headingChain?.length
+            ? `[[${candidate.file.path}#${[...candidate.headingChain, candidate.heading].join('#')}]]` : '';
 
         // One source per hit. Never attribute five unrelated files to top1.
         const hitCount = Math.max(0, Math.min(5, Math.floor(maxHits)));
         for (const candidate of candidates.slice(0, hitCount)) {
             bundle.hits.push({
                 noteName: candidate.file.basename, filePath: candidate.file.path,
-                heading: candidate.heading, headingChain: candidate.headingChain,
+                heading: candidate.heading, headingRaw: sectionLink(candidate), headingChain: candidate.headingChain,
                 markdownSectionVerified: candidate.markdownSectionVerified,
                 text: candidate.excerpt.slice(0, maxChars),
                 source: 'section', retrievalQuality: candidate.retrievalQuality,
@@ -172,7 +174,7 @@ export class LibraryObsidianFallback {
             heading: c.heading,
             headingChain: c.headingChain,
             markdownSectionVerified: c.markdownSectionVerified,
-            headingRaw: '',
+            headingRaw: sectionLink(c),
             score: c.score,
             rawScore: c.score, // [Ф1] сырой балл (концепты×10 + термины) — до нормализации
             kind: this.host.kindCache.get(c.file.path)?.kind, // [Ф6 / P14] из кеша, не article-принудительно
@@ -310,11 +312,11 @@ export class LibraryObsidianFallback {
                         })) matchedConcepts++;
                     }
                     if (matchedConcepts === 0) continue;
-                    const retrievalQuality = assessRetrieval(headingContext, section.text, requirements, query);
+                    const retrievalQuality = assessRetrieval(headingContext, section.text, requirements, query, undefined, section.headings.length > 0);
                     if (retrievalQuality.status !== 'direct') { rejectedLocalEvidence++; continue; }
                     const excerpt = retrievalQuality.evidence || section.text.slice(0, 1200).trim();
                     candidates.push({
-                        file, heading, headingChain, markdownSectionVerified: true, matchedConcepts,
+                        file, heading, headingChain, markdownSectionVerified: section.headings.length > 0, matchedConcepts,
                         matchedTerms: [...matchedTermSet],
                         score: matchedConcepts * 10 + matchedTermSet.size,
                         excerpt, retrievalQuality,

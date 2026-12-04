@@ -96,7 +96,7 @@ test('real PDF single/bulk paths share raw parse across windows, headings and se
 test('body page view and PDF extraction share read but retain distinct extraction semantics',async()=>{
  const f=fixture(),{h,parses}=helper(f);
  const token={prototype:{parsePagesSorted(){}}};
- const Body=methodClass('library/BodySearchCache.ts','BodySearchCache',['getPagesMapCached','getDocumentPages','parsePagesSorted','parsePageSectionSorted'],{TFile,DebugLogger,getTranslationDocumentStore,StaleTranslationDocumentError,BodySearchCache:token});
+ const Body=methodClass('library/BodySearchCache.ts','BodySearchCache',['getPagesMapCached','getDocumentPages','parseDocumentPages','parsePageSectionSorted'],{TFile,DebugLogger,getTranslationDocumentStore,StaleTranslationDocumentError,BodySearchCache:token});
  const body=new Body();body.app=f.app;
  const [pages]=await Promise.all([body.getPagesMapCached(f.file.path),h.getTranslationForPages(f.file,[1,2],f.pdf)]);
  assert.deepEqual(pages.get(1),{ru:'трихобластома',en:''});assert.equal(f.reads(),1);assert.equal(parses(),1);
@@ -147,4 +147,73 @@ test('body index rebuild cannot commit a snapshot modified during asynchronous i
   markDirty:()=>assert.fail('stale index committed')});
  const task=body.rebuildFileInner(f.file.path);await entered.promise;f.emit('modify',f.file);release.resolve();
  assert.equal(await task,null);assert.equal(body.cache.files.size,0);
+});
+
+function emptyBodyCache(f) {
+ const {BodySearchCache}=load('library/BodySearchCache');
+ const body=new BodySearchCache(f.app,{});
+ body.cache={files:new Map()};
+ body.ensureDictionarySet=async()=>{};
+ body.dictionarySet=new Set(['трихобластома']);
+ body.extractPdfPath=()=>f.pdf.path;
+ body.markDirty=()=>{};
+ return body;
+}
+
+test('cold body index stops parsing when its last search is cancelled and reuses the raw read on retry',async()=>{
+ const {SearchExecution,SearchCancelledError}=load('library/SearchExecution');
+ const f=fixture(),body=emptyBodyCache(f),execution=new SearchExecution();
+ const parse=body.parsePageSectionSorted.bind(body);
+ let parsed=0;
+ body.parsePageSectionSorted=section=>{
+  if(++parsed===1){
+   setTimeout(()=>execution.cancel(),0);
+   const deadline=performance.now()+10;
+   while(performance.now()<deadline){}
+  }
+  return parse(section);
+ };
+ await assert.rejects(body.get(f.file.path,execution),SearchCancelledError);
+ assert.equal(parsed,1);
+ assert.equal(body.cache.files.size,0);
+ const entry=await body.get(f.file.path);
+ assert.equal(f.reads(),1);
+ assert.deepEqual(entry.termPages.get('трихобластома'),[1]);
+ assert.equal(entry.pagesCount,2);
+});
+
+test('one cancelled search keeps the shared cold body index alive for another consumer',async()=>{
+ const {SearchExecution,SearchCancelledError}=load('library/SearchExecution');
+ const f=fixture(),body=emptyBodyCache(f),execution=new SearchExecution(),read=deferred();
+ let reads=0,parses=0;
+ f.app.vault.cachedRead=()=>{reads++;return read.promise;};
+ const parse=body.parsePageSectionSorted.bind(body);
+ body.parsePageSectionSorted=section=>{parses++;return parse(section);};
+ const old=body.get(f.file.path,execution),current=body.get(f.file.path);
+ const cancelled=assert.rejects(old,SearchCancelledError);execution.cancel();await cancelled;
+ read.resolve('## Page 2\nморфология\n## Page 1\nтрихобластома\n## Page 3\n');
+ const entry=await current;
+ assert.equal(entry,await body.get(f.file.path));
+ assert.equal(reads,1);
+ assert.equal(parses,3);
+ assert.deepEqual(entry.termPages.get('трихобластома'),[1]);
+ assert.deepEqual([...await body.getPagesMapCached(f.file.path)].map(([page])=>page),[2,1]);
+});
+
+test('cold batch limits concurrent reads and searches the last scoped file',async()=>{
+ const f=fixture(),body=emptyBodyCache(f);
+ const files=Array.from({length:8},(_,index)=>new TFile(`book-${index}.translations.md`));
+ for(const file of files)f.files.set(file.path,file);
+ let active=0,peak=0;
+ const started=[];
+ f.app.vault.cachedRead=async file=>{
+  peak=Math.max(peak,++active);started.push(file.path);
+  await new Promise(resolve=>setTimeout(resolve,2));active--;
+  return file===files.at(-1)?'## Page 1\nтрихобластома':'## Page 1\nморфология';
+ };
+ const concept={terms:['трихобластома'],source:'трихобластома',class:'nosology',isMain:true,weight:1};
+ const result=await body.searchBatch(files.map(file=>file.path),[concept]);
+ assert.equal(peak,3);
+ assert.deepEqual(started,files.map(file=>file.path));
+ assert.deepEqual(result.matches.map(match=>match.transFilePath),[files.at(-1).path]);
 });

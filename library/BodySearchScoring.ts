@@ -244,6 +244,7 @@ export function isLikelyIndexPage(text: string): boolean {
     const lines = text.split('\n').filter(l => l.trim().length > 0);
     if (lines.length <= 20) return false;
 
+    if (lines.filter(line => /^\s*\|.+\|.+\|\s*$/.test(line)).length > lines.length / 2) return false;
     const shortLines = lines.filter(l => l.trim().length < 80).length;
     const pageRefCount = (text.match(/\b\d{1,3}\b/g) || []).length;
 
