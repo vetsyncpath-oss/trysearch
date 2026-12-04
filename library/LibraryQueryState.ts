@@ -39,6 +39,7 @@ export interface QueryState {
     /** Per-request linear page results. Shared with rescue, never shared across requests. */
     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
     /** Supplemental linear search, continued after a verified foreground hit. */
+    exhaustiveCoverage?: boolean;
     deferredBodySearch?: (execution?: import('./SearchExecution').SearchExecution) => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */

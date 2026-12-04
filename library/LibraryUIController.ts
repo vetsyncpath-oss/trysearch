@@ -1200,9 +1200,17 @@ export class LibraryUIController {
             }
             // (3) Обновить tooltip кнопки (размер полки изменился).
             if (shelfBtn instanceof HTMLElement && footer.shelf) {
+                const coverage = footer.cursor?.searchCoverage;
+                const coverageNote = coverage
+                    ? `Обход переводов: ${coverage.filesFinished}/${coverage.filesTotal}`
+                        + (coverage.status === 'running' ? ' (идёт)' : coverage.status === 'partial' ? ' (неполный)' : coverage.status === 'cancelled' ? ' (отменён)' : '')
+                        + (coverage.bodyUnavailable ? `, недоступно: ${coverage.bodyUnavailable}` : '')
+                        + '\n'
+                    : '';
                 shelfBtn.setAttribute('title',
                     `📚 Полка: ${footer.shelf.length} глав (посещено ${footer.shelfVisitedCount}).\n` +
                     `🔎+ ${totalAdded} подгружено расширенным поиском (фоном).\n` +
+                    coverageNote +
                     `ЛКМ — открыть, ПКМ — меню (открыть/сравнить/поиск).\n` +
                     `Если попалась страница перед началом главы — попробуйте «Вся глава».`);
             }

@@ -6,7 +6,7 @@ import { verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
-import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
+import { mergeSearchIncomplete, removeIncompleteReasons, searchIncompleteDetails } from './SearchIncomplete';
 // ============================================================================
 //  LibraryExtendedPass.ts — [Э3.3 / модуль 5 карты §5.1] Расширенный пасс
 //  (S3): fallback-цепочка при 0 результатах, раунд родителей, explosion,
@@ -2032,6 +2032,137 @@ export class LibraryExtendedPass {
         return progress;
     }
 
+    /** Examine each available translation batch and alternate it with parent verification. */
+    public maybeLaunchLibraryCoverage(qs: QueryState, bundle: LibraryBundle, opts: LibraryGatherOptions): boolean {
+        const cursor = bundle.cursor;
+        const concepts = qs.resolvedConcepts;
+        if (!cursor || !concepts?.length || opts.forceBook || opts.forceLibraryMode
+            || opts.rescueRound || bundle.comparisonParticipants?.length || cursor.comparisonParticipants?.length
+            || qs.execution?.signal.aborted) return false;
+        if (bundle.source !== 'library' && !cursor.shelfOnly) return false;
+
+        const ctx: DeferredPassCtx = {
+            ...qs.deferredCtx, concepts, opts, qs,
+            scoreTokens: qs.deferredCtx?.scoreTokens ?? [...new Set(concepts.flatMap(concept => concept.terms))],
+            minHits: qs.deferredCtx?.minHits ?? qs.se.extendedPassMinCandidates ?? 5,
+        };
+        const startParents = opts.forceBodySearch !== true
+            && (!!qs.parentBodyContinuation || !qs.extendedPassTried);
+        qs.deferredCtx = ctx;
+        qs.deferredBodySearch = undefined;
+        const pendingProof = searchIncompleteDetails(bundle.searchIncomplete).find(detail => detail.reason === 'parent-incomplete');
+        cursor.searchCoverage = {
+            status: 'running', filesFinished: 0, filesTotal: 0, bodyUnavailable: 0,
+            parentRemaining: pendingProof?.remaining,
+        };
+        const cancelBeforeStart = () => {
+            if (cursor.searchCoverage?.status === 'running') cursor.searchCoverage.status = 'cancelled';
+        };
+        qs.execution?.signal.addEventListener('abort', cancelBeforeStart, { once: true });
+        scheduleSearchTask(qs.execution, () => {
+            qs.execution?.signal.removeEventListener('abort', cancelBeforeStart);
+            if (bundle.cursor !== cursor) {
+                cancelBeforeStart();
+                return;
+            }
+            void this.runLibraryCoverage(ctx, bundle, cursor, startParents).catch(error => {
+                if (!isSearchCancelled(error)) DebugLogger.lib?.warn?.('Library coverage failed', { error: String(error) });
+            });
+        }, DEFERRED_PASS_START_DELAY_MS);
+        return true;
+    }
+
+    private async runLibraryCoverage(ctx: DeferredPassCtx, bundle: LibraryBundle, cursor: NonNullable<LibraryBundle['cursor']>,
+        startParents: boolean): Promise<void> {
+        const qs = ctx.qs;
+        const execution = qs.execution;
+        const coverage = cursor.searchCoverage!;
+        let paths: string[] = [];
+        let parentsPending = startParents;
+        let parentFailure = false;
+        try {
+            const allowed = qs.translationPaths?.();
+            paths = [...new Set(this.host.translationIndex.getAllTransPathsSync())]
+                .filter(path => !allowed || allowed.has(path));
+            coverage.filesTotal = paths.length;
+            const domains = qs.se.deferredDomainRound2 !== false
+                ? this.host.intake.detectDomainsFromConcepts(ctx.concepts) : [];
+            execution?.diagnostics?.record('coverage.start', { files: paths.length, domains, parentsPending });
+            const batchSize = 20;
+            const requirements = searchRequirements(ctx.concepts, qs);
+            for (let offset = 0; offset < paths.length || parentsPending; offset += batchSize) {
+                execution?.check();
+                if (bundle.cursor !== cursor) return;
+                if (offset === batchSize && offset < paths.length && domains.length) {
+                    // Run the first text batch before resolving domain metadata for the remainder.
+                    try {
+                        const domain = await awaitSearch(execution, () => this.resolveDomainScope(domains, execution));
+                        const priority = domain?.scopeTransPaths;
+                        if (priority?.size) {
+                            const pending = paths.slice(offset).sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
+                            paths = [...paths.slice(0, offset), ...pending];
+                        }
+                    } catch { execution?.check(); }
+                }
+                const pathsInBatch = paths.slice(offset, offset + batchSize);
+                if (pathsInBatch.length) {
+                    const bodyQs: QueryState = { ...qs, trace: null, searchIncomplete: undefined };
+                    let shelf: ShelfEntry[] = [];
+                    try {
+                        shelf = await awaitSearch(execution, () => this.host.bodyContour.searchDomainShelfEntries(
+                            ctx.concepts, ctx.opts, ctx.scoreTokens, bodyQs, pathsInBatch, true,
+                        ));
+                        execution?.check();
+                        if (bundle.cursor !== cursor) return;
+                        const reasons = searchIncompleteDetails(bodyQs.searchIncomplete);
+                        const unverified = reasons.reduce((max, detail) => Math.max(max, detail.remaining), 0);
+                        coverage.bodyUnavailable += Math.min(pathsInBatch.length, unverified);
+                    } catch (error) {
+                        execution?.check();
+                        coverage.bodyUnavailable += pathsInBatch.length;
+                        execution?.diagnostics?.record('coverage.batch-error', { error: String(error), files: pathsInBatch.length });
+                    }
+                    coverage.filesFinished += pathsInBatch.length;
+                    const verified = this.mergeDomainShelfEntries(shelf, [], requirements);
+                    if (verified.length) await this.runDeferredBodySearch(bodyQs, bundle, cursor, async function* () { yield verified; });
+                    execution?.diagnostics?.record('coverage.batch', {
+                        filesFinished: coverage.filesFinished, total: paths.length, unavailable: coverage.bodyUnavailable,
+                        shelf: cursor.shelf.length,
+                    }, { filesAttempted: pathsInBatch.length });
+                }
+
+                if (parentsPending && bundle.cursor === cursor) {
+                    try {
+                        await this.runDeferredExtendedPass(ctx, bundle);
+                        parentsPending = qs.parentBodyContinuation?.hasPending?.() === true;
+                        const detail = searchIncompleteDetails(bundle.searchIncomplete).find(value => value.reason === 'parent-incomplete');
+                        coverage.parentRemaining = detail?.remaining ?? 0;
+                    } catch (error) {
+                        execution?.check();
+                        parentFailure = true;
+                        parentsPending = false;
+                        execution?.diagnostics?.record('coverage.parents-error', { error: String(error) });
+                    }
+                }
+                if (execution) await execution.yield();
+                else await yieldToEventLoop();
+            }
+            coverage.status = !paths.length || coverage.bodyUnavailable > 0 || parentFailure || coverage.parentRemaining
+                ? 'partial' : 'complete';
+        } finally {
+            if (coverage.status === 'running') coverage.status = execution?.signal.aborted || bundle.cursor !== cursor
+                ? 'cancelled' : 'partial';
+            execution?.diagnostics?.record('coverage.terminal', { ...coverage, shelf: cursor.shelf.length });
+            if (!execution?.signal.aborted && bundle.cursor === cursor) {
+                this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
+                for (const cb of this.host.expansionReadyCallbacks) {
+                    if (execution?.signal.aborted) break;
+                    try { cb(cursor, 0); } catch { /* Subscriber failure cannot block coverage. */ }
+                }
+            }
+        }
+    }
+
     public maybeLaunchDeferredExtendedPass(qs: QueryState, bundle: LibraryBundle | null): void {
         if (qs.execution?.signal.aborted || qs.deferredPassScheduled) return;
         const continuation = qs.parentBodyContinuation;
@@ -2180,7 +2311,7 @@ export class LibraryExtendedPass {
     private async deferredRoundBoundaryYield(qs: QueryState): Promise<void> {
         qs.execution?.check();
         await awaitSearch(qs.execution, () => yieldToEventLoop());
-        if (!qs.deferredCtx) return; // sync-цепочка — пауза неприменима
+        if (!qs.deferredCtx || qs.exhaustiveCoverage) return;
         let waited = 0;
         while (this.llmBusy() && waited < DEFERRED_PASS_IDLE_RETRY_CAP) {
             qs.execution?.check();
@@ -2371,7 +2502,7 @@ export class LibraryExtendedPass {
             const continuation = qs.parentBodyContinuation;
             qs.parentBodyContinuation = undefined;
             let candidates = continuation
-                ? await awaitSearch(qs.execution, () => continuation.resume({ maxTurns: 12, execution: qs.execution }))
+                ? await awaitSearch(qs.execution, () => continuation.resume({ maxTurns: qs.exhaustiveCoverage ? 4 : 12, execution: qs.execution }))
                 : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
                 ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
                 'deferred-shelf-low-hits',

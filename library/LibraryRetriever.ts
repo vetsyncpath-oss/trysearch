@@ -1599,10 +1599,14 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         // в объекте запроса, далее по конвейеру параметром. Восемь instance-
         // полей и их сбросы/finally удалены: свежий qs на каждый вызов —
         // перекрывающиеся запросы не затирают состояние друг друга (R-4/R-5).
+        const searchSettings = this.getSearchEngineSnapshot();
         const qs: QueryState = {
             execution,
+            exhaustiveCoverage: !opts.forceBook && !opts.forceLibraryMode && opts.rescueRound !== true
+                && (opts.forceBodySearch === true || (opts.deepMode === true
+                    && (opts.deferredExtendedPass ?? searchSettings.deferredExtendedPass) === true)),
             forceBook: opts.forceBook,
-            se: this.getSearchEngineSnapshot(),
+            se: searchSettings,
             trace,
             domains: null,
             preferKind: null,
@@ -1831,10 +1835,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             if (bundle.cursor && bundle.source === 'library' && bundle.cursor.chapterMap == null) {
                 void this.buildChapterMapInBackground(bundle.cursor, makeBackgroundExecution());
             }
-            if (qs.deferredBodySearch) {
-                this.extendedPass.maybeLaunchDeferredBodySearch({ ...qs, execution: makeBackgroundExecution() }, bundle);
+            const coverageExecution = makeBackgroundExecution();
+            const coverageScheduled = qs.exhaustiveCoverage
+                && this.extendedPass.maybeLaunchLibraryCoverage?.({ ...qs, execution: coverageExecution }, bundle, opts);
+            if (!coverageScheduled) {
+                if (qs.deferredBodySearch) {
+                    this.extendedPass.maybeLaunchDeferredBodySearch({ ...qs, execution: coverageExecution }, bundle);
+                }
+                this.extendedPass.maybeLaunchDeferredExtendedPass({ ...qs, execution: makeBackgroundExecution() }, bundle);
             }
-            this.extendedPass.maybeLaunchDeferredExtendedPass({ ...qs, execution: makeBackgroundExecution() }, bundle);
             return bundle;
         } catch (e) {
             DebugLogger.lib?.debug?.(execution.signal.aborted ? 'Search cancelled' : 'Search failed', execution.stats());

@@ -30,9 +30,9 @@ test('independent gather channels complete concurrently and explicit cancel targ
  const rejected=assert.rejects(first,SearchCancelledError);h.cancelSearch('chat');await rejected;gate.resolve();
 });
 test('external AbortSignal and already aborted requests never become empty successful gathers',async()=>{
- const {h,launched}=gatherHarness(),gate=deferred(),c=new AbortController();let calls=0;
- h.gatherInner=async()=>{calls++;await gate.promise;return bundle('old');};
- const first=h.gather('old',{signal:c.signal});const rejected=assert.rejects(first,SearchCancelledError);c.abort();await rejected;gate.resolve();
+ const {h,launched}=gatherHarness(),gate=deferred(),entered=deferred(),c=new AbortController();let calls=0;
+ h.gatherInner=async()=>{calls++;entered.resolve();await gate.promise;return bundle('old');};
+ const first=h.gather('old',{signal:c.signal});const rejected=assert.rejects(first,SearchCancelledError);await entered.promise;c.abort();await rejected;gate.resolve();
  await assert.rejects(h.gather('never start',{signal:c.signal}),SearchCancelledError);
  assert.equal(calls,1);assert.equal(launched.length,0);
 });

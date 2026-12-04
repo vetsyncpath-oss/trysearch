@@ -149,6 +149,14 @@ export interface LibraryBundle {
 // "[HYBRID-CONTEXT]" inside LibraryCursor.
 
 export interface LibraryCursor {
+    /** Runtime progress of the background corpus scan for this cursor. */
+    searchCoverage?: {
+        status: 'running' | 'complete' | 'partial' | 'cancelled';
+        filesFinished: number;
+        filesTotal: number;
+        bodyUnavailable: number;
+        parentRemaining?: number;
+    };
     /** Candidate shelf is available but no source has been opened yet. */
     shelfOnly?: boolean;
     comparisonParticipants?: [string, string];

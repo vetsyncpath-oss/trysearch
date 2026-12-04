@@ -108,11 +108,11 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     // bounded so a negative parent sweep cannot indefinitely delay body search.
     const prioritized = allRoutes.some(c => Number.isFinite(c.parentRoutePriority));
     let generic = 0;
-    const eligibleRoutes = prioritized ? allRoutes.filter(c =>
+    const eligibleRoutes = prioritized && !qs.exhaustiveCoverage ? allRoutes.filter(c =>
         (c.parentRoutePriority ?? 0) > 0 || generic++ < 96) : allRoutes;
     execution?.diagnostics?.record('parents.queue', {
         candidates: candidates.length, distinctRoutes: allRoutes.length, eligible: eligibleRoutes.length,
-        beyondBroadBudget: allRoutes.length - eligibleRoutes.length, genericBudget: prioritized ? 96 : null,
+        beyondBroadBudget: allRoutes.length - eligibleRoutes.length, genericBudget: prioritized && !qs.exhaustiveCoverage ? 96 : null,
         required: required.map(i => concepts[i].source), driver: plan.driver?.concept.source,
     });
     const ranked = eligibleRoutes.slice(0, background ? eligibleRoutes.length : PARENT_BODY_LIMITS.candidates);
@@ -412,9 +412,9 @@ export async function verifyParentBodyCandidates(host: LibraryRetriever, candida
     // instead of silently discarding the routes after the foreground budget.
     const target = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundResults;
     const lookahead = fullPass ? Infinity : PARENT_BODY_LIMITS.foregroundLookahead;
-    const progressiveBackground = background && prioritized && !qs.parentBodyFullPass;
+    const progressiveBackground = background && (prioritized || qs.exhaustiveCoverage) && !qs.parentBodyFullPass;
     let result = progressiveBackground
-        ? await run(PARENT_BODY_LIMITS.foregroundResults, PARENT_BODY_LIMITS.foregroundLookahead, true, 12)
+        ? await run(PARENT_BODY_LIMITS.foregroundResults, PARENT_BODY_LIMITS.foregroundLookahead, true, qs.exhaustiveCoverage ? 4 : 12)
         : await run(target, lookahead, fullPass, fullPass ? Infinity : PARENT_BODY_LIMITS.candidates);
     // A changed file may invalidate the initial successes during another await.
     // Do not turn that into a zero-hit result while other routes remain unchecked.

@@ -3,6 +3,7 @@ import type { ShelfEntry, LibraryCursor } from './LibraryRetrieverTypes';
 
 /** Keep a cloned cursor on its selected chapter when a background shelf is reordered. */
 export function syncExpandedShelf(target: LibraryCursor, source: LibraryCursor): void {
+    if (source.searchCoverage) target.searchCoverage = source.searchCoverage;
     if (target === source) return;
     const previous = target.shelf?.[target.currentIndex];
     target.shelf = source.shelf;

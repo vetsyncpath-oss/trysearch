@@ -1,0 +1,104 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { load } = require('./runtime.cjs');
+
+const { SearchExecution } = load('library/SearchExecution');
+const { LibraryExtendedPass } = load('library/LibraryExtendedPass');
+const concept = { source: 'острая задержка мочи', terms: ['острая задержка мочи', 'задержка мочи'], class: 'nosology', isMain: true };
+const paths = Array.from({ length: 45 }, (_, i) => `book-${i}.translations.md`);
+
+function fixture() {
+    const calls = [];
+    const cursor = { shelf: [], cursorId: 'cursor', searchCoverage: { status: 'running', filesFinished: 0, filesTotal: 0, bodyUnavailable: 0 } };
+    const bundle = { source: 'library', cursor };
+    const qs = { se: { deferredDomainRound2: true }, execution: new SearchExecution(), resolvedConcepts: [concept] };
+    let remaining = 4;
+    const host = {
+        translationIndex: { getAllTransPathsSync: () => paths },
+        intake: { detectDomainsFromConcepts: () => ['nephrology'] },
+        bodyContour: { searchDomainShelfEntries: async (concepts, opts, terms, state, selected, exhaustive) => {
+            calls.push(['body', selected]);
+            assert.equal(exhaustive, true);
+            return [];
+        } },
+        expansionReadyCallbacks: new Set([(_cursor, n) => calls.push(['published', n])]),
+    };
+    const pass = new LibraryExtendedPass(host);
+    pass.resolveDomainScope = async () => {
+        calls.push(['domain']);
+        return { scopeTransPaths: new Set(paths.slice(-2)) };
+    };
+    pass.runDeferredExtendedPass = async () => {
+        calls.push(['parent']);
+        remaining--;
+        qs.parentBodyContinuation = { hasPending: () => remaining > 0 };
+        return 0;
+    };
+    const ctx = { concepts: [concept], opts: {}, scoreTokens: [], qs, minHits: 1 };
+    return { calls, cursor, bundle, qs, pass, ctx, host };
+}
+
+test('an early text batch runs before domain resolution and the whole corpus is covered', async () => {
+    const f = fixture();
+    f.cursor.shelf.push({ outlinePath: 'first.md', heading: 'First', retrievalQuality: { status: 'direct' } });
+    await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, true);
+    assert.deepEqual(f.calls.map(([lane]) => lane), ['body', 'parent', 'domain', 'body', 'parent', 'body', 'parent', 'parent', 'published']);
+    const files = f.calls.filter(([lane]) => lane === 'body').flatMap(([, batch]) => batch);
+    assert.deepEqual(files.slice(0, 20), paths.slice(0, 20));
+    assert.deepEqual(files.slice(20, 22), paths.slice(-2));
+    assert.equal(files.length, paths.length);
+    assert.equal(new Set(files).size, paths.length);
+    assert.deepEqual(f.cursor.searchCoverage, {
+        status: 'complete', filesFinished: 45, filesTotal: 45, bodyUnavailable: 0, parentRemaining: 0,
+    });
+});
+
+test('a failed batch leaves coverage partial and later files still run', async () => {
+    const f = fixture();
+    const work = f.host.bodyContour.searchDomainShelfEntries;
+    f.host.bodyContour.searchDomainShelfEntries = (...args) =>
+        f.calls.length === 0 ? (f.calls.push(['failed']), Promise.reject(Error('read failed'))) : work(...args);
+    await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, false);
+    assert.deepEqual(f.calls.map(([lane]) => lane), ['failed', 'domain', 'body', 'body', 'published']);
+    assert.equal(f.cursor.searchCoverage.bodyUnavailable, 20);
+    assert.equal(f.cursor.searchCoverage.status, 'partial');
+});
+
+test('replacing a cursor during the body batch prevents publication and further reads', async () => {
+    const f = fixture();
+    f.host.bodyContour.searchDomainShelfEntries = async () => {
+        f.calls.push(['read']);
+        f.bundle.cursor = { shelf: [] };
+        return [];
+    };
+    await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, true);
+    assert.deepEqual(f.calls, [['read']]);
+    assert.equal(f.cursor.searchCoverage.status, 'cancelled');
+});
+
+test('explicit book and library-only modes never schedule global coverage', () => {
+    const f = fixture();
+    assert.equal(f.pass.maybeLaunchLibraryCoverage(f.qs, f.bundle, { forceBook: 'known.md' }), false);
+    assert.equal(f.pass.maybeLaunchLibraryCoverage(f.qs, f.bundle, { forceLibraryMode: true }), false);
+});
+
+test('a later translation adds a subject-backed partial chapter even with a direct primary hit', async () => {
+    const f = fixture();
+    const primary = { outlinePath: 'first.md', heading: 'Первый результат', retrievalQuality: { status: 'direct' }, score: 100 };
+    f.cursor.shelf.push(primary);
+    f.cursor.currentIndex = 0;
+    f.host.shelfAssembly = { preResolveShelfTranslations: async () => {} };
+    const partial = {
+        outlinePath: 'later.md', heading: 'Нарушения мочеиспускания', score: 40,
+        retrievalQuality: {
+            status: 'partial', reason: 'missing-required-concepts',
+            matched: ['острая задержка мочи'], missing: ['острый'], weak: [],
+        },
+    };
+    f.host.bodyContour.searchDomainShelfEntries = async (_concepts, _opts, _terms, _qs, selected) =>
+        selected.includes(paths[20]) ? [partial] : [];
+    await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, false);
+    assert.deepEqual(f.cursor.shelf.map(r => r.outlinePath), ['first.md', 'later.md']);
+    assert.equal(f.cursor.shelf[f.cursor.currentIndex], primary);
+    assert.ok(f.calls.some(([event, amount]) => event === 'published' && amount === 1));
+});
