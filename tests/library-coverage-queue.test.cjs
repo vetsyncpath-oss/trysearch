@@ -107,6 +107,7 @@ test('a later translation adds a subject-backed partial chapter even with a dire
 test('the foreground returns before coverage starts and the first batch can populate the shelf', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const f = fixture();
+    f.qs.execution = new SearchExecution(undefined, Infinity);
     f.qs.extendedPassTried = true;
     f.host.shelfAssembly = { preResolveShelfTranslations: async () => {} };
     let published;
@@ -128,9 +129,12 @@ test('the foreground returns before coverage starts and the first batch can popu
 test('cancellation before the first turn keeps coverage from opening files', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const f = fixture();
+    const events = [];
+    f.qs.execution.diagnostics = { record: (stage, data) => events.push([stage, data.status]) };
     assert.equal(f.pass.maybeLaunchLibraryCoverage(f.qs, f.bundle, {}), true);
     f.qs.execution.cancel();
     t.mock.timers.tick(0);
     assert.deepEqual(f.calls, []);
     assert.equal(f.cursor.searchCoverage.status, 'cancelled');
+    assert.deepEqual(events, [['coverage.terminal', 'cancelled']]);
 });

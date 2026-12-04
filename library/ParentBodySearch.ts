@@ -22,13 +22,14 @@ export const PARENT_BODY_LIMITS = Object.freeze({ candidates: 48, pages: 120, ba
 
 /** Preserve score order within each book; one book cannot consume the whole budget. */
 export function parentBodyCandidates<T extends {
-    filePath: string; heading: string; headingRaw?: string; score: number; parentRoutePriority?: number;
+    filePath: string; heading: string; headingRaw?: string; score: number; parentRoutePriority?: number; relatedTopic?: boolean;
 }>(candidates: readonly T[], limit: number = PARENT_BODY_LIMITS.candidates): T[] {
     if (limit <= 0) return [];
     const byTier = new Map<number, Map<string, T[]>>([[2, new Map()], [1, new Map()], [0, new Map()]]);
     const seen = new Set<string>();
     const priority = (candidate: T) => candidate.parentRoutePriority ?? 0;
-    const ranked = [...candidates].sort((a, b) => priority(b) - priority(a) || b.score - a.score);
+    const ranked = [...candidates].sort((a, b) => priority(b) - priority(a)
+        || Number(b.relatedTopic === true) - Number(a.relatedTopic === true) || b.score - a.score);
     for (const candidate of ranked) {
         const key = resultKey(candidate.filePath, candidate.heading, candidate.headingRaw);
         if (seen.has(key)) continue;

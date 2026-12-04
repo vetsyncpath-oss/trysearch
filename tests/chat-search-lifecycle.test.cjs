@@ -8,7 +8,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 function makeChat(registry) {
     const Chat = methodClass('chat/ChatView.ts', 'ChatView', [
-        'clearConversation', 'cancelLibrarySearch', 'removeMessagesFrom', 'applyExpansionToCursor',
+        'clearConversation', 'cancelLibrarySearch', 'removeMessagesFrom', 'applyExpansionToCursor', 'stopProcessing',
     ], {
         Notice: class {},
         resetSession: () => ({ sources: [] }),
@@ -126,4 +126,25 @@ test('continuous interaction gives concurrent readers a single short pause', asy
     t.mock.timers.tick(8);
     await readers;
     assert.equal(background.stats().yields, 1);
+});
+
+test('Stop cancels generation and the owning library queue while preserving other channels', () => {
+    const registry = new SearchExecutionRegistry();
+    const search = registry.begin('chat:1');
+    const other = registry.begin('chat:2');
+    const chat = makeChat(registry);
+    const request = new AbortController();
+    const stopped = [];
+    chat.isProcessing = true;
+    chat.activeBotMsgId = 'result';
+    chat.messages[1].isLoading = true;
+    chat.activeRequestController = request;
+    chat.updateUIMessage = (...args) => stopped.push(args);
+    chat.setLoadingState = () => {};
+    chat.stopProcessing();
+    assert.equal(search.signal.aborted, true);
+    assert.equal(request.signal.aborted, true);
+    assert.equal(other.signal.aborted, false);
+    assert.equal(chat.librarySearchScope.signal.aborted, false);
+    assert.deepEqual(stopped, [['result', '_Остановлено пользователем._', false]]);
 });

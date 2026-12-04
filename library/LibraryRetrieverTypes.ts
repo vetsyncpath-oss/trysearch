@@ -352,6 +352,8 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    /** Specific broader heading awaiting original-query proof. */
+    relatedTopic?: boolean;
     /** A fallback candidate shown only to fill a small shelf. */
     isWeakAlternative?: boolean;
     /** Candidate was not yet checked against the actual source. */
@@ -738,6 +740,7 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    relatedTopic?: boolean;
     indexPageHints?: { translationPath: string; from: number; to: number; pages: number[] };
     resolvedPageProof?: { pdfPath: string; translationPath: string; page: number; text: string; current: () => boolean };
     headingChain?: string[];

@@ -148,7 +148,7 @@ export class LibraryUIController {
             const button = group.createEl('button', { cls: 'ai-lib-pill-btn is-standalone',
                 attr: { title: `Кандидаты для проверки: ${footer.shelfSize}. Соответствие запросу может быть неполным.` } });
             button.createSpan({ cls: 'pill-emoji', text: '📚' });
-            button.createSpan({ cls: 'pill-label', text: 'Полка' });
+            button.createSpan({ cls: 'pill-label', text: footer.cursor?.searchCoverage?.status === 'running' ? 'Полка · поиск идёт' : 'Полка' });
             button.onclick = (e: MouseEvent) => { e.stopPropagation(); this.toggleBooksDropdown(footerEl, footer, msgId); };
             this.makeLabeledButton(group, 'search', '', 'Полный глубокий поиск по переводам PDF; может занять продолжительное время.',
                 () => this.view.handleForceDeepSearch(msgId));
@@ -327,7 +327,7 @@ export class LibraryUIController {
                 },
             });
             shelfBtn.createSpan({ cls: 'pill-emoji', text: '📚' });
-            shelfBtn.createSpan({ cls: 'pill-label', text: 'Полка' });
+            shelfBtn.createSpan({ cls: 'pill-label', text: footer.cursor?.searchCoverage?.status === 'running' ? 'Полка · поиск идёт' : 'Полка' });
 
             shelfBtn.onclick = (e: MouseEvent) => {
                 e.stopPropagation();
@@ -1200,6 +1200,9 @@ export class LibraryUIController {
             }
             // (3) Обновить tooltip кнопки (размер полки изменился).
             if (shelfBtn instanceof HTMLElement && footer.shelf) {
+                const label = shelfBtn.querySelector('.pill-label');
+                const searching = footer.cursor?.searchCoverage?.status === 'running';
+                if (label) label.textContent = searching ? 'Полка · поиск идёт' : 'Полка';
                 const coverage = footer.cursor?.searchCoverage;
                 const coverageNote = coverage
                     ? `Обход переводов: ${coverage.filesFinished}/${coverage.filesTotal}`
@@ -1892,7 +1895,9 @@ export class LibraryUIController {
         } else {
             headingEl.setText(displayHeading);
         }
-        if (!entry.isWeakAlternative && !entry.needsSourceCheck && entry.retrievalQuality?.status === 'partial') {
+        if (entry.retrievalQuality?.reason === 'related-heading') {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Близкая тема' });
+        } else if (!entry.isWeakAlternative && !entry.needsSourceCheck && entry.retrievalQuality?.status === 'partial') {
             headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Частичное совпадение' });
         }
         if (hasNoTranslation) {

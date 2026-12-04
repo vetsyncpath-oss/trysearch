@@ -55,3 +55,17 @@ test('preview translation status distinguishes an incomplete map from a proven m
  const entries=[{pdfLinktext:'book.pdf',hasTranslation:false,pageCount:10},{transFilePath:trans.path}];
  await n.preResolveShelfTranslations(entries);assert.equal(entries[0].hasTranslation,undefined);assert.equal(entries[1].hasTranslation,true);
 });
+
+
+test('page context delegates translation readiness to the bounded file resolver', async () => {
+ const Helper = methodClass('pdf/PdfTranslationHelper.ts', 'PdfTranslationHelper', ['getTranslationContext'], { TFile });
+ const helper = new Helper();
+ helper.getPlugin = () => ({ get isReady() { assert.fail('redundant unbounded readiness wait'); } });
+ const pdf = new TFile('book.pdf');
+ helper.findTranslationFile = async file => {
+  assert.equal(file, pdf);
+  return null;
+ };
+ helper.logDebug = () => {};
+ assert.equal(await helper.getTranslationContext({}, pdf), null);
+});

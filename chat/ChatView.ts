@@ -1466,25 +1466,7 @@ export class ChatView extends ItemView {
         this.stopButton = rightActions.createDiv({ cls: 'ai-chat-input-action is-stop' });
         setIcon(this.stopButton, 'square');
         this.stopButton.style.display = 'none';
-        this.stopButton.onclick = () => {
-            this.isProcessing = false;
-            this.plugin.agentManager?.cancelActiveRequest?.();
-            // [CHAT-P0-1 FIX] Abort the active HTTP request to stop token consumption.
-            // Without this, the API call continues consuming tokens even after Stop.
-            if (this.activeRequestController) {
-                this.activeRequestController.abort();
-                this.activeRequestController = null;
-            }
-            // [BUGFIX CV-AUDIT-6] Cancel topics generation — without this,
-            // topicsGenerating stays true and blocks all subsequent sends
-            // with no UI way to cancel it.
-            if (this.topicsGenerating) {
-                this.topicsGenerating = false;
-                new Notice('Topics generation stopped');
-            }
-            this.setLoadingState(false);
-            new Notice("Processing stopped");
-        };
+        this.stopButton.onclick = () => this.stopProcessing();
 
         this.sendButton = rightActions.createDiv({ cls: 'ai-chat-input-action is-send' });
         setIcon(this.sendButton, 'send');
@@ -4586,6 +4568,24 @@ export class ChatView extends ItemView {
 
     private isLibraryInteractionActive(): boolean {
         return Date.now() - this.lastChatInputAt < 120 || this.libraryUI?.isShelfInteracting() === true;
+    }
+
+    private stopProcessing(): void {
+        const botMsgId = this.activeBotMsgId;
+        this.isProcessing = false;
+        this.cancelLibrarySearch();
+        this.plugin.agentManager?.cancelActiveRequest?.();
+        this.activeRequestController?.abort();
+        this.activeRequestController = null;
+        if (botMsgId && this.messages.some(message => message.id === botMsgId && message.isLoading)) {
+            this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
+        }
+        if (this.topicsGenerating) {
+            this.topicsGenerating = false;
+            new Notice('Topics generation stopped');
+        }
+        this.setLoadingState(false);
+        new Notice('Processing stopped');
     }
 
     private cancelLibrarySearch(reopen = true): void {

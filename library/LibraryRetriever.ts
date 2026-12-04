@@ -1,5 +1,5 @@
 import { SearchDiagnosticsStore } from './SearchDiagnostics';
-import { completeSearchBundle, freshSearchBundle, validateSearchBundle } from './RetrievalQuality';
+import { completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
@@ -918,6 +918,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     shelf: bundle?.cursor?.shelf?.slice(0, 30).map(e => ({
                         heading: e.heading, path: e.outlinePath, quality: e.retrievalQuality?.status,
                         reason: e.retrievalQuality?.reason, parent: e.parentCandidate,
+                        score: e.score, rawScore: e.rawScore, scoreOrigin: e.scoreOrigin,
+                        qualityRank: qualityRank(e.retrievalQuality), proximity: e.retrievalQuality?.proximity?.level,
+                        topicAligned: e.retrievalQuality?.topicAligned,
                     })),
                 });
                 trace.diagnostics.finish(snapshot);

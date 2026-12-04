@@ -1,3 +1,4 @@
+import { isRelatedNeoplasmHeading } from './RelatedTopic';
 import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { CANDIDATE_PAGE_READ_LIMIT, verifyCandidatePages } from './CandidatePageProof';
@@ -966,6 +967,47 @@ export class LibraryExtendedPass {
             providerRows: results.length, candidates: candidates.length, parents: parentNames,
             specificParents: specificParents.map(c => c.source), tiers: routeCounts, highPriority,
         }, routeCounts);
+        // Preserve anatomically specific neoplasm headings while their original
+        // diagnosis is still awaiting page verification.
+        const requirements = searchRequirements(concepts, originalQs);
+        const originalQuery = originalQs.roleTelemetry?.tokens.map(token => token.token).join(' ') ?? '';
+        const related: Candidate[] = [];
+        for (const candidate of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+            if (!isRelatedNeoplasmHeading(candidate.heading, candidate.headingChain ?? [], concepts)) continue;
+            const headingQuality = assessRetrieval(candidate.heading, '', requirements, originalQuery);
+            if (headingQuality.reason === 'species-conflict' || headingQuality.reason === 'opposite-direction') continue;
+            candidate.relatedTopic = true;
+            related.push({
+                ...candidate,
+                relatedTopic: true,
+                queryEvidence: 'related',
+                sectionText: '',
+                originalBodyEvidence: undefined,
+                resolvedPageProof: undefined,
+                retrievalQuality: { ...headingQuality, reason: 'related-heading' },
+            });
+        }
+        if (related.length) {
+            const previous = originalQs.shelfCandidates ?? [];
+            const protectedKeys = new Set(previous.filter(candidate =>
+                candidate.retrievalQuality?.status === 'direct'
+                || (candidate.originalBodyEvidence?.status === 'confirmed'
+                    && candidate.originalBodyEvidence.current?.() === true)
+                || candidate.resolvedPageProof?.current?.() === true,
+            ).map(candidate => resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+            const reserve = related.filter(candidate => !protectedKeys.has(
+                resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+            const newKeys = new Set(reserve.map(candidate => resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+            originalQs.shelfCandidates = [...reserve, ...previous.filter(candidate =>
+                !newKeys.has(resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)))].slice(0, 96);
+            qs.execution?.diagnostics?.record('parents.related-headings', {
+                count: related.length, examples: related.slice(0, 8).map(candidate => ({
+                    heading: candidate.heading, file: candidate.filePath,
+                })),
+            });
+        }
         const verified = await this.verifyParentBodies(candidates, concepts, originalQs, opts, scoreTokens, parentConcepts);
         trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: verified?.length ?? 0 });
         return verified;
@@ -2021,6 +2063,10 @@ export class LibraryExtendedPass {
             this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
             qs.execution?.diagnostics?.record('shelf.body-publication', {
                 newRows: added.length, proofUpdates: updated, shelf: cursor.shelf.length,
+                examples: added.slice(0, 6).map(entry => ({
+                    heading: entry.heading, path: entry.outlinePath, score: entry.score,
+                    quality: entry.retrievalQuality?.status, reason: entry.retrievalQuality?.reason,
+                })),
             }, { newRows: added.length, proofUpdates: updated });
             DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
@@ -2056,7 +2102,12 @@ export class LibraryExtendedPass {
             parentRemaining: pendingProof?.remaining,
         };
         const cancelBeforeStart = () => {
-            if (cursor.searchCoverage?.status === 'running') cursor.searchCoverage.status = 'cancelled';
+            const coverage = cursor.searchCoverage;
+            if (coverage?.status !== 'running') return;
+            coverage.status = 'cancelled';
+            qs.execution?.diagnostics?.record('coverage.terminal', {
+                ...coverage, shelf: cursor.shelf.length, scheduler: qs.execution.stats(),
+            });
         };
         qs.execution?.signal.addEventListener('abort', cancelBeforeStart, { once: true });
         // Give the foreground result an event-loop turn before the first text batch.
@@ -2577,7 +2628,9 @@ export class LibraryExtendedPass {
                 }
             }
             if (ctx.opts.forceBook && candidates) candidates = candidates.filter(c => c.filePath === ctx.opts.forceBook);
-            if (!candidates || candidates.length === 0) {
+            const relatedCandidates = (ctx.qs.shelfCandidates ?? []).filter(candidate =>
+                candidate.relatedTopic && (!ctx.opts.forceBook || candidate.filePath === ctx.opts.forceBook));
+            if ((!candidates || candidates.length === 0) && !relatedCandidates.length) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: расширений не найдено', { durationMs: Date.now() - t0 });
                 if (parentStatusChanged && cursor && bundle.cursor === cursor) {
                     this.host._lastExpansion = { cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
@@ -2611,7 +2664,25 @@ export class LibraryExtendedPass {
             }
             const requirements = searchRequirements(ctx.concepts, ctx.qs);
             const query = ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            candidates ??= [];
             let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, requirements, query);
+            const shelfKeys = new Set([...cursor.shelf, ...newEntries].map(shelfEntryKey));
+            for (const candidate of relatedCandidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                const entry: ShelfEntry = {
+                    outlinePath: candidate.filePath, bookName: candidate.noteName,
+                    heading: candidate.heading, headingRaw: candidate.headingRaw,
+                    headingChain: candidate.headingChain, kind: candidate.kind,
+                    score: candidate.score, relatedTopic: true, needsSourceCheck: true,
+                    isWeakAlternative: true, queryEvidence: 'related', extendedPass: true,
+                    retrievalQuality: candidate.retrievalQuality,
+                };
+                const key = shelfEntryKey(entry);
+                if (shelfKeys.has(key)) continue;
+                shelfKeys.add(key);
+                newEntries.push(entry);
+            }
             // [HOTFIX-9/FIX-1] Бейджи «без перевода» для новых записей — тот же
             // fast-path, что и для родной полки (extractPdfWikilink из заголовка).
             if (newEntries.length) try {
@@ -2655,6 +2726,12 @@ export class LibraryExtendedPass {
                 entry.matchExcerpt = quality.evidence || support || undefined;
                 entry.mapRescuePages = proof.pages.map(p => p.page);
                 entry.queryEvidence = candidate.queryEvidence;
+                if (quality.status === 'direct') {
+                    entry.needsSourceCheck = false;
+                    entry.isWeakAlternative = false;
+                    entry.relatedTopic = false;
+                    entry.parentCandidate = candidate.parentCandidate;
+                }
                 updated++;
             }
             if (!newEntries.length && !updated && !parentStatusChanged) return 0;
@@ -2664,7 +2741,12 @@ export class LibraryExtendedPass {
             const currentEntry = cursor.currentIndex >= 0 ? cursor.shelf[cursor.currentIndex] : undefined;
             const parentPositions = cursor.shelf.flatMap((entry, index) => entry.parentCandidate ? [index] : []);
             const parentRows = parentPositions.map(index => cursor.shelf[index]);
-            parentRows.sort((a, b) => compareEvidencePriority(a, b));
+            parentRows.sort((a, b) => {
+                const strength = (entry: ShelfEntry) => entry.originalBodyEvidence?.status === 'confirmed'
+                    && entry.originalBodyEvidence.current?.() === true
+                    ? entry.originalBodyEvidence.parentProximity?.level ?? 0 : 0;
+                return strength(b) - strength(a) || compareEvidencePriority(a, b);
+            });
             parentPositions.forEach((position, index) => { cursor.shelf[position] = parentRows[index]; });
             if (currentEntry) cursor.currentIndex = cursor.shelf.indexOf(currentEntry);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };

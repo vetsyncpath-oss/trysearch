@@ -864,16 +864,8 @@ export class PdfTranslationHelper {
             return null;
         }
 
-        try {
-            await plugin.isReady;
-        } catch (e) {
-            DebugLogger.pdf.warn('translation plugin isReady rejected', {
-                pdfPath: pdfFile.path,
-                error: e instanceof Error ? e.message : String(e),
-            });
-            return null;
-        }
-
+        // File resolution already bounds readiness on the slow path. An
+        // available mapped translation can be used while the plugin starts.
         const translationFile = await this.findTranslationFile(pdfFile);
         if (!translationFile) {
             this.logDebug(
