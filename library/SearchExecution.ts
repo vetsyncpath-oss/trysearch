@@ -37,6 +37,8 @@ export function waitForSearch<T>(promise: Promise<T>, signal?: AbortSignal): Pro
 
 const now = () => typeof performance !== 'undefined' ? performance.now() : Date.now();
 let nextRequestId = 0;
+const INTERACTIVE_SLICE_MS = 4;
+const INTERACTIVE_YIELD_MS = 8;
 
 /** A per-request budget shared by original, parent and deferred rounds. */
 export class SearchExecution {
@@ -53,6 +55,7 @@ export class SearchExecution {
     private unlink?: () => void;
     private nextInteractionCheckAt = 0;
     private interactionWaitMs = 0;
+    private pendingYield?: Promise<void>;
 
     constructor(external?: AbortSignal, private sliceBudgetMs = 8,
         private isInteractionActive?: () => boolean) {
@@ -66,7 +69,7 @@ export class SearchExecution {
     check(): void { if (this.signal.aborted) throw new SearchCancelledError(this.requestId); }
     cancel(): void { this.controller.abort(); this.unlink?.(); this.unlink = undefined; }
     forkBackground(isInteractionActive: () => boolean): SearchExecution {
-        const background = new SearchExecution(this.signal, 4, isInteractionActive);
+        const background = new SearchExecution(this.signal, 8, isInteractionActive);
         background.diagnostics = this.diagnostics;
         return background;
     }
@@ -74,8 +77,11 @@ export class SearchExecution {
     needsYield(): boolean {
         this.check();
         const current = now();
-        return this.sliceWorkMs + current - this.sliceStart >= this.sliceBudgetMs
-            || (current >= this.nextInteractionCheckAt && this.isInteractionActive?.() === true);
+        const active = this.isInteractionActive?.() === true;
+        const budget = active ? Math.min(this.sliceBudgetMs, INTERACTIVE_SLICE_MS) : this.sliceBudgetMs;
+        return this.pendingYield !== undefined
+            || this.sliceWorkMs + current - this.sliceStart >= budget
+            || (active && current >= this.nextInteractionCheckAt);
     }
     private observe(): void {
         const current = now();
@@ -84,20 +90,22 @@ export class SearchExecution {
         this.sliceStart = current;
     }
     async yield(): Promise<void> {
-        this.check(); this.observe(); this.yielded++;
-        if (now() >= this.nextInteractionCheckAt && this.isInteractionActive?.()) {
-            const start = now();
-            // Give input and paint a turn, then allow a short slice even while
-            // interaction is continuous so automatic search still makes progress.
-            for (let attempt = 0; attempt < 3 && this.isInteractionActive(); attempt++) {
-                await this.waitForTimer(16);
-            }
-            this.interactionWaitMs += now() - start;
-            this.nextInteractionCheckAt = now() + this.sliceBudgetMs;
-        } else {
-            await this.waitForTimer(0);
-        }
-        this.sliceWorkMs = 0; this.sliceStart = now(); this.check();
+        this.check();
+        // Parallel readers share one event-loop pause and one work budget.
+        this.pendingYield ??= this.pauseForEventLoop().finally(() => { this.pendingYield = undefined; });
+        await this.pendingYield;
+        this.check();
+    }
+    private async pauseForEventLoop(): Promise<void> {
+        this.observe();
+        this.yielded++;
+        const active = this.isInteractionActive?.() === true;
+        const start = now();
+        await this.waitForTimer(active ? INTERACTIVE_YIELD_MS : 0);
+        if (active) this.interactionWaitMs += now() - start;
+        this.nextInteractionCheckAt = active ? now() + INTERACTIVE_SLICE_MS : 0;
+        this.sliceWorkMs = 0;
+        this.sliceStart = now();
     }
     private async waitForTimer(delay: number): Promise<void> {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -122,6 +130,7 @@ export class SearchExecution {
     stats() {
         return { requestId: this.requestId, cancelled: this.signal.aborted,
             elapsedMs: now() - this.startedAt, waits: this.waits, yields: this.yielded,
+            interactionWaitMs: this.interactionWaitMs,
             maxObservedSliceMs: this.maxObservedSliceMs };
     }
 }

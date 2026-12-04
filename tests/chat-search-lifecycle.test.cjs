@@ -117,3 +117,13 @@ test('background execution yields to interaction and still returns all steps in 
     assert.ok(background.getInteractionWaitMs() > 0);
     assert.equal(execution.stats().yields, 0);
 });
+
+
+test('continuous interaction gives concurrent readers a single short pause', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const background = new SearchExecutionRegistry().begin('chat:1').forkBackground(() => true);
+    const readers = Promise.all([background.yield(), background.yield()]);
+    t.mock.timers.tick(8);
+    await readers;
+    assert.equal(background.stats().yields, 1);
+});

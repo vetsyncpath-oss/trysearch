@@ -44,8 +44,8 @@ test('an early text batch runs before domain resolution and the whole corpus is 
     await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, true);
     assert.deepEqual(f.calls.map(([lane]) => lane), ['body', 'parent', 'domain', 'body', 'parent', 'body', 'parent', 'parent', 'published']);
     const files = f.calls.filter(([lane]) => lane === 'body').flatMap(([, batch]) => batch);
-    assert.deepEqual(files.slice(0, 20), paths.slice(0, 20));
-    assert.deepEqual(files.slice(20, 22), paths.slice(-2));
+    assert.deepEqual(files.slice(0, 6), paths.slice(0, 6));
+    assert.deepEqual(files.slice(6, 8), paths.slice(-2));
     assert.equal(files.length, paths.length);
     assert.equal(new Set(files).size, paths.length);
     assert.deepEqual(f.cursor.searchCoverage, {
@@ -60,7 +60,7 @@ test('a failed batch leaves coverage partial and later files still run', async (
         f.calls.length === 0 ? (f.calls.push(['failed']), Promise.reject(Error('read failed'))) : work(...args);
     await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, false);
     assert.deepEqual(f.calls.map(([lane]) => lane), ['failed', 'domain', 'body', 'body', 'published']);
-    assert.equal(f.cursor.searchCoverage.bodyUnavailable, 20);
+    assert.equal(f.cursor.searchCoverage.bodyUnavailable, 6);
     assert.equal(f.cursor.searchCoverage.status, 'partial');
 });
 
@@ -101,4 +101,36 @@ test('a later translation adds a subject-backed partial chapter even with a dire
     assert.deepEqual(f.cursor.shelf.map(r => r.outlinePath), ['first.md', 'later.md']);
     assert.equal(f.cursor.shelf[f.cursor.currentIndex], primary);
     assert.ok(f.calls.some(([event, amount]) => event === 'published' && amount === 1));
+});
+
+
+test('the foreground returns before coverage starts and the first batch can populate the shelf', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = fixture();
+    f.qs.extendedPassTried = true;
+    f.host.shelfAssembly = { preResolveShelfTranslations: async () => {} };
+    let published;
+    const firstAddition = new Promise(resolve => { published = resolve; });
+    f.host.expansionReadyCallbacks.add((_cursor, count) => { if (count) published(f.cursor.searchCoverage.filesFinished); });
+    f.host.bodyContour.searchDomainShelfEntries = async (_concepts, _opts, _terms, _qs, selected) => {
+        f.calls.push(['body', selected]);
+        return [{ outlinePath: 'early.md', heading: 'Задержка мочи', score: 40,
+            retrievalQuality: { status: 'direct', matched: [concept.source] } }];
+    };
+    assert.equal(f.pass.maybeLaunchLibraryCoverage(f.qs, f.bundle, {}), true);
+    assert.deepEqual(f.calls, []);
+    t.mock.timers.tick(0);
+    assert.equal(await firstAddition, 6);
+    assert.deepEqual(f.calls.map(([lane]) => lane), ['body', 'published']);
+    f.qs.execution.cancel();
+});
+
+test('cancellation before the first turn keeps coverage from opening files', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = fixture();
+    assert.equal(f.pass.maybeLaunchLibraryCoverage(f.qs, f.bundle, {}), true);
+    f.qs.execution.cancel();
+    t.mock.timers.tick(0);
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.cursor.searchCoverage.status, 'cancelled');
 });

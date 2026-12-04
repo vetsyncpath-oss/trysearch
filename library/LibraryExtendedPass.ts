@@ -2059,6 +2059,7 @@ export class LibraryExtendedPass {
             if (cursor.searchCoverage?.status === 'running') cursor.searchCoverage.status = 'cancelled';
         };
         qs.execution?.signal.addEventListener('abort', cancelBeforeStart, { once: true });
+        // Give the foreground result an event-loop turn before the first text batch.
         scheduleSearchTask(qs.execution, () => {
             qs.execution?.signal.removeEventListener('abort', cancelBeforeStart);
             if (bundle.cursor !== cursor) {
@@ -2068,7 +2069,7 @@ export class LibraryExtendedPass {
             void this.runLibraryCoverage(ctx, bundle, cursor, startParents).catch(error => {
                 if (!isSearchCancelled(error)) DebugLogger.lib?.warn?.('Library coverage failed', { error: String(error) });
             });
-        }, DEFERRED_PASS_START_DELAY_MS);
+        }, 0);
         return true;
     }
 
@@ -2088,12 +2089,14 @@ export class LibraryExtendedPass {
             const domains = qs.se.deferredDomainRound2 !== false
                 ? this.host.intake.detectDomainsFromConcepts(ctx.concepts) : [];
             execution?.diagnostics?.record('coverage.start', { files: paths.length, domains, parentsPending });
+            const firstBatchSize = 6;
             const batchSize = 20;
             const requirements = searchRequirements(ctx.concepts, qs);
-            for (let offset = 0; offset < paths.length || parentsPending; offset += batchSize) {
+            let offset = 0;
+            while (offset < paths.length || parentsPending) {
                 execution?.check();
                 if (bundle.cursor !== cursor) return;
-                if (offset === batchSize && offset < paths.length && domains.length) {
+                if (offset === firstBatchSize && offset < paths.length && domains.length) {
                     // Run the first text batch before resolving domain metadata for the remainder.
                     try {
                         const domain = await awaitSearch(execution, () => this.resolveDomainScope(domains, execution));
@@ -2104,7 +2107,9 @@ export class LibraryExtendedPass {
                         }
                     } catch { execution?.check(); }
                 }
-                const pathsInBatch = paths.slice(offset, offset + batchSize);
+                const limit = offset === 0 ? firstBatchSize : batchSize;
+                const pathsInBatch = paths.slice(offset, offset + limit);
+                offset += pathsInBatch.length;
                 if (pathsInBatch.length) {
                     const bodyQs: QueryState = { ...qs, trace: null, searchIncomplete: undefined };
                     let shelf: ShelfEntry[] = [];
@@ -2152,7 +2157,7 @@ export class LibraryExtendedPass {
         } finally {
             if (coverage.status === 'running') coverage.status = execution?.signal.aborted || bundle.cursor !== cursor
                 ? 'cancelled' : 'partial';
-            execution?.diagnostics?.record('coverage.terminal', { ...coverage, shelf: cursor.shelf.length });
+            execution?.diagnostics?.record('coverage.terminal', { ...coverage, shelf: cursor.shelf.length, scheduler: execution.stats() });
             if (!execution?.signal.aborted && bundle.cursor === cursor) {
                 this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
                 for (const cb of this.host.expansionReadyCallbacks) {
