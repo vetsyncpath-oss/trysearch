@@ -70,7 +70,9 @@ export interface LibraryHit {
 }
 
 export interface SearchIncompleteDetail {
-    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'translation-error' | 'parent-incomplete';
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error'
+        | 'translation-error' | 'parent-incomplete' | 'book-unavailable' | 'book-missing-outline'
+        | 'book-missing-pdf' | 'book-ambiguous-pdf' | 'book-no-translation';
     total: number;
     remaining: number;
 }
@@ -80,6 +82,7 @@ export type SearchIncomplete = SearchIncompleteDetail & { additional?: SearchInc
 export interface LibraryBundle {
     /** At least one body-search pass left part of its scope unchecked. */
     searchIncomplete?: SearchIncomplete;
+    additionalNotes?: { path: string; heading: string; text: string }[];
     /** The two original participants; the instruction is added only at formatting time. */
     comparisonParticipants?: [string, string];
     qualityDiagnostics?: {
@@ -157,6 +160,8 @@ export interface LibraryCursor {
         bodyUnavailable: number;
         parentRemaining?: number;
     };
+    /** This shelf belongs to one explicit, source-scoped book search. */
+    bookSearch?: boolean;
     /** Candidate shelf is available but no source has been opened yet. */
     shelfOnly?: boolean;
     comparisonParticipants?: [string, string];
@@ -352,6 +357,8 @@ export type LibrarySearchPath =
     | 'chapter-explosion'; // кандидаты из explosion-скана заголовков
 
 export interface ShelfEntry {
+    /** Specific broader heading awaiting original-query proof. */
+    relatedTopic?: boolean;
     /** A fallback candidate shown only to fill a small shelf. */
     isWeakAlternative?: boolean;
     /** Candidate was not yet checked against the actual source. */
@@ -585,6 +592,12 @@ export interface LibraryGatherOptions {
     anchorFile?: TFile | null;
     wBook?: number;
     forceBook?: string;
+    /** Search the entire explicitly selected source, never other books. */
+    bookSearch?: boolean;
+    /** @internal Verified exact translation paths for this book search. */
+    bookTranslationPaths?: string[];
+    /** @internal PDF identity checked against the selected outline. */
+    bookPdfPath?: string;
     deepMode?: boolean;
     deep?: LibraryDeepOptions;
     cursor?: LibraryCursor;
@@ -738,6 +751,7 @@ export interface LibraryPluginLike {
 }
 
 export interface Candidate {
+    relatedTopic?: boolean;
     indexPageHints?: { translationPath: string; from: number; to: number; pages: number[] };
     resolvedPageProof?: { pdfPath: string; translationPath: string; page: number; text: string; current: () => boolean };
     headingChain?: string[];

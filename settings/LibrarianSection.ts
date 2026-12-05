@@ -1,3 +1,4 @@
+import { searchCopy } from '../library/SearchCopy';
 /**
  * LibrarianSection.ts — v3 (merged)
  *
@@ -540,7 +541,7 @@ export class LibrarianSection {
             .title('Кэш body search')
             .level('advanced')
             .currentLevel(normalizeLevel(this.plugin.settings.settingsLevel))
-            .desc('Персистентный кеш для поиска по переводам PDF. Ускоряет body search с 5-10 сек до 0.1-0.3 сек. Domain-independent — работает всегда, даже если domain не определён.')
+            .desc(searchCopy.cacheDescription)
             .body(body => {
                 // Status display
                 const statusEl = body.createDiv({ cls: 'body-search-cache-status' });

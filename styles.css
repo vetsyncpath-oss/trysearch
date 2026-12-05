@@ -2267,24 +2267,30 @@ background: var(--nai-tonal-pin, var(--text-success, #469c62));
 (избегаем дублирования tooltips с Obsidian native) */
 
 /* ════════ [SHELF-E] Library Shelf Dropdown ════════ */
+/* [ITER-3 / SHELF-DD-REDESIGN] Редизайн из overlay-ветки: dropdown — flex-колонка
+   (шапка / прокручиваемый список / футер действий), всё на токенах --nai-*.
+   Прежний плоский вариант (max-height: 320px, общий scroll) резал футер
+   действий при длинном списке и не отделял прокрутку списка от шапки. */
 .ai-chat-view .ai-lib-shelf-dropdown {
 margin-top: 0.4em;
-padding: 0.5em;
+padding: 0;
 border: 1px solid var(--background-modifier-border);
-border-radius: 0.4em;
+border-radius: var(--nai-radius-md);
 background: var(--background-primary);
-max-height: 320px;
-overflow-y: auto;
-/* [FIX Audit-UI-2] Горизонтальный скролл для длинных заголовков. */
-overflow-x: auto;
-box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+max-height: min(60vh, 440px);
+display: flex;
+flex-direction: column;
+overflow: hidden;
+box-shadow: var(--nai-shadow-2);
 }
 .ai-chat-view .ai-lib-shelf-dropdown-header {
 display: flex;
-justify-content: space-between;
+flex-wrap: wrap;
+gap: var(--nai-space-1) var(--nai-space-2);
+flex: none;
 align-items: center;
-padding-bottom: 0.4em;
-margin-bottom: 0.4em;
+margin: 0;
+padding: var(--nai-space-2) var(--nai-space-3);
 border-bottom: 1px solid var(--background-modifier-border);
 }
 .ai-chat-view .ai-lib-shelf-dropdown-title {
@@ -2292,21 +2298,37 @@ font-weight: 600;
 font-size: 0.85em;
 color: var(--text-muted);
 }
+.ai-chat-view .ai-lib-shelf-dropdown-header .ai-lib-shelf-search-input {
+flex: 1 1 100%;
+width: auto;
+margin: 0;
+}
 .ai-chat-view .ai-lib-shelf-book-group {
 margin-bottom: 0.5em;
 }
+/* [SHELF-DD-REDESIGN] Заголовок группы-книги: flex-строка (имя + ghost-кнопка
+   поиска), имя не мельче записей под ним; серый чип-фон убран. */
+.ai-chat-view .ai-lib-shelf-book-header {
+display: flex;
+align-items: flex-start;
+gap: 0.4em;
+}
+.ai-chat-view .ai-lib-shelf-book-header .ai-lib-shelf-book-name {
+flex: 1;
+min-width: 0;
+}
 .ai-chat-view .ai-lib-shelf-book-name {
+display: flex;
+align-items: center;
+gap: 6px;
 font-weight: 600;
-font-size: 0.8em;
+/* Заголовок группы не мельче записей под ним (было 0.8em при 0.9em у записей). */
+font-size: 0.95em;
 color: var(--text-accent, var(--text-normal));
-padding: 0.2em 0.3em;
-background: var(--background-secondary, transparent);
-border-radius: 0.3em;
-margin-bottom: 0.15em;
-/* [FIX Audit-UI-3] Перенос + компактный шрифт для длинных имён книг. */
+/* [FIX Audit-UI-3] Перенос длинных имён книг. */
 word-break: break-word;
 white-space: normal;
-line-height: 1.2;
+line-height: 1.25;
 }
 .ai-chat-view .ai-lib-shelf-entry {
 display: flex;
@@ -2501,13 +2523,17 @@ border-radius: 2px;
 padding: 0 2px;
 font-weight: 600;
 }
-/* [SHELF-SEL] Кнопки управления выделением внизу dropdown. */
+/* [SHELF-SEL] Кнопки управления выделением внизу dropdown.
+   [SHELF-DD-REDESIGN] Теперь это фикс-футер flex-колонки: не прокручивается
+   вместе со списком и всегда виден (раньше уезжал за max-height: 320px). */
 .ai-chat-view .ai-lib-shelf-actions {
 display: flex;
 gap: 0.5em;
-padding-top: 0.4em;
-margin-top: 0.4em;
+flex: none;
+margin: 0;
+padding: var(--nai-space-2) var(--nai-space-3);
 border-top: 1px solid var(--background-modifier-border);
+background: var(--background-primary);
 }
 .ai-chat-view .ai-lib-shelf-action-btn {
 flex: 1;
@@ -2622,9 +2648,37 @@ background: var(--background-modifier-hover);
 outline: 2px solid var(--interactive-accent);
 outline-offset: -2px;
 }
+/* [SHELF-DD-REDESIGN] Список — единственная прокручиваемая зона flex-колонки. */
 .ai-chat-view .ai-lib-shelf-list-container {
-max-height: 60vh;
+flex: 1 1 auto;
+min-height: 0;
+max-height: none;
+padding: var(--nai-space-2);
+overflow-x: auto;
 overflow-y: auto;
+}
+/* [SHELF-DD-REDESIGN] Пагинация «Показать ещё» — dashed-ghost, не акцентная кнопка. */
+.ai-chat-view .ai-lib-shelf-show-more {
+display: block;
+width: 100%;
+height: auto;
+margin: var(--nai-space-1) 0;
+padding: 6px var(--nai-space-2);
+background: transparent;
+box-shadow: none;
+border: 1px dashed var(--background-modifier-border);
+border-radius: var(--nai-radius-sm);
+color: var(--text-muted);
+font-size: var(--nai-font-sm);
+cursor: pointer;
+}
+.ai-chat-view .ai-lib-shelf-show-more:hover:not(:disabled) {
+background: var(--background-modifier-hover);
+color: var(--text-normal);
+}
+.ai-chat-view .ai-lib-shelf-show-more:disabled {
+opacity: 0.6;
+cursor: default;
 }
 
 
@@ -3753,4 +3807,158 @@ max-width: none;
 .ai-chat-view .ai-lib-count.is-expansion {
     background: var(--text-success, #4caf50);
     color: var(--background-primary, #fff);
+}
+
+/* [BOOK-SEARCH] chip: explicit one-book search scope */
+.ai-chat-view .ai-book-scope {
+    padding: 0 var(--nai-space-2) var(--nai-space-1);
+}
+.ai-chat-view .ai-book-scope-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    height: 26px;
+    padding: 0 2px 0 var(--nai-space-2);
+    border: 1px solid color-mix(in srgb, var(--interactive-accent) 40%, transparent);
+    border-radius: var(--nai-radius-pill);
+    background: var(--nai-color-accent-soft);
+    font-size: var(--nai-font-sm);
+    line-height: 1;
+}
+.ai-chat-view .ai-book-scope-icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-accent);
+}
+
+/* [BOOK-SEARCH] footer bar: "search all books" action on scoped answers */
+.ai-chat-view .ai-lib-scope-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: var(--nai-space-2);
+    padding-top: var(--nai-space-2);
+    border-top: 1px dashed var(--background-modifier-border);
+    color: var(--text-muted);
+    font-size: var(--nai-font-sm);
+}
+.ai-chat-view .ai-lib-scope-bar-icon {
+    display: inline-flex;
+}
+.ai-chat-view .ai-lib-scope-bar-icon svg {
+    width: 12px;
+    height: 12px;
+}
+.ai-chat-view .ai-lib-scope-bar .ai-lib-search-all-books {
+    margin-left: auto;
+}
+
+/* ══ [ITER-3 / SHELF-DD-REDESIGN] Редизайн полки из overlay-ветки ════════
+   Заголовок группы остаётся видимым при прокрутке длинной книги. */
+.ai-chat-view .ai-lib-shelf-group-header {
+    position: sticky;
+    top: calc(-1 * var(--nai-space-2));
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: var(--nai-space-1);
+    margin-bottom: 2px;
+    padding: 5px var(--nai-space-1) 5px var(--nai-space-2);
+    background: var(--background-secondary);
+    border-left: 3px solid var(--text-accent);
+    border-radius: var(--nai-radius-sm);
+}
+.ai-chat-view .ai-lib-shelf-group-header.ai-lib-shelf-article-name {
+    border-left-color: var(--nai-color-info);
+}
+.ai-chat-view .ai-lib-shelf-group-header .ai-lib-shelf-group-name {
+    flex: 1;
+    min-width: 0;
+}
+.ai-chat-view .ai-lib-shelf-title-icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-muted);
+}
+.ai-chat-view .ai-lib-shelf-top-title .ai-lib-shelf-title-icon {
+    color: var(--text-accent);
+}
+/* Ghost-кнопка «Искать в этой книге» — видна по hover/focus, на touch всегда. */
+.ai-chat-view .ai-lib-shelf-book-search {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: var(--nai-radius-sm);
+    color: var(--text-muted);
+    opacity: 0.6;
+    cursor: pointer;
+    transition: opacity var(--nai-transition-fast), background var(--nai-transition-fast),
+        color var(--nai-transition-fast);
+}
+.ai-chat-view .ai-lib-shelf-book-search svg {
+    width: 14px;
+    height: 14px;
+}
+.ai-chat-view .ai-lib-shelf-group-header:hover .ai-lib-shelf-book-search,
+.ai-chat-view .ai-lib-shelf-book-search:focus-visible {
+    opacity: 1;
+}
+.ai-chat-view .ai-lib-shelf-book-search:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-accent);
+}
+
+/* Секционные заголовки «Книги»/«Статьи»/«Без перевода» — flex с иконкой lucide
+   (заменяет эмодзи: цвет и размер следуют теме Obsidian). */
+.ai-chat-view .ai-lib-shelf-kind-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+/* Под-группировка «Статьи»: teal-текст + teal-кант (токен вместо хардкода). */
+.ai-chat-view .ai-lib-shelf-article-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.95em;
+    line-height: 1.25;
+    color: var(--nai-color-info);
+    padding: 5px var(--nai-space-1) 5px var(--nai-space-2);
+    background: var(--background-secondary);
+    border-left: 3px solid var(--nai-color-info);
+    border-radius: var(--nai-radius-sm);
+    word-break: break-word;
+    white-space: normal;
+}
+.theme-dark .ai-chat-view .ai-lib-shelf-article-name {
+    color: var(--nai-color-info);
+    border-left-color: var(--nai-color-info);
+}
+
+/* Touch: достаточные области нажатия для новых элементов. */
+@media (pointer: coarse) {
+    .ai-chat-view .ai-lib-shelf-book-search {
+        width: 32px;
+        height: 32px;
+        opacity: 1;
+    }
+    .ai-chat-view .ai-lib-shelf-show-more {
+        min-height: 36px;
+    }
+}
+
+/* Низкий экран (телефон в ландшафте): не зажимать список полки в щель. */
+@media (max-height: 520px) {
+    .ai-chat-view .ai-lib-shelf-dropdown {
+        max-height: 85vh;
+    }
 }

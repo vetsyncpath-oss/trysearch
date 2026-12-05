@@ -1,3 +1,4 @@
+import { formatSearchNotice } from './library/SearchCopy';
 import {
     App,
     Editor,
@@ -70,6 +71,7 @@ import { ReferenceStore } from './ReferenceStore';
 import { ReferenceIndexer, classifyFile } from './ReferenceIndexer';
 import { isExcalidrawView } from './TextUtils';
 import { DebugLogger } from './DebugLogger';
+import { installDevLogBridge } from './DevLogBridge';
 import { VariableInputModal } from './modals';
 import {
     SimilarNotesView,
@@ -321,15 +323,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 // с начала, cursor return value был dead data).
                 cursor: opts.cursor,
             });
-            if (bundle?.searchIncomplete) {
-                new Notice(bundle.searchIncomplete.reason === 'provider-timeout'
-                    ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
-                    : bundle.searchIncomplete.reason === 'provider-error'
-                    ? 'Поиск по оглавлениям завершился с ошибкой; найденные источники могут быть неполными.'
-                    : bundle.searchIncomplete.reason === 'parent-incomplete'
-                    ? 'Часть глав, найденных через родительские понятия, не удалось полностью проверить; результаты могут быть неполными.'
-                    : 'Поиск по переводам охватил не все доступные файлы. Повторите поиск после завершения индексации.', 6000);
-            }
+            const searchNotice = formatSearchNotice(bundle?.searchPath, bundle?.searchIncomplete);
+            if (searchNotice && !opts.signal?.aborted) new Notice(searchNotice, 6000);
             if (bundle && (bundle.source !== 'none' || (bundle.cursor?.shelfOnly && bundle.cursor.shelf.length > 0))) {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.
@@ -586,6 +581,25 @@ export default class NoteAIAssistantPlugin extends Plugin {
     // =================================================================================================
     async onload() {
         console.log('🚀 Note AI Assistant plugin loaded');
+
+        // [ITER-3 / DEV-LOG-BRIDGE v2 — АВТОСОКРАЩЕНИЕ] Dev-мост для консоли
+        // (F12): сжатый лог поиска в буфер обмена ПОСТ-ФАКТУМ, без заранее
+        // включённого debugMode. Буфер DebugLogger пишется всегда; мост
+        // (DevLogBridge.ts) схлопывает повторы: серии одинаковых событий →
+        // { count, first, last, distinctArgs }, повторяющиеся
+        // последовательности → cycles[]. Убирается при выгрузке плагина.
+        //   __naiSearchLog()            → сжатый JSON в буфер (Promise)
+        //   __naiSearchLog('lib')       → только события поиска ([Lib]/[Cache]/[Pdf])
+        //   __naiSearchLog('print')     → в консоль (строка), не clipboard
+        //   __naiSearchLog('raw')       → серии с полными raw-массивами
+        //   __naiSearchLog('full')      → БЕЗ сжатия (сырой вид)
+        //   __naiSearchLog('clear')     → очистить буфер
+        //   Флаги комбинируются пробелом: 'lib print', 'lib raw'.
+        // (this as any) — obsidian.d.ts отсутствует в частичном репо, plain
+        // this.register даёт новую TS-диагностику против baseline.
+        (this as any).register(
+            installDevLogBridge(() => this.settings as any)
+        );
 
         // [VAM] Гвард — ПЕРВОЙ операцией onload (гайд §4.3): до загрузки
         // данных, регистрации команд и подписок на workspace. Хук onChange

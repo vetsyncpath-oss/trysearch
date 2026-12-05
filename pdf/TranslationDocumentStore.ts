@@ -29,6 +29,16 @@ export interface TranslationDocument {
 /** One store per vault, independent of the persistent dictionary/postings cache.
  * Views are immutable by convention and keyed by parser/consumer
  * identity plus processing parameters. Different extraction semantics stay separate.
+ *
+ * [TROUBLESHOOT-2026-12-01] Бюджет поднят 24 МБ/16 док → 96 МБ/64 док. Рабочий
+ * набор полного body-обхода — 43 перевода (плюс ~45 PDF родителей), а типовой
+ * перевод медицинской книги (~500 стр.) вместе с parsed-view (×4 к длине
+ * контента) и page-views оценивается в 10–25 МБ — прежний бюджет вмещал 1–2
+ * книги, и каждый шаг обхода эвиктил предыдущую. След: 102 rebuild'а
+ * buildChromeIndex на ~45 файлов в одном поиске (каждая книга парсилась ~2.3
+ * раза) — это и был основной источник «90 секунд» до ответа. Oversized-документ
+ * по-прежнему usable-but-not-retained (тест document-store.test.cjs:50),
+ * поэтому рост бюджета не ломает память при гигантских файлах.
  */
 export class TranslationDocumentStore {
     private documents = new Map<string, TranslationDocument>();
@@ -41,8 +51,8 @@ export class TranslationDocumentStore {
     private evidenceVersions = new Map<string, { valid: boolean }>();
     private counters = { reads: 0, hits: 0, joins: 0, viewBuilds: 0, evictions: 0, stale: 0 };
 
-    constructor(private app: DocumentApp, private maxBytes = 24 * 1024 * 1024,
-        private maxDocuments = 16) {
+    constructor(private app: DocumentApp, private maxBytes = 96 * 1024 * 1024,
+        private maxDocuments = 64) {
         // Lifetime is the vault lifetime: a WeakMap singleton installs these once.
         const vault = app.vault;
         vault.on('modify', file => this.invalidate(file.path));

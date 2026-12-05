@@ -27,6 +27,8 @@ import type { LibraryFooter } from '../library/LibraryCore';
 // ---------------------------------------------------------------------------
 
 export interface UIMessage {
+    /** Original topic of a deliberately source-scoped search. */
+    bookSearchQuery?: string;
     id: string;
     role: 'user' | 'assistant' | 'system';
     content: string;

@@ -132,6 +132,22 @@ export interface SearchEngineSettings {
      * механизмы анти-фриза работают независимо от этого тумблера. */
     deferredDomainRound2: boolean;
 
+    /** [ITER-2 / PROGRESSIVE-REDESIGN — 2026-11-30] Максимум автоматических
+     * фоновых волн подгрузки на один запрос (1–5, целое; default 3). Волны
+     * идут цепочкой ПОСЛЕ первого ответа, пока полка не достигнет
+     * extendedPassMinCandidates ПОДДЕРЖАННЫХ записей (гейт единый с основным
+     * поиском: supportedResultCount считает только direct/parent-confirmed).
+     * Волна 1 — раунд родителей/topics, волна 2 — форс-домен по оригинальным
+     * концептам, волна 3+ — повтор domain-прохода. Между волнами пауза
+     * (800 мс) и llmBusy-гейт: тяжёлый проход не стартует в активный LLM-ход.
+     * Тупик-детект: domain-волна без новых записей останавливает цепочку.
+     * Заменяет собой кнопку «подгрузить ещё»: полка дорастает сама. */
+    deferredMaxWaves: number;
+    /** [ITER-3 / TIME-BOX] Общий бюджет фоновой цепочки волн, мс (0 = без
+     * бюджета). Редкие термины не достигают порога достаточности — без
+     * бюджета цепочка гоняет все волны до тупика. Default 15000. */
+    deferredChainBudgetMs: number;
+
     /** [HOTFIX-13 / PARENTS-AS-CONCEPTS — 2026-09-11] Родители как полноценные
      * концепты нового раунда поиска (запрос пользователя).
      *
@@ -454,9 +470,15 @@ export const DEFAULT_SEARCH_ENGINE_SETTINGS: SearchEngineSettings = {
     // сразу по найденным кандидатам. OFF — канал отката к блокирующей цепочке.
     deferredExtendedPass: true,
 
-    // [ВОЛНА 10 / DOMAIN-R2] Раунд 2 — opt-in (паттерн волн 5–7: новая
-    // семантика за тумблером, владелец включает после golden-прогонов).
-    deferredDomainRound2: false,
+    // [ВОЛНА 10 / DOMAIN-R2 → ITER-2] Раунд 2 (форс-домен) — теперь вторая
+    // волна автоматической цепочки и включён по умолчанию. Тумблер сохранён:
+    // OFF вырезает domain-волны из цепочки (останутся родители/topics + cap).
+    deferredDomainRound2: true,
+
+    // [ITER-2 / PROGRESSIVE-REDESIGN] Автоподгрузка волнами до порога
+    // (default 3; волна 1 — родители/topics, 2 — домен, 3+ — повтор домена).
+    deferredMaxWaves: 3,
+    deferredChainBudgetMs: 15_000,
 
     // [HOTFIX-13 — 2026-09-11] Родители как полноценные концепты нового
     // раунда (полный цикл поиска + 2-of-N сочетание). OFF — прежний
@@ -492,7 +514,7 @@ export const DEFAULT_SEARCH_ENGINE_SETTINGS: SearchEngineSettings = {
     inChapterNu: 0.2,
 
     // Пороги пассов
-    extendedPassMinCandidates: 5,
+    extendedPassMinCandidates: 8,
 
     // Диагностика (Ф0)
     debugScoreTrace: false,
@@ -566,6 +588,8 @@ const NUMBER_CLAMPS: Partial<Record<keyof SearchEngineSettings, [number, number]
     inChapterMu: [0, 2],
     inChapterNu: [0, 2],
     extendedPassMinCandidates: [1, 20],
+    deferredMaxWaves: [1, 5],
+    deferredChainBudgetMs: [0, 60000],
     missReportHysteresisMin: [2, 10],
     missReportAutoAcceptCap: [1, 100],
     rescueCoverageThreshold: [0.1, 0.9],
@@ -660,7 +684,7 @@ export function normalizeSearchEngineSettings(raw: unknown): SearchEngineSetting
         if (typeof v === 'number' && Number.isFinite(v)) {
             const [min, max] = NUMBER_CLAMPS[key]!;
             let clamped = Math.min(max, Math.max(min, v));
-            if (key === 'extendedPassMinCandidates') {
+            if (key === 'extendedPassMinCandidates' || key === 'deferredMaxWaves' || key === 'deferredChainBudgetMs') {
                 clamped = Math.round(clamped);
             }
             (result as unknown as Record<string, unknown>)[key] = clamped;

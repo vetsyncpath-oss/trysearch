@@ -637,7 +637,18 @@ function outlineMemo(state: OutlineIndexState): OutlineMemo {
     }
     return memo;
 }
-function memoKey(pdfPath: string, page: number): string { return `${pdfPath}::${page}`; }
+/** [TROUBLESHOOT-2026-12-01] Нормализация pdfPath для ключей мемо (уровень A
+ * и page-уровень): [[…]], кавычки, |alias и #page-фрагменты дают один ключ.
+ * Иначе «[[pdf-X.pdf#page=117|p.99]]» из заголовка кандидата и «pdf-X.pdf»
+ * из body-поиска — два разных ключа одной книги → повторный searchLibrary. */
+function outlineMemoKey(pdfPath: string): string {
+    return pdfPath
+        .replace(/['"]/g, '')
+        .replace(/^\[\[/, '')
+        .replace(/\]\]/g, '')
+        .split('|')[0].split('#')[0].trim();
+}
+function memoKey(pdfPath: string, page: number): string { return `${outlineMemoKey(pdfPath)}::${page}`; }
 function invalidateOutlineCandidatesMemo(state: OutlineIndexState): void {
     const memo = outlineMemo(state);
     memo.generation++;
@@ -680,6 +691,8 @@ function headingTargetsPdf(app: App, outlinePath: string, linktext: string | nul
  * книгу; параллельные вызовы партии делят один in-flight Promise (без
  * дублирования внешнего поиска). Живёт до vault-инвалидации (сброс в
  * ensurePdfToOutlineIndexBuilt-листенерах — markOutlineDirty/delete).
+ * [TROUBLESHOOT-2026-12-01] Ключ мемо — нормализованный путь (outlineMemoKey):
+ * разные написания одного PDF не порождают повторный searchLibrary.
  */
 async function findOutlineCandidatesForPdf(
     app: App,
@@ -689,9 +702,10 @@ async function findOutlineCandidatesForPdf(
 ): Promise<string[]> {
     if (!api) return [];
     const memo = outlineMemo(state);
-    const memoHit = memo.candidates.get(pdfPath);
+    const key = outlineMemoKey(pdfPath);
+    const memoHit = memo.candidates.get(key);
     if (memoHit) return memoHit;
-    const inflight = memo.inflight.get(pdfPath);
+    const inflight = memo.inflight.get(key);
     if (inflight) return inflight;
     const generation = memo.generation;
     const p = (async () => {
@@ -699,14 +713,14 @@ async function findOutlineCandidatesForPdf(
         if (memo.generation !== generation) return findOutlineCandidatesForPdf(app, api, state, pdfPath);
         // Empty results include temporary API/cache failure; do not turn an
         // unknown result into a permanent negative for the rest of the session.
-        if (candidates.length) memo.candidates.set(pdfPath, candidates);
+        if (candidates.length) memo.candidates.set(key, candidates);
         return candidates;
     })();
-    memo.inflight.set(pdfPath, p);
+    memo.inflight.set(key, p);
     try {
         return await p;
     } finally {
-        if (memo.inflight.get(pdfPath) === p) memo.inflight.delete(pdfPath);
+        if (memo.inflight.get(key) === p) memo.inflight.delete(key);
     }
 }
 
@@ -1248,6 +1262,7 @@ export async function resolveConcentrationChapterForPdfPage(
     libraryApi: LibraryPluginLike | null,
     pdfPath: string,
     page: number,
+    selectedOutlinePath?: string,
 ): Promise<ConcentrationOutlineMatch | null> {
     if (!pdfPath || page == null || page < 1) return null;
 
@@ -1259,7 +1274,13 @@ export async function resolveConcentrationChapterForPdfPage(
     // — та же, что в resolveOutlineChapterDirect).
     const candidatePaths: string[] = [];
     const seen = new Set<string>();
-    if (libraryApi) {
+    if (selectedOutlinePath) {
+        // A selected book already supplies its outline identity. Looking up a
+        // global alternative can map the same PDF to a different note.
+        seen.add(selectedOutlinePath);
+        candidatePaths.push(selectedOutlinePath);
+    }
+    if (!selectedOutlinePath && libraryApi) {
         try {
             const outlinePath = await resolveOutlinePathForPdf(app, libraryApi, state, pdfPath);
             if (outlinePath && !seen.has(outlinePath)) {
@@ -1268,7 +1289,7 @@ export async function resolveConcentrationChapterForPdfPage(
             }
         } catch { /* non-fatal: индекс-путь ниже */ }
     }
-    try {
+    if (!selectedOutlinePath) try {
         const pdfToOutline = await ensurePdfToOutlineIndexBuilt(app, plugin, state);
         if (pdfToOutline && pdfToOutline.size > 0) {
             const cleanPdfPath = pdfPath

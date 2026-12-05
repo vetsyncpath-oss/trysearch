@@ -97,6 +97,7 @@ export function searchConceptId(concept: Concept): string {
         [...(concept.abbreviations ?? [])].sort(),
         [...new Set(concept.terms.map(t => foldYo(t.toLowerCase().trim())))].sort(),
         [...new Set((concept.synonyms ?? []).map(t => foldYo(t.toLowerCase().trim())))].sort(),
+        [...new Set((concept.retrievalAliases ?? []).map(t => foldYo(t.toLowerCase().trim())))].sort(),
     ]);
 }
 
@@ -229,8 +230,10 @@ export function buildSearchPlan(
     const topic = R.find(p => p.concept.isMain === true && !p.soft && p.concept.class !== 'species')
         ?? R.find(p => p.concept.class === 'procedure' && !p.soft);
     const seed = topic ?? driver ?? anchorHint ?? R.find(p => !p.concept.isPhraseFragment) ?? null;
-    const terms = new Set((seed ? [seed.concept.source, ...seed.concept.terms, ...(seed.concept.synonyms ?? [])]
-        .filter(t => isSearchableConceptTerm(seed.concept, t)) : []).map(t => t.toLowerCase()));
+    const terms = new Set((seed ? [
+        seed.concept.source, ...seed.concept.terms, ...(seed.concept.synonyms ?? []),
+        ...(seed.concept.retrievalAliases ?? []),
+    ].filter(t => isSearchableConceptTerm(seed.concept, t)) : []).map(t => t.toLowerCase()));
 
     return {
         R,

@@ -44,7 +44,12 @@ export interface QueryState {
     bodyLinearDeferred?: boolean;
     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
     forceBook?: string;
-    /** Allowed translation paths when the caller has resolved a source scope. */
+    /** Preserve full selected-book results and concentration ordering. */
+    bookSearch?: boolean;
+    /** [BOOK-SEARCH] Каталог библиотеки (outlines+pdfs), ленивый; гейт
+     *  outline-происхождения в body-резолве выбранной книги. */
+    sourceCatalog?: () => ReturnType<typeof import('./LibrarySearchScope').collectLibraryCatalog>;
+    /** [BOOK-SEARCH] Verified translation paths for the selected source. */
     translationPaths?: () => Set<string>;
     searchIncomplete?: import('./LibraryRetrieverTypes').LibraryBundle['searchIncomplete'];
     maxDeliveredHits?: number;
@@ -122,6 +127,10 @@ export interface QueryState {
     plan?: import('./LibrarySearchPlanner').SearchPlan;
     /** Explicit parent-combination scope; absent for the original query. */
     parentRoundConcepts?: Concept[];
+    /** Avoid repeating the bounded specific-anatomy provider lookup. */
+    specificParentTried?: boolean;
+    /** A topic pass deferred after an early source-backed result. */
+    deferredTopicsPending?: boolean;
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
         resume: (options?: { synchronous?: boolean; maxTurns?: number; execution?: SearchExecution }) => Promise<Candidate[] | null>;

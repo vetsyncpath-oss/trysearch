@@ -71,9 +71,7 @@ export function librarySourceFiles(host: LibraryRetriever, domains: readonly str
         const inLibrary = /(^|\/)(?:library|библиотека)(?:\/|$)/i.test(path);
         const sourceTag = tags.some(t => /^(?:данные_книги|данные_статьи|книга|статья|book|article)(?:\/|$)/i.test(t));
         const pdfLinked = [...(meta?.links ?? []), ...(meta?.embeds ?? [])].some(l => /\.pdf(?:#|\||$)/i.test(l.link));
-        const explicitKind = normalizeFrontmatterKindValue(meta?.frontmatter?.['тип'])
-            ?? normalizeFrontmatterKindValue(meta?.frontmatter?.type);
-        if (!inLibrary && !sourceTag && !pdfLinked && !explicitKind) continue;
+        if (!inLibrary && !sourceTag && !pdfLinked && !isLibraryDocument(file.path, meta, tags)) continue;
         const priority = domainTags.some(d => tags.some(t => t === d || t.startsWith(d + '/') || t.endsWith('/' + d))) ? 1 : 0;
         ranked.push({ file, priority });
     }

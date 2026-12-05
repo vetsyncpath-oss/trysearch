@@ -299,7 +299,10 @@ export function qualityRank(q?: RetrievalQuality): number {
         : q.status === 'partial' ? 2 + 0.5 * aspectCoverage : q.status === 'incidental' ? 1 : 0;
 }
 
-/** Compare candidates without letting a parent expansion replace a direct original hit. */
+/** Compare candidates by evidence before later score tie-breakers. A confirmed,
+ * query-specific parent hit is real evidence and must not lose just because it
+ * arrived through expansion; stale/unverified parent candidates remain below
+ * direct original hits. */
 export function compareEvidencePriority(a: { retrievalQuality?: RetrievalQuality; parentCandidate?: boolean;
     originalBodyEvidence?: { status: string; current?: () => boolean; parentProximity?: { level: number } } },
     b: { retrievalQuality?: RetrievalQuality; parentCandidate?: boolean;
@@ -307,15 +310,11 @@ export function compareEvidencePriority(a: { retrievalQuality?: RetrievalQuality
     const aDirect = a.retrievalQuality?.status === 'direct' && (!a.parentCandidate || a.originalBodyEvidence?.current?.() === true);
     const bDirect = b.retrievalQuality?.status === 'direct' && (!b.parentCandidate || b.originalBodyEvidence?.current?.() === true);
     if (aDirect !== bDirect) return bDirect ? 1 : -1;
-    if (aDirect && bDirect && !!a.parentCandidate !== !!b.parentCandidate)
-        return a.parentCandidate ? 1 : -1;
-    if (a.parentCandidate && b.parentCandidate) {
-        const rank = (x: typeof a) => x.originalBodyEvidence?.status === 'confirmed'
-            && x.originalBodyEvidence.current?.() !== false ? x.originalBodyEvidence.parentProximity?.level ?? 0 : 0;
-        const diff = rank(b) - rank(a);
-        if (diff) return diff;
-    }
-    return qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality);
+    const qualityDiff = qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality);
+    if (qualityDiff) return qualityDiff;
+    // Specificity comes from canonical retrieval quality/proximity, which is
+    // available across producer routes and keeps this ordering transitive.
+    return 0;
 }
 
 /** A partial source remains explicitly partial, including fallback delivery.
@@ -390,6 +389,11 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         .sort((a, b) => compareEvidencePriority(a, b)
             || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
     const accepted = new Set([...direct, ...partial, ...uncheckedTopic]);
+    const related = distinct.filter(e => !accepted.has(e) && e.relatedTopic === true
+        && e.retrievalQuality?.reason === 'related-heading'
+        && !!e.outlinePath?.trim() && !!e.heading?.trim())
+        .sort((a, b) => (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+    for (const entry of related) accepted.add(entry);
     const conflict = (e: ShelfEntry) => e.retrievalQuality?.reason === 'species-conflict'
         || e.retrievalQuality?.reason === 'opposite-direction' || e.retrievalQuality?.status === 'incidental';
     const weak = distinct.filter(e => !accepted.has(e) && !!e.outlinePath?.trim() && !!e.heading?.trim())
@@ -400,8 +404,8 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
         .slice(0, Math.max(0, Math.min(5, capacity) - direct.length - partial.length - uncheckedTopic.length));
     for (const e of direct) e.isWeakAlternative = false;
     for (const e of partial) { e.isWeakAlternative = false; e.isTopMatch = false; }
-    for (const e of [...uncheckedTopic, ...weak]) { e.isWeakAlternative = true; e.isTopMatch = false; }
-    return [...direct, ...partial, ...uncheckedTopic, ...weak].slice(0, capacity);
+    for (const e of [...uncheckedTopic, ...related, ...weak]) { e.isWeakAlternative = true; e.isTopMatch = false; }
+    return [...direct, ...partial, ...uncheckedTopic, ...related, ...weak].slice(0, capacity);
 }
 
 export function freshSearchBundle(bundle: LibraryBundle): LibraryBundle {
@@ -530,8 +534,15 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
             const scoped = comparisonRequirements(requirements, pair, participants);
             const sectionHeading = evidenceHeading(entry.heading, entry.headingChain, entry.markdownSectionVerified === true);
             entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval(sectionHeading, support, scoped, query, shelfProximityContext(entry));
+            if (entry.relatedTopic && entry.retrievalQuality.status !== 'direct'
+                && entry.retrievalQuality.reason !== 'species-conflict'
+                && entry.retrievalQuality.reason !== 'opposite-direction'
+                && entry.retrievalQuality.status !== 'incidental') {
+                entry.retrievalQuality = { ...entry.retrievalQuality, reason: 'related-heading' };
+            }
         }
-        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
+        const bookSearch = qs.bookSearch === true || bundle.cursor.bookSearch === true;
+        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements, bookSearch ? Infinity : 24, bookSearch);
         const currentIsOnShelf = () => !!current && bundle.cursor!.shelf.some(entry =>
             resultKey(entry.outlinePath, entry.heading, entry.headingRaw) === resultKey(current.outlinePath, current.heading, current.headingRaw));
         // Explicit navigation may target a partial source beyond the refill cap.
@@ -641,6 +652,7 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
                 headingChain: c.headingChain, score: Number.isFinite(c.score) ? c.score : 0, kind: c.kind,
                 retrievalQuality: c.retrievalQuality ?? assessRetrieval(c.heading, support, requirements, query),
                 originalBodyEvidence: bodyProof, queryEvidence: c.queryEvidence, parentCandidate: c.parentCandidate,
+                relatedTopic: c.relatedTopic,
                 pdfLinktext: pageProof?.pdfPath, page: pageProof?.page,
                 rawCite: pageProof ? `[[${pageProof.pdfPath}#page=${pageProof.page}]]` : undefined,
                 needsSourceCheck: !bodyProof && !pageProof,
@@ -649,14 +661,16 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
         });
     // An unverified candidate list can still be useful when there is no answer.
     // It carries no source text and has no current chapter until the user opens one.
+    if (bundle.cursor && qs.bookSearch) bundle.cursor.bookSearch = true;
     if (!bundle.cursor && !bundle.hits.length && candidateEntries.length) {
-        const shelf = selectShelfEntries(candidateEntries, requirements);
+        const shelf = selectShelfEntries(candidateEntries, requirements, qs.bookSearch ? Infinity : 24, qs.bookSearch === true);
         if (shelf.length) bundle.cursor = {
             cursorId: `candidates-${Date.now()}-${++resolvedSequence}`, cursorVersion: LIBRARY_CURSOR_VERSION,
             outlinePath: '', pdfLinktext: '', pdfPath: '', chapterFrom: 0, chapterTo: 0,
             availablePages: [], currentPage: 0, rawCite: '', heading: '', bookName: '',
             shelf, currentIndex: -1, kind: 'book', shelfOnly: true, hasMoreInBook: false,
             searchPath: 'library', searchRequirements: requirements, originalQuery: query,
+            bookSearch: qs.bookSearch ? true : undefined,
         };
     }
     if (bundle.cursor) {
@@ -677,7 +691,8 @@ export function completeSearchBundle(bundle: LibraryBundle, concepts: readonly C
             keys.add(key); bundle.cursor.shelf.push(entry);
         }
         const current = bundle.cursor.shelf[bundle.cursor.currentIndex];
-        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements);
+        const bookSearch = qs.bookSearch === true || bundle.cursor.bookSearch === true;
+        bundle.cursor.shelf = selectShelfEntries(bundle.cursor.shelf, requirements, bookSearch ? Infinity : 24, bookSearch);
         if (current) {
             bundle.cursor.currentIndex = bundle.cursor.shelf.indexOf(current);
             if (bundle.cursor.currentIndex < 0) bundle.cursor.currentIndex = bundle.cursor.shelf.findIndex(entry =>

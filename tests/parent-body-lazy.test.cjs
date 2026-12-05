@@ -306,3 +306,46 @@ test('specific parent routes yield a first result before the generic tail', asyn
  assert.equal(f.reads.length, 97);
  assert.deepEqual(continuation.getIncomplete(), {reason:'parent-incomplete', total:151, remaining:54});
 });
+
+test('real verifier finds the specific chapter before starting the full parent provider pass', async () => {
+ const diagnosis={...concept('аденома гепатоидной железы','nosology',true),
+  terms:['аденома гепатоидной железы','hepatoid gland adenoma','perianal adenoma'],
+  parents:['опухоль','гепатоидная железа']};
+ const anatomy={...concept('гепатоидная железа','anatomy'),
+  terms:['гепатоидная железа','perianal gland','hepatoid gland'],isImplicit:true};
+ const f=fixture({withrow:{length:1,texts:{1:'Perianal gland tumors include perianal adenoma.'}}},
+  {se:{deferredExtendedPass:true}});
+ const {createEmptyAliasState}=load('library/LibraryAliasDictionary');
+ const {createEmptyClassifierCache}=load('concepts/ConceptBuilder');
+ const {SearchDiagnosticsStore}=load('library/SearchDiagnostics');
+ f.host.aliasState=createEmptyAliasState();
+ f.host.aliasState.aliasCache.set(anatomy.source,anatomy.terms.slice(1));
+ f.host.aliasState.aliasMetadata.set(anatomy.source,{class:'anatomy',aliases:anatomy.terms.slice(1)});
+ f.host.classifierCache=createEmptyClassifierCache();
+ f.qs.exhaustiveCoverage=true;
+ f.qs.plan=planner.buildSearchPlan([diagnosis,anatomy],null);
+ const diagnostics=new SearchDiagnosticsStore();
+ f.qs.execution.diagnostics=diagnostics.start(f.qs.execution.requestId,diagnosis.source,{},f.qs.execution.signal);
+ const calls=[];
+ const heading='Perianal Gland Tumors';
+ f.host.libraryApi=()=>({searchByTerms:async terms=>{
+  calls.push('specific');
+  assert.ok(terms.includes('perianal gland'));
+  assert.ok(!terms.includes('опухоль'));
+  return [{filePath:'withrow',noteName:'Withrow',matches:[{kind:'heading',label:heading}]}];
+ }});
+ f.host.cascade={executeMultiPassSearch:async()=>{calls.push('broad');return {results:[],searchTimedOut:true};}};
+ f.host.collector={collectCandidates:async()=>[candidate('withrow',100,heading)]};
+ const found=await f.ext.executeParentsConceptRound([diagnosis,anatomy],{},[],null,f.qs);
+ assert.equal(found?.[0]?.heading,heading);
+ assert.equal(found[0].originalBodyEvidence.status,'confirmed');
+ assert.deepEqual(calls,['specific']);
+ const watched=diagnostics.snapshot().searches[0].trackedCandidates.find(x=>x.heading===heading);
+ assert.equal(watched.checkpoints.find(x=>x.stage==='parent.proof').latest.data.status,'confirmed');
+ const continuation=f.qs.parentBodyContinuation;
+ assert.equal(continuation.hasPending(),true);
+ for(let i=0;i<4&&continuation.hasPending();i++) await continuation.resume({execution:f.qs.execution,maxTurns:4});
+ assert.deepEqual(calls,['specific','broad']);
+ assert.equal(continuation.hasPending(),false);
+ assert.equal(continuation.getIncomplete()?.reason,'provider-timeout');
+});

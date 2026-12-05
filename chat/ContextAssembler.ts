@@ -31,6 +31,8 @@ import type { App, TFile } from 'obsidian';
 import type NoteAIAssistantPlugin from '../main';
 import type { RagScope, SourceRef } from '../types';
 import type { ContextScope, RouterState } from './ContextRouter';
+import { checkSearchSignal, isSearchCancelled } from '../library/SearchExecution';
+import type { LibraryBundle } from '../library/LibraryRetrieverTypes';
 import { DebugLogger } from '../DebugLogger';
 import { ContextRouter } from './ContextRouter';
 import type { LibraryCursor, LibrarySearchPath } from '../library/LibraryRetriever';
@@ -89,6 +91,9 @@ export interface AssembledContext {
     coverage: 'grounded' | 'empty';
     /** Разбивка с честными ярлыками + отладка. */
     parts: AssembledPart[];
+    libraryText?: string;
+    librarySources?: SourceRef[];
+    searchIncomplete?: LibraryBundle['searchIncomplete'];
     /** Книги-кандидаты вне выборки (пассивно, без авто-парса PDF). */
     alternatives?: AltSource[];
     /**
@@ -129,7 +134,6 @@ export interface AssemblerState {
     librarySearchScope?: AbortSignal;
     onLibrarySearchStart?: () => void;
     isLibraryInteractionActive?: () => boolean;
-    libraryCancellationKey?: string;
     /** Сырой вопрос пользователя (НЕ finalUserText — без шаблона команды). */
     rawQuestion: string;
     /** Активный файл (заметка или PDF). */
@@ -144,6 +148,11 @@ export interface AssemblerState {
     selectedScope: ContextScope;
     /** Якорный файл для library-поиска, если тема не привязалась к заметке. */
     anchorFile?: TFile | null;
+    /** The owning chat turn and its independent search channel. */
+    signal?: AbortSignal;
+    libraryCancellationKey?: string;
+    /** A deliberate search in exactly one outline and its PDF translation. */
+    bookScope?: { outlinePath: string; bookName: string };
 
     /**
      * [G2] Force global для library stage (всегда global по library notes).
@@ -373,7 +382,8 @@ export class ContextAssembler {
             });
 
             // ── 1. Pre-stages: selection / page / note (через ContextRouter) ──────
-            await this.runPreStages(state, opts, seen, parts, textParts, sources, labels);
+            if (!state.bookScope) await this.runPreStages(state, opts, seen, parts, textParts, sources, labels);
+            checkSearchSignal(state.signal);
             if (parts.length > 0) coverage = 'grounded';
             DebugLogger.ctx.debug('pre-stage done', {
                 parts: parts.filter(p => p.kind === 'selection' || p.kind === 'page' || p.kind === 'note').length,
@@ -385,13 +395,28 @@ export class ContextAssembler {
             // selectedContext='none' — это полностью отключало library (а значит,
             // и body search). Теперь — `allowLibrary || wantRetrieval`, что
             // разрешает library даже при 'none', если есть запрос.
+            const librarySources: SourceRef[] = [];
+            let librarySearchIncomplete: LibraryBundle['searchIncomplete'];
             if (allowLibrary || wantRetrieval) {
-                const libResult = await this.runLibraryStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels, alternatives);
+                const libResult = await this.runLibraryStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels, alternatives, librarySources);
+                checkSearchSignal(state.signal);
                 if (libResult?.cursor) libraryCursor = libResult.cursor;
                 if (libResult?.firstHit) libraryFirstHit = libResult.firstHit;
                 // [P0-FIX-20] Сохраняем searchPath для Notice в ChatView.
                 if (libResult?.searchPath) librarySearchPath = libResult.searchPath;
                 if (libResult?.additionalNotFound) libraryAdditionalNotFound = true;
+                if (libResult?.additionalNotes?.length && !state.bookScope) {
+                    const notes = libResult.additionalNotes;
+                    const label = 'Дополнительные заметки';
+                    const text = label + '\n' + notes.map(n => `[[${n.path}]] · ${n.heading}\n${n.text}`).join('\n\n');
+                    this.addPart(parts, textParts, sources, labels, seen, {
+                        kind: 'note', trueSource: 'note', label, text,
+                        sourceRefs: notes.map(n => ({ path: n.path, label: `${label} · ${n.heading}` })),
+                        dedupKey: s2 => s2.path,
+                    });
+                    coverage = 'grounded';
+                }
+                librarySearchIncomplete = libResult?.searchIncomplete;
                 if (parts.some(p => p.kind === 'library')) coverage = 'grounded';
                 DebugLogger.ctx.debug('library stage done', {
                     hit: parts.some(p => p.kind === 'library'),
@@ -403,7 +428,7 @@ export class ContextAssembler {
             }
 
             // ── 3. Mentions ────────────────────────────────────────────────────────
-            if (wantRetrieval) {
+            if (wantRetrieval && !state.bookScope) {
                 await this.runMentionsStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
                 if (parts.some(p => p.kind === 'mentions')) coverage = 'grounded';
                 DebugLogger.ctx.debug('mentions stage done', {
@@ -426,7 +451,7 @@ export class ContextAssembler {
             // [FIX] Не запускать RAG если library или mentions уже дали контент.
             const hasLibraryContent = parts.some(p => p.kind === 'library');
             const hasMentionsContent = parts.some(p => p.kind === 'mentions');
-            const ragWillRun = ragAsked && wantRetrieval && haveSoFar < threshold
+            const ragWillRun = !state.bookScope && ragAsked && wantRetrieval && haveSoFar < threshold
                 && !hasLibraryContent && !hasMentionsContent;
             DebugLogger.ctx.debug('rag decision', {
                 ragAsked,                                  // [PHASE 2-А] явный спрос?
@@ -460,6 +485,9 @@ export class ContextAssembler {
                 // [P0-FIX-20] Прокидываем searchPath для Notice в ChatView.
                 searchPath: librarySearchPath,
                 additionalNotFound: libraryAdditionalNotFound,
+                libraryText: textParts.filter(tp => tp.part.kind === 'library' && tp.text).map(tp => tp.text).join('\n\n'),
+                librarySources,
+                searchIncomplete: librarySearchIncomplete,
             };
 
             DebugLogger.ctx.info('assemble() complete', {
@@ -560,10 +588,14 @@ export class ContextAssembler {
         sources: SourceRef[],
         labels: string[],
         alternatives: AltSource[],
-    ): Promise<{ cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean }> {
+        librarySources: SourceRef[] = [],
+    ): Promise<{ additionalNotes?: LibraryBundle['additionalNotes']; cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean; searchIncomplete?: LibraryBundle['searchIncomplete'] }> {
         try {
             const lr: Retriever & ChapterReader = this.plugin.libraryRetriever;  // [Э3.3 / 3.x] сегрегация + R-3 (без as any)
-            if (!lr?.available?.()) return { cursor: undefined, firstHit: undefined };
+            if (!lr?.gather) {
+                return { cursor: undefined, firstHit: undefined, searchIncomplete: state.bookScope
+                    ? { reason: 'book-unavailable', total: 1, remaining: 1 } : undefined };
+            }
 
             // [B2/a2] Continuation/within-cursor больше НЕ обрабатываются здесь —
             // канонический путь короткого замыкания живёт в ChatView.sendMessage.
@@ -589,15 +621,18 @@ export class ContextAssembler {
             state.onLibrarySearchStart?.();
             const libBundle = await lr.gather(rawQuestion, {
                 isInteractionActive: state.isLibraryInteractionActive,
+                signal: state.signal,
                 cancellationKey: state.libraryCancellationKey,
                 maxHits: opts.libraryMaxHits ?? this.DEFAULT_LIB_HITS,
-                anchorFile: state.anchorFile ?? state.activeFile ?? null,
+                anchorFile: state.bookScope ? null : (state.anchorFile ?? state.activeFile ?? null),
+                bookSearch: !!state.bookScope,
+                forceBook: state.bookScope?.outlinePath,
                 extraTerms: state.libraryExtraTerms,
                 // [A3 FIX] Пробрасываем forceSearchTerms — для `тема: X` это
                 // полный текст topic + individual tokens, минуя classification.
                 forceSearchTerms: state.libraryForceSearchTerms,
                 deepMode,
-                forceLibraryMode: state.forceLibraryMode === true,
+                forceLibraryMode: !state.bookScope && state.forceLibraryMode === true,
                 forceBodySearch: state.forceBodySearch === true,
                 // [Phase 4.7 / B-SEC FIX] Propagate enableSecondaryWordSearch
                 // setting so deepExtractPage can skip findBestPagesForTerms
@@ -618,12 +653,15 @@ export class ContextAssembler {
                     // дефолта 3-vs-5, в runtime никогда не действовал).
                 },
             });
-            if (state.librarySearchScope?.aborted || !libBundle || libBundle.source === 'none') {
-                return { cursor: undefined, firstHit: undefined };
-            }
+            if (state.librarySearchScope?.aborted) return { cursor: undefined, firstHit: undefined };
+            const shelfOnly = libBundle?.cursor?.shelfOnly ? libBundle.cursor : undefined;
+            if (!libBundle || libBundle.source === 'none') return {
+                additionalNotes: libBundle?.additionalNotes, cursor: shelfOnly,
+                firstHit: undefined, searchIncomplete: libBundle?.searchIncomplete,
+            };
 
             const t = lr.asGroundingText(libBundle);
-            if (!t) return { cursor: undefined, firstHit: undefined };
+            if (!t) return { additionalNotes: libBundle.additionalNotes, cursor: shelfOnly, firstHit: undefined, searchIncomplete: libBundle.searchIncomplete };
 
             const label = `Литература${libBundle.note ? `: ${libBundle.note.basename}` : ''}`;
             const part: AssembledPart = {
@@ -645,17 +683,20 @@ export class ContextAssembler {
                     const pdfPath = (pdfFile && typeof (pdfFile as any).path === 'string')
                         ? (pdfFile as any).path : h.pdfName;
                     const key = `${pdfPath}#${h.pdfPage}`;
-                    if (seen.has(key)) continue;
-                    seen.add(key);
-                    sources.push({
+                    const ref = {
                         path: h.filePath,
                         page: h.pdfPage,
                         raw: h.rawCite,
                         label: h.heading,
-                    });
+                    };
+                    librarySources.push(ref);
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    sources.push(ref);
                 } else {
                     // [CA-5] Дедуп section-hits по filePath#heading (не только filePath).
                     const key = `${h.filePath}#${h.heading}`;
+                    librarySources.push({ path: h.filePath, label: h.heading });
                     if (seen.has(key)) continue;
                     seen.add(key);
                     sources.push({ path: h.filePath, label: h.heading });
@@ -682,10 +723,15 @@ export class ContextAssembler {
             // [DEEP] Возвращаем курсор для продолжения.
             // [P0-FIX-20] Также возвращаем searchPath из libBundle — для Notice.
             // [Phase 9 / v24] LibraryBundle.additionalNotFound is now declared in the interface (no `as any` cast).
-            return { cursor: libBundle.cursor, firstHit, searchPath: libBundle.searchPath, additionalNotFound: libBundle.additionalNotFound === true };
+            return { additionalNotes: libBundle.additionalNotes, cursor: libBundle.cursor, firstHit, searchPath: libBundle.searchPath, additionalNotFound: libBundle.additionalNotFound === true, searchIncomplete: libBundle.searchIncomplete };
         } catch (e) {
+            if (isSearchCancelled(e) || state.signal?.aborted) {
+                checkSearchSignal(state.signal);
+                throw e;
+            }
             console.warn('[ContextAssembler] library stage failed:', e);
-            return { cursor: undefined, firstHit: undefined, searchPath: undefined, additionalNotFound: false };
+            return { cursor: undefined, firstHit: undefined, searchPath: undefined, additionalNotFound: false,
+                searchIncomplete: state.bookScope ? { reason: 'book-unavailable', total: 1, remaining: 1 } : undefined };
         }
     }
 
