@@ -33,7 +33,7 @@ import type { RagScope, SourceRef } from '../types';
 import type { ContextScope, RouterState } from './ContextRouter';
 import { DebugLogger } from '../DebugLogger';
 import { ContextRouter } from './ContextRouter';
-import type { LibraryCursor, LibrarySearchPath } from '../library/LibraryRetriever';
+import type { LibraryBundle, LibraryCursor, LibrarySearchPath } from '../library/LibraryRetriever';
 import type { Retriever, ChapterReader } from '../library/LibraryRetrieverInterfaces';
 // [a2] resolveIntent больше НЕ нужен в ContextAssembler — continuation/within-cursor
 // обрабатываются в ChatView.sendMessage (канонический путь короткого замыкания).
@@ -121,6 +121,7 @@ export interface AssembledContext {
      * placeholder path, основной путь (ContextAssembler) его не показывал.
      */
     searchPath?: LibrarySearchPath;
+    searchIncomplete?: LibraryBundle['searchIncomplete'];
     /** [Spec A2] True когда additional word не найден в главе — для Notice в ChatView */
     additionalNotFound?: boolean;
 }
@@ -333,6 +334,7 @@ export class ContextAssembler {
             // [Ф1 / контракт] единый union LibrarySearchPath (синхронизирован с типом бандла).
             let librarySearchPath: LibrarySearchPath | undefined;
             let libraryAdditionalNotFound = false;
+            let librarySearchIncomplete: LibraryBundle['searchIncomplete'];
 
             const maxChars = opts.maxChars ?? this.DEFAULT_MAX_CHARS;
             const noteMaxChars = opts.noteMaxChars ?? this.DEFAULT_NOTE_MAX_CHARS;
@@ -392,6 +394,7 @@ export class ContextAssembler {
                 // [P0-FIX-20] Сохраняем searchPath для Notice в ChatView.
                 if (libResult?.searchPath) librarySearchPath = libResult.searchPath;
                 if (libResult?.additionalNotFound) libraryAdditionalNotFound = true;
+                librarySearchIncomplete = libResult?.searchIncomplete;
                 if (parts.some(p => p.kind === 'library')) coverage = 'grounded';
                 DebugLogger.ctx.debug('library stage done', {
                     hit: parts.some(p => p.kind === 'library'),
@@ -459,6 +462,7 @@ export class ContextAssembler {
                 libraryFirstHit,
                 // [P0-FIX-20] Прокидываем searchPath для Notice в ChatView.
                 searchPath: librarySearchPath,
+                searchIncomplete: librarySearchIncomplete,
                 additionalNotFound: libraryAdditionalNotFound,
             };
 
@@ -560,7 +564,7 @@ export class ContextAssembler {
         sources: SourceRef[],
         labels: string[],
         alternatives: AltSource[],
-    ): Promise<{ cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean }> {
+    ): Promise<{ cursor: LibraryCursor | undefined; firstHit: AssembledContext['libraryFirstHit'] | undefined; searchPath?: LibrarySearchPath; additionalNotFound?: boolean; searchIncomplete?: LibraryBundle['searchIncomplete'] }> {
         try {
             const lr: Retriever & ChapterReader = this.plugin.libraryRetriever;  // [Э3.3 / 3.x] сегрегация + R-3 (без as any)
             if (!lr?.available?.()) return { cursor: undefined, firstHit: undefined };
@@ -618,12 +622,14 @@ export class ContextAssembler {
                     // дефолта 3-vs-5, в runtime никогда не действовал).
                 },
             });
-            if (state.librarySearchScope?.aborted || !libBundle || libBundle.source === 'none') {
-                return { cursor: undefined, firstHit: undefined };
-            }
+            if (state.librarySearchScope?.aborted) return { cursor: undefined, firstHit: undefined };
+            const shelfOnly = libBundle?.cursor?.shelfOnly ? libBundle.cursor : undefined;
+            if (!libBundle || libBundle.source === 'none') return {
+                cursor: shelfOnly, firstHit: undefined, searchIncomplete: libBundle?.searchIncomplete,
+            };
 
             const t = lr.asGroundingText(libBundle);
-            if (!t) return { cursor: undefined, firstHit: undefined };
+            if (!t) return { cursor: shelfOnly, firstHit: undefined, searchIncomplete: libBundle.searchIncomplete };
 
             const label = `Литература${libBundle.note ? `: ${libBundle.note.basename}` : ''}`;
             const part: AssembledPart = {
@@ -682,7 +688,10 @@ export class ContextAssembler {
             // [DEEP] Возвращаем курсор для продолжения.
             // [P0-FIX-20] Также возвращаем searchPath из libBundle — для Notice.
             // [Phase 9 / v24] LibraryBundle.additionalNotFound is now declared in the interface (no `as any` cast).
-            return { cursor: libBundle.cursor, firstHit, searchPath: libBundle.searchPath, additionalNotFound: libBundle.additionalNotFound === true };
+            return {
+                cursor: libBundle.cursor, firstHit, searchPath: libBundle.searchPath,
+                additionalNotFound: libBundle.additionalNotFound === true, searchIncomplete: libBundle.searchIncomplete,
+            };
         } catch (e) {
             console.warn('[ContextAssembler] library stage failed:', e);
             return { cursor: undefined, firstHit: undefined, searchPath: undefined, additionalNotFound: false };

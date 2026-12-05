@@ -8,9 +8,10 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 function makeChat(registry) {
     const Chat = methodClass('chat/ChatView.ts', 'ChatView', [
-        'clearConversation', 'cancelLibrarySearch', 'removeMessagesFrom', 'applyExpansionToCursor', 'stopProcessing',
+        'clearConversation', 'cancelLibrarySearch', 'removeMessagesFrom', 'applyExpansionToCursor', 'stopProcessing', 'finishLibraryRequest',
     ], {
         Notice: class {},
+        DebugLogger: { chat: null },
         resetSession: () => ({ sources: [] }),
         ChatView: { persistedStateByLeaf: new Map() },
         isSameCursorTarget: (first, second) => first.cursorId === second.cursorId,
@@ -147,4 +148,48 @@ test('Stop cancels generation and the owning library queue while preserving othe
     assert.equal(other.signal.aborted, false);
     assert.equal(chat.librarySearchScope.signal.aborted, false);
     assert.deepEqual(stopped, [['result', '_Остановлено пользователем._', false]]);
+});
+
+test('a stopped deep search restores the reading position once', () => {
+    const chat = makeChat(new SearchExecutionRegistry());
+    const previousCursor = { cursorId: 'previous' };
+    const previousSession = { cursor: previousCursor, sources: [] };
+    chat.libraryRequestGeneration = 1;
+    chat.libraryAbortSnapshot = { generation: 1, restoreIfEmpty: true, state: {
+        cursor: previousCursor, session: previousSession, footer: { cursor: previousCursor }, sources: [],
+        parts: { previous: true },
+    } };
+    chat.librarySession = { sources: [] };
+    chat.setLoadingState = () => {};
+    chat.rerenderLastLibraryFooter = () => {};
+    chat.stopProcessing();
+    assert.equal(chat.libraryCursor, previousCursor);
+    assert.equal(chat.librarySession, previousSession);
+    assert.deepEqual(chat.libraryContextParts, { previous: true });
+    assert.equal(chat.libraryAbortSnapshot, null);
+});
+
+test('an empty deep search restores the previous cursor, preserving newly published shelves', () => {
+    const chat = makeChat(new SearchExecutionRegistry());
+    const previousCursor = { cursorId: 'previous' };
+    const previousSession = { cursor: previousCursor, sources: [] };
+    const pending = { generation: 2, restoreIfEmpty: true, state: {
+        cursor: previousCursor, session: previousSession, footer: { cursor: previousCursor }, sources: [],
+    } };
+    chat.rerenderLastLibraryFooter = () => {};
+    chat.librarySession = { sources: [] };
+    chat.libraryAbortSnapshot = pending;
+    chat.finishLibraryRequest(1, true);
+    assert.equal(chat.libraryAbortSnapshot, pending);
+    assert.equal(chat.libraryCursor, undefined);
+    chat.finishLibraryRequest(2, false);
+    assert.equal(chat.libraryCursor, previousCursor);
+
+    const shelfOnly = { cursorId: 'discoveries', shelfOnly: true };
+    chat.librarySession = { cursor: shelfOnly, sources: [] };
+    chat.libraryCursor = shelfOnly;
+    chat.libraryAbortSnapshot = pending;
+    chat.finishLibraryRequest(2, true);
+    assert.equal(chat.libraryCursor, shelfOnly);
+    assert.equal(chat.libraryAbortSnapshot, null);
 });

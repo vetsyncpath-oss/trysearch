@@ -96,6 +96,7 @@ test('early specific retrieval returns proof and continues to full parent union'
  let remaining=true;
  pass.verifyParentBodies=async(_c,_concepts,original)=>{
   original.parentBodyContinuation={resume:async()=>{remaining=false;calls.push(['resume-specific']);return null;},hasPending:()=>remaining};
+  scoped.originalBodyEvidence={status:'confirmed',from:1,to:1,pages:[{page:1,snippet:'аденома гепатоидной железы'}],current:()=>true};
   return [scoped];
  };
  pass.executeParentsConceptRound=async(_concepts,opts,_terms,_trace,state)=>{
@@ -160,4 +161,92 @@ test('comparison and explicit synchronous modes always use the normal parent rou
   assert.equal(early,0);
   assert.equal(broad,1);
  }
+});
+test('specific result precedes the B2 scan and schedules the topics pass',async()=>{
+ const {methodClass,DebugLogger}=require('./runtime.cjs');
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['runQueryFallbackChain'],{
+  DebugLogger,mergeExtendedCandidates:(a,b)=>[...a,...b],buildParentRoundConcepts:()=>({parentConcepts:[concepts[1]],parentNames:['гепатоидная железа']})
+ });
+ const p=new C(),calls=[];
+ p.host={libraryApi:()=>({searchByTerms:async()=>[]})};
+ p.executeSpecificParentFirst=async(_a,_b,_c,_d,_e,_f,_trace,qs)=>{
+  calls.push('specific'); qs.parentBodyContinuation={hasPending:()=>true};
+  return [{filePath:'book',heading:'Perianal tumors',score:99}];
+ };
+ p.executeTopicsPass=async()=>{calls.push('topics');return [];};
+ const qs={se:{unifiedExtendedPass:true,parentsAsConcepts:true,deferredExtendedPass:true,topicsPass:true},
+   exhaustiveCoverage:true,extendedPassTried:false};
+ const result=await p.runQueryFallbackChain(concepts,{}, {source:'library',hits:[],note:null},[], 'test', qs);
+ assert.deepEqual(calls,['specific']);
+ assert.equal(result.extendedCandidates.length,1);
+ assert.equal(qs.deferredTopicsPending,true);
+ assert.equal(qs.extendedPassTried,true);
+ assert.equal(qs.specificParentTried,true);
+});
+test('empty specific round falls through to the existing B2 and parent chain',async()=>{
+ const {methodClass,DebugLogger}=require('./runtime.cjs');
+ const C=methodClass('library/LibraryExtendedPass.ts','LibraryExtendedPass',['runQueryFallbackChain'],{
+  DebugLogger,mergeExtendedCandidates:(a,b)=>[...a,...b],buildParentRoundConcepts:()=>({parentConcepts:[concepts[1]],parentNames:['гепатоидная железа']})
+ });
+ const p=new C(),calls=[];
+ p.host={libraryApi:()=>({searchByTerms:async()=>[]})};
+ p.executeSpecificParentFirst=async()=>{calls.push('specific');return null;};
+ p.executeTopicsPass=async()=>{calls.push('topics');return null;};
+ p.runExtendedPass=async()=>{calls.push('parent');return [{filePath:'book',heading:'chapter',score:10}];};
+ const qs={se:{unifiedExtendedPass:true,parentsAsConcepts:true,deferredExtendedPass:true,topicsPass:true,extendedPassMinCandidates:5},
+   exhaustiveCoverage:true,extendedPassTried:false};
+ const result=await p.runQueryFallbackChain(concepts,{}, {source:'library',hits:[],note:null},[], 'test', qs);
+ assert.deepEqual(calls,['specific','topics','parent']);
+ assert.equal(result.extendedCandidates.length,1);
+ assert.notEqual(qs.deferredTopicsPending,true);
+});
+test('deferred B2 executes once and retains the parent continuation',async()=>{
+ const {SearchExecution}=load('library/SearchExecution');
+ const {LibraryExtendedPass}=load('library/LibraryExtendedPass');
+ const calls=[];
+ const continuation={hasPending:()=>true,resume:async()=>{calls.push('parent');return null;}};
+ const qs={se:{topicsPass:true},execution:new SearchExecution(),parentBodyContinuation:continuation,deferredTopicsPending:true};
+ const cursor={cursorId:'c',shelf:[],currentIndex:-1},bundle={source:'library',cursor};
+ const pass=new LibraryExtendedPass({shelfAssembly:{preResolveShelfTranslations:async()=>{}},expansionReadyCallbacks:new Set()});
+ pass.executeTopicsPass=async()=>{calls.push('topics');return null;};
+ await pass.runDeferredExtendedPass({concepts,opts:{},scoreTokens:[],qs,minHits:5},bundle);
+ assert.deepEqual(calls,['topics']);
+ assert.equal(qs.parentBodyContinuation,continuation);
+ assert.equal(qs.deferredTopicsPending,false);
+ await pass.runDeferredExtendedPass({concepts,opts:{},scoreTokens:[],qs,minHits:5},bundle);
+ assert.deepEqual(calls,['topics','parent']);
+});
+test('early parent proof without required species cannot defer B2',async()=>{
+ const {SearchExecution}=load('library/SearchExecution');
+ const {LibraryExtendedPass}=load('library/LibraryExtendedPass');
+ const original=[...concepts,{source:'собаки',class:'species',terms:['собаки','dogs'],isMain:false}];
+ const scoped={filePath:'first',noteName:'first',heading,headingRaw:heading,sectionText:'',score:40,bookPrior:0,chapterEvidence:0,matchKind:'heading'};
+ const qs={se:{},execution:new SearchExecution()};
+ const pass=new LibraryExtendedPass({plugin:{},collector:{collectCandidates:async()=>[scoped]}});
+ const api={searchByTerms:async()=>[{filePath:'first',matches:[{kind:'heading',label:heading}]}]};
+ pass.verifyParentBodies=async(_c,_concepts,state)=>{
+  state.parentBodyContinuation={hasPending:()=>true};
+  scoped.originalBodyEvidence={status:'confirmed',from:1,to:1,pages:[{page:1,snippet:'аденома гепатоидной железы'}],current:()=>true};
+  return [scoped];
+ };
+ const result=await pass.executeSpecificParentFirst(api,[concepts[1]],['гепатоидная железа'],original,{},[],null,qs);
+ assert.equal(result,null);
+ assert.equal(qs.parentBodyContinuation,undefined);
+ assert.equal(qs.shelfCandidates[0].relatedTopic,true);
+});
+test('deferred B2 publishes source-backed topic while keeping parent continuation',async()=>{
+ const {SearchExecution}=load('library/SearchExecution');
+ const {LibraryExtendedPass}=load('library/LibraryExtendedPass');
+ const continuation={hasPending:()=>true,resume:async()=>null};
+ const qs={se:{topicsPass:true},execution:new SearchExecution(),parentBodyContinuation:continuation,deferredTopicsPending:true};
+ const cursor={cursorId:'c',shelf:[],currentIndex:-1},bundle={source:'library',cursor};
+ const proof={status:'confirmed',from:1,to:1,pages:[{page:1,snippet:'аденома гепатоидной железы'}],current:()=>true};
+ const topic={filePath:'book',noteName:'book',heading:'аденома гепатоидной железы',headingRaw:'topic',sectionText:'',score:75,bookPrior:0,chapterEvidence:0,matchKind:'heading',queryEvidence:'topic',originalBodyEvidence:proof,
+ retrievalQuality:{status:'direct',matched:['аденома гепатоидной железы'],missing:[],weak:[],reason:'local-source-evidence',topicAligned:true,evidence:'аденома гепатоидной железы'}};
+ const pass=new LibraryExtendedPass({shelfAssembly:{preResolveShelfTranslations:async()=>{}},expansionReadyCallbacks:new Set(),computeMatchedTerms:()=>[]});
+ pass.executeTopicsPass=async()=>[topic];
+ const added=await pass.runDeferredExtendedPass({concepts,opts:{},scoreTokens:[],qs,minHits:5},bundle);
+ assert.equal(added,1);
+ assert.equal(cursor.shelf[0].retrievalQuality.status,'direct');
+ assert.equal(qs.parentBodyContinuation,continuation);
 });

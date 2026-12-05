@@ -122,6 +122,10 @@ export interface QueryState {
     plan?: import('./LibrarySearchPlanner').SearchPlan;
     /** Explicit parent-combination scope; absent for the original query. */
     parentRoundConcepts?: Concept[];
+    /** Avoid repeating the bounded specific-anatomy provider lookup. */
+    specificParentTried?: boolean;
+    /** A topic pass deferred after an early source-backed result. */
+    deferredTopicsPending?: boolean;
     /** Query-local unfinished parent routes, resumed after the foreground answer. */
     parentBodyContinuation?: {
         resume: (options?: { synchronous?: boolean; maxTurns?: number; execution?: SearchExecution }) => Promise<Candidate[] | null>;

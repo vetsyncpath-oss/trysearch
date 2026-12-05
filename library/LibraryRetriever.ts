@@ -522,7 +522,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     // проходе живёт в qs.deferredCtx (DeferredPassCtx, ссылка на qs исходного
     // запроса) — наконец больше не теряется при завершении gather().
     /** Подписчики готовности фоновой подгрузки (аналог chapterMapReadyCallbacks). */
-    public expansionReadyCallbacks = new Set<(cursor: LibraryCursor, addedCount: number) => void>();
+    public expansionReadyCallbacks = new Set<(cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void>();
     /** Replay-буфер: последняя подгрузка (покрывает событие до подписки). */
     public _lastExpansion: { cursorId: string | number | undefined; addedCount: number; shelf: ShelfEntry[]; at: number } | null = null;
     /** Активная (выполняющаяся) фоновая подгрузка — для UI-индикатора «идёт расширение». */
@@ -533,7 +533,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      * Возвращает отписку. Событие пассивное (без подписчиков — просто мутация
      * полки); подписчик сам фильтрует stale-курсоры (cursorId).
      */
-    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number) => void): () => void {
+    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void): () => void {
         this.expansionReadyCallbacks.add(cb);
         return () => { this.expansionReadyCallbacks.delete(cb); };
     }

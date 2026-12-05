@@ -43,7 +43,7 @@ export interface ShelfNavigator {
     gatherBodySwitchToIndex(cursor: LibraryCursor, targetIndex: number, opts?: LibraryDeepOptions, qs?: QueryState): Promise<LibraryBundle>;
     getLastExpansionFor(cursorId: string | number | undefined): { addedCount: number; shelf: ShelfEntry[] } | null;
     readonly activeExpansionCursorId: string | number | undefined;
-    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number) => void): () => void;
+    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void): () => void;
 }
 
 /** Чтение внутри главы, сводки, grounding-текст. */
