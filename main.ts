@@ -286,7 +286,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
         anchorFile: TFile | null,
         opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor;
             signal?: AbortSignal; cancellationKey?: string; isInteractionActive?: () => boolean;
-            onProgress?: SearchProgressListener } = {},
+            onProgress?: SearchProgressListener; showShelfFollowup?: boolean } = {},
     ): Promise<{ text: string; cursor?: LibraryCursor; searchPath?: LibrarySearchPath; navStatus?: string }> {
         const lr = this.libraryRetriever;
         // A missing outline provider does not imply that local body and note
@@ -327,8 +327,14 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 // с начала, cursor return value был dead data).
                 cursor: opts.cursor,
             });
-            const searchNotice = formatSearchNotice(bundle?.searchPath, bundle?.searchIncomplete);
-            if (searchNotice && !opts.signal?.aborted) new Notice(searchNotice, 6000);
+            const showSearchNotice = (answeringFromLibrary = false) => {
+                if (opts.signal?.aborted) return;
+                const message = formatSearchNotice(bundle?.searchPath, bundle?.searchIncomplete, {
+                    answeringFromLibrary,
+                    cursor: bundle?.cursor,
+                });
+                if (message) new Notice(message, 6000);
+            };
             if (bundle && (bundle.source !== 'none' || (bundle.cursor?.shelfOnly && bundle.cursor.shelf.length > 0))) {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.
@@ -379,6 +385,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 }
 
                 const formattedText = lr.asGroundingText(bundle, maxChars);
+                showSearchNotice(opts.showShelfFollowup === true && bundle.hits.length > 0 && !!formattedText.trim());
 
                 // [v9 → FIX P1-4 + P3-36 / OVERHAUL] Диагностика усечения:
                 // флаг читается с бандла (честный факт среза), контент книг
@@ -412,6 +419,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                     navStatus: bundle.navStatus,
                 };
             }
+            showSearchNotice();
             // [P0-FIX-1] Даже при source === 'none' возвращаем navStatus —
             // это критически важно для cursor-version-mismatch / cursor-pdf-missing
             // (когда gather возвращает bundle без hits, но с navStatus).

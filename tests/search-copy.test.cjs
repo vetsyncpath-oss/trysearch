@@ -78,3 +78,19 @@ test('a chapter miss limits both the notice and the model instruction to checked
     assert.match(message.content, /в проверенных фрагментах главы совпадений нет/);
     assert.match(message.content, /«Новая тема»/);
 });
+
+test('a usable library hit with active shelf coverage gets the answer-and-followup notice', () => {
+    const incomplete = { reason: 'linear-files', total: 18, remaining: 4 };
+    const running = { status: 'running' };
+    const withCursor = (answeringFromLibrary, searchCoverage, shelfOnly = false) => ({
+        answeringFromLibrary, cursor: { shelfOnly, searchCoverage },
+    });
+    assert.equal(formatSearchNotice('body', incomplete, withCursor(true, running)), searchCopy.answerWithShelf);
+    for (const followup of [withCursor(false, running), withCursor(true, running, true),
+        withCursor(true, { status: 'cancelled' }), withCursor(true, { status: 'complete' })]) {
+        assert.match(formatSearchNotice('body', incomplete, followup), /не проверено 4 из 18 переводов/);
+        assert.doesNotMatch(formatSearchNotice('body', incomplete, followup), /отвечу по нему|результаты поиска могут быть неполными/i);
+    }
+    assert.match(formatSearchNotice('obsidian', incomplete, withCursor(true, running)), /Совпадения найдены в заметках/);
+    assert.equal(formatSearchNotice('body', undefined, withCursor(true, running)), undefined);
+});

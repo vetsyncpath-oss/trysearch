@@ -1639,6 +1639,7 @@ export class ChatView extends ItemView {
                 this.librarySearchOwner = owner;
                 const result = await this.plugin.resolveLibraryVariable(q, f, {
                     ...opts, signal, cancellationKey: this.librarySearchChannel,
+                    showShelfFollowup: true,
                     isInteractionActive: () => this.isLibraryInteractionActive(),
                 });
                 if (signal.aborted) throw new Error('Search cancelled');
@@ -5535,7 +5536,10 @@ export class ChatView extends ItemView {
             return { role: 'system', content: '' };
         }
 
-        const searchNotice = formatSearchNotice(assembled.searchPath, assembled.searchIncomplete);
+        const searchNotice = formatSearchNotice(assembled.searchPath, assembled.searchIncomplete, {
+            answeringFromLibrary: !!assembled.libraryFirstHit && !!assembled.libraryText?.trim(),
+            cursor: assembled.libraryCursor,
+        });
         if (searchNotice) new Notice(searchNotice, 6000);
 
         // [FIX CV-1] Заменяем 3 ручных обновления (lastRoutedSources, lastLibraryFooter,

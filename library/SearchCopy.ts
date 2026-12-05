@@ -1,5 +1,5 @@
 import type { SearchProgress, SearchProgressStage } from './SearchExecution';
-import type { SearchIncomplete, SearchIncompleteDetail } from './LibraryRetrieverTypes';
+import type { LibraryCursor, SearchIncomplete, SearchIncompleteDetail } from './LibraryRetrieverTypes';
 import { searchIncompleteDetails } from './SearchIncomplete';
 
 export const searchCopy = {
@@ -19,6 +19,7 @@ export const searchCopy = {
     shelfEmpty: 'Полка пуста.',
     fromTranslations: 'Совпадение найдено в тексте перевода PDF.',
     fromNotes: 'Совпадения найдены в заметках.',
+    answerWithShelf: 'Нашёл неплохой вариант, отвечу по нему. Другие совпадения будут постепенно появляться на полке.',
     cacheDescription: 'Кэш индекса ускоряет повторный поиск по тексту переводов PDF.',
 } as const;
 
@@ -48,11 +49,16 @@ function describeIncomplete({ reason, total, remaining }: SearchIncompleteDetail
 }
 
 /** One message per search entry point. File counts belong to their own pass. */
-export function formatSearchNotice(path?: string, incomplete?: SearchIncomplete): string | undefined {
+export function formatSearchNotice(path?: string, incomplete?: SearchIncomplete, followup?: {
+    answeringFromLibrary: boolean;
+    cursor?: Pick<LibraryCursor, 'shelfOnly' | 'searchCoverage'>;
+}): string | undefined {
     const source = path === 'obsidian' ? searchCopy.fromNotes : undefined;
     if (!incomplete) return source;
+    if (!source && followup?.answeringFromLibrary && !followup.cursor?.shelfOnly
+        && followup.cursor?.searchCoverage?.status === 'running') return searchCopy.answerWithShelf;
     const details = searchIncompleteDetails(incomplete).map(describeIncomplete);
-    return [...new Set([...(source ? [source] : []), 'Результаты поиска могут быть неполными.', ...details])].join(' ');
+    return [...new Set([...(source ? [source] : []), ...details])].join(' ');
 }
 
 
