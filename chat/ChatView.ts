@@ -1,4 +1,4 @@
-import { formatSearchNotice, searchCopy } from '../library/SearchCopy';
+import { formatSearchNotice, formatSearchProgress, searchCopy } from '../library/SearchCopy';
 import {
     ItemView,
     WorkspaceLeaf,
@@ -4200,6 +4200,7 @@ export class ChatView extends ItemView {
         const wantsContinue = this.detectLibraryContinuation(rawQuestion);
 
         if (wantsContinue) {
+            this.updateSearchLoadingText(this.activeBotMsgId, formatSearchProgress({ stage: 'chapter' }));
             sysMsg = await this.buildLibraryContinuationSystemMessage(rawQuestion, false);
         }
 
@@ -4361,6 +4362,7 @@ export class ChatView extends ItemView {
 
                 if (effectiveIntent.kind === 'in-chapter-word-search') {
                     // [PR-23] In-chapter word search path.
+                    this.updateSearchLoadingText(this.activeBotMsgId, formatSearchProgress({ stage: 'chapter' }));
                     sysMsg = await this.buildInChapterWordSearchSystemMessage(rawQuestion);
                     // [HYBRID-CONTEXT] В sticky режиме — augment с разрешением истории
                     if (sysMsg && this.cursorStickiness === 'sticky') {
@@ -4379,6 +4381,7 @@ export class ChatView extends ItemView {
                             ...this.libraryCursor,
                             availablePages: this.libraryCursor.availablePages.slice(0, 10),
                         };
+                        this.updateSearchLoadingText(this.activeBotMsgId, formatSearchProgress({ stage: 'chapter' }));
                         let searchResult = await lr.searchWithinChapter(limitedCursor, rawQuestion);
                         if (!searchResult.found) {
                             // [Q-3A step 1] LLM sub-query для расширенных aliases
@@ -5169,7 +5172,7 @@ export class ChatView extends ItemView {
             }
 
             // [v1.2.2] Search phase complete — switch loading text to "Генерирую ответ..."
-            this.updateUIMessage(botMsgId, 'Генерирую ответ...', true);
+            this.updateSearchLoadingText(botMsgId, 'Генерирую ответ…');
 
             // Budget messages
             // [v7/C6] Dynamic budget based on provider's context window.
@@ -5477,6 +5480,9 @@ export class ChatView extends ItemView {
         const owner = this.activeBotMsgId;
         const state: AssemblerState = {
             onLibrarySearchStart: () => { this.librarySearchOwner = owner; },
+            onLibraryProgress: progress => {
+                if (!signal?.aborted) this.updateSearchLoadingText(owner, formatSearchProgress(progress));
+            },
             librarySearchScope: this.librarySearchScope.signal,
             isLibraryInteractionActive: () => this.isLibraryInteractionActive(),
             signal,
@@ -6253,6 +6259,17 @@ export class ChatView extends ItemView {
         }
         // Если есть сообщения, но без libraryContext — не меняем state.
         // Caller (retry/edit) установит его явно.
+    }
+
+    private updateSearchLoadingText(id: string | null, text: string): void {
+        if (!id || this.activeBotMsgId !== id || !this.isProcessing) return;
+        const message = this.messages.find(item => item.id === id);
+        if (!message?.isLoading || message.content === text) return;
+        message.content = text;
+        const content = this.messagesContainer.querySelector(`[data-id="${id}"] .ai-msg-content`);
+        if (!content) return;
+        this.renderTokens.set(id, (this.renderTokens.get(id) ?? 0) + 1);
+        content.textContent = text;
     }
 
     private updateUIMessage(id: string, newContent: string, isLoading: boolean = true) {

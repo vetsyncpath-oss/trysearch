@@ -580,6 +580,8 @@ export interface LibraryGatherOptions {
     cancellationKey?: string;
     /** Recent interaction in the view that owns this search. */
     isInteractionActive?: () => boolean;
+    /** Progress before the foreground result is returned. */
+    onProgress?: import('./SearchExecution').SearchProgressListener;
     /** @internal Shared lifecycle propagated to round/helper calls. */
     execution?: import('./SearchExecution').SearchExecution;
     /** @internal True only while the parent queue actually runs in background. */

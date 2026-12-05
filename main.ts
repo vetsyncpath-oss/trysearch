@@ -1,3 +1,5 @@
+import { trackSearchWorkspaceInteraction } from './library/SearchWorkspaceInteraction';
+import type { SearchProgressListener } from './library/SearchExecution';
 import { formatSearchNotice } from './library/SearchCopy';
 import {
     App,
@@ -283,7 +285,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
         rawQuestion: string,
         anchorFile: TFile | null,
         opts: { deepMode?: boolean; forceLibraryMode?: boolean; cursor?: LibraryCursor;
-            signal?: AbortSignal; cancellationKey?: string; isInteractionActive?: () => boolean } = {},
+            signal?: AbortSignal; cancellationKey?: string; isInteractionActive?: () => boolean;
+            onProgress?: SearchProgressListener } = {},
     ): Promise<{ text: string; cursor?: LibraryCursor; searchPath?: LibrarySearchPath; navStatus?: string }> {
         const lr = this.libraryRetriever;
         // A missing outline provider does not imply that local body and note
@@ -313,6 +316,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 signal: opts.signal,
                 cancellationKey: opts.cancellationKey,
                 isInteractionActive: opts.isInteractionActive,
+                onProgress: opts.onProgress,
                 // [C2] Всегда deep mode для {{library}}.
                 deepMode: opts.deepMode ?? true,
                 deep: { pageMaxChars, nextBookOnOverflow: true },
@@ -606,6 +610,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
         // поднимет ядро, когда вход подтвердится (в т.ч. позже в этой же
         // сессии — без перезапуска Obsidian, гайд §2.4).
         this.initVamGuard();
+        this.register(trackSearchWorkspaceInteraction(this.app.workspace, window));
 
         // [VAM] Локальный минимум: статусная команда не требует входа (§5).
         // Зарегистрирована ДО ветвления — доступна и в «спящем» состоянии.

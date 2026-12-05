@@ -1580,7 +1580,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     }
 
     async gather(input: TFile | string, opts: LibraryGatherOptions = {}): Promise<LibraryBundle> {
-        const execution = this.searchExecutions.begin(opts.cancellationKey, opts.signal);
+        const execution = this.searchExecutions.begin(opts.cancellationKey, opts.signal, opts.isInteractionActive, opts.onProgress);
+        execution.reportProgress('preparing');
         opts = { ...opts, signal: execution.signal, execution };
         execution.diagnostics = this.searchDiagnostics?.start(execution.requestId,
             typeof input === 'string' ? input : input?.basename ?? '', {
@@ -1757,6 +1758,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 const tTerminal = Date.now();
                 if (qs.se.vaultNotesFallbackEnabled === true
                     && (opts.forceBodySearch || !isLowConfidenceMainAnchor(qs.resolvedConcepts))) {
+                    execution.reportProgress('notes');
                     const scanConcepts = qs.resolvedConcepts;
                     DebugLogger.lib?.info?.('[Lib] terminal zero-result → obsidian scan fallback', {
                         concepts: scanConcepts.length,
@@ -1826,8 +1828,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             // (deep и не-deep пути оба возвращают бандл через gatherInner).
             // [Э3.1 / R-5] qs передаётся ссылкой: фоновая цепочка продолжает
             // работать с снапшотом/контекстом ИСХОДНОГО запроса.
-            const makeBackgroundExecution = () => opts.isInteractionActive
-                ? execution.forkBackground(opts.isInteractionActive) : execution;
+            const makeBackgroundExecution = () => execution.forkBackground(opts.isInteractionActive);
             if (bundle.cursor && bundle.source === 'library' && bundle.cursor.chapterMap == null) {
                 void this.buildChapterMapInBackground(bundle.cursor, makeBackgroundExecution());
             }
@@ -1846,6 +1847,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             this.endTrace(trace, null, e);
             throw e;
         } finally {
+            execution.finishProgress();
             // [F8 FIX / ВОЛНА 7] Счётчик сборки: декремент на ЛЮБОМ выходе
             // (ранний return выше — тоже: endTrace-механика сработала в теле).
             this._activeGathers--;
@@ -1901,6 +1903,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             const { shouldReturn, bundle: preBundle, api } = this.validateGatherPreconditions(opts);
             if (shouldReturn) {
                 if (opts.cursor && opts.cursor.cursorVersion === LIBRARY_CURSOR_VERSION) {
+                    qs.execution?.reportProgress?.('chapter');
                     return await awaitSearch(qs.execution, () => this.cursorNav.gatherContinue(opts.cursor, opts, { note: null, hits: [], source: 'none', alternatives: [] }));
                 }
                 if (!opts.cursor && !api) qs.searchIncomplete ??= { reason: 'provider-error', total: 1, remaining: 1 };
@@ -1947,6 +1950,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
 
             this.prepareSearchPlan(concepts, qs);
             if (opts.bookSearch) {
+                qs.execution?.reportProgress?.('outlines');
                 qs.trace?.pass('bookScopedSearch');
                 if (!opts.forceBook) {
                     qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
@@ -2030,6 +2034,8 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 ));
                 return result ?? bundle;
             }
+
+            qs.execution?.reportProgress?.('outlines');
 
             // [ВОЛНА 18-d / COMPARISON-ROUNDS] Сравнение — особое состояние +
             // обособленный пайплайн: ДВА почти параллельных раунда (один на

@@ -41,6 +41,7 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
             const pages = [...new Set(indexed)].filter(p => p !== link.page).slice(0, 2);
             pages.push(link.page);
             attempted++;
+            qs.execution?.reportProgress?.('proof');
             const texts = await awaitSearch(qs.execution, () => host.pdfHelper.getTranslationForPages(file, pages, pdf, host.headingForExtraction(c.heading), false, qs.execution));
             if (!current()) continue;
             for (const page of pages) {

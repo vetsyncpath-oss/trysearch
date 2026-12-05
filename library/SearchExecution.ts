@@ -1,3 +1,4 @@
+import { isSearchWorkspaceBusy } from './SearchWorkspaceInteraction';
 import type { SearchDiagnosticRun } from './SearchDiagnostics';
 
 /** Cancellation is a distinct outcome, never a search miss. */
@@ -40,6 +41,10 @@ let nextRequestId = 0;
 const INTERACTIVE_SLICE_MS = 4;
 const INTERACTIVE_YIELD_MS = 8;
 
+export type SearchProgressStage = 'preparing' | 'chapter' | 'outlines' | 'related' | 'proof' | 'vocabulary' | 'translations' | 'notes' | 'rag';
+export type SearchProgress = { stage: SearchProgressStage; processed?: number; total?: number };
+export type SearchProgressListener = (progress: SearchProgress) => void;
+
 /** A per-request budget shared by original, parent and deferred rounds. */
 export class SearchExecution {
     readonly requestId = ++nextRequestId;
@@ -56,9 +61,11 @@ export class SearchExecution {
     private nextInteractionCheckAt = 0;
     private interactionWaitMs = 0;
     private pendingYield?: Promise<void>;
+    private lastProgress?: SearchProgress;
+    private lastProgressAt = 0;
 
     constructor(external?: AbortSignal, private sliceBudgetMs = 8,
-        private isInteractionActive?: () => boolean) {
+        private isInteractionActive?: () => boolean, private onProgress?: SearchProgressListener) {
         if (external) {
             const abort = () => this.cancel();
             external.addEventListener('abort', abort, { once: true });
@@ -68,16 +75,33 @@ export class SearchExecution {
     }
     check(): void { if (this.signal.aborted) throw new SearchCancelledError(this.requestId); }
     cancel(): void { this.controller.abort(); this.unlink?.(); this.unlink = undefined; }
-    forkBackground(isInteractionActive: () => boolean): SearchExecution {
+    forkBackground(isInteractionActive?: () => boolean): SearchExecution {
         const background = new SearchExecution(this.signal, 8, isInteractionActive);
         background.diagnostics = this.diagnostics;
         return background;
     }
     getInteractionWaitMs(): number { return this.interactionWaitMs; }
+    isInteractionBusy(): boolean {
+        return isSearchWorkspaceBusy() || this.isInteractionActive?.() === true;
+    }
+    finishProgress(): void { this.onProgress = undefined; }
+    reportProgress(stage: SearchProgressStage, processed?: number, total?: number): void {
+        if (!this.onProgress || this.signal.aborted) return;
+        const current = now();
+        const previous = this.lastProgress;
+        if (previous?.stage === stage) {
+            if (processed === undefined || (previous.processed === processed && previous.total === total)) return;
+            if (previous.total === total && current - this.lastProgressAt < 200) return;
+        }
+        const progress = { stage, processed, total };
+        this.lastProgress = progress;
+        this.lastProgressAt = current;
+        try { this.onProgress(progress); } catch { /* Display failures must not interrupt retrieval. */ }
+    }
     needsYield(): boolean {
         this.check();
         const current = now();
-        const active = this.isInteractionActive?.() === true;
+        const active = this.isInteractionBusy();
         const budget = active ? Math.min(this.sliceBudgetMs, INTERACTIVE_SLICE_MS) : this.sliceBudgetMs;
         return this.pendingYield !== undefined
             || this.sliceWorkMs + current - this.sliceStart >= budget
@@ -99,7 +123,7 @@ export class SearchExecution {
     private async pauseForEventLoop(): Promise<void> {
         this.observe();
         this.yielded++;
-        const active = this.isInteractionActive?.() === true;
+        const active = this.isInteractionBusy();
         const start = now();
         await this.waitForTimer(active ? INTERACTIVE_YIELD_MS : 0);
         if (active) this.interactionWaitMs += now() - start;
@@ -138,9 +162,10 @@ export class SearchExecution {
 /** Foreground calls supersede only their own channel; independent callers use keys. */
 export class SearchExecutionRegistry {
     private channels = new Map<string, SearchExecution>();
-    begin(key = 'foreground', external?: AbortSignal): SearchExecution {
+    begin(key = 'foreground', external?: AbortSignal, isInteractionActive?: () => boolean,
+        onProgress?: SearchProgressListener): SearchExecution {
         this.channels.get(key)?.cancel();
-        const execution = new SearchExecution(external);
+        const execution = new SearchExecution(external, 8, isInteractionActive, onProgress);
         this.channels.set(key, execution);
         return execution;
     }
@@ -204,7 +229,8 @@ export async function mapSearchLimited<T, R>(values: readonly T[], concurrency: 
     execution?.check();
     const out = new Array<R>(values.length);
     let next = 0;
-    const count = Math.max(1, Math.min(values.length, Math.floor(concurrency) || 1));
+    const slots = Math.floor(concurrency) || 1;
+    const count = Math.max(1, Math.min(values.length, execution?.isInteractionBusy?.() ? Math.min(2, slots) : slots));
     await awaitSearch(execution, () => Promise.all(Array.from({ length: count }, async () => {
         while (next < values.length) {
             execution?.check();

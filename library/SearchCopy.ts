@@ -1,3 +1,4 @@
+import type { SearchProgress, SearchProgressStage } from './SearchExecution';
 import type { SearchIncomplete, SearchIncompleteDetail } from './LibraryRetrieverTypes';
 import { searchIncompleteDetails } from './SearchIncomplete';
 
@@ -52,4 +53,26 @@ export function formatSearchNotice(path?: string, incomplete?: SearchIncomplete)
     if (!incomplete) return source;
     const details = searchIncompleteDetails(incomplete).map(describeIncomplete);
     return [...new Set([...(source ? [source] : []), 'Результаты поиска могут быть неполными.', ...details])].join(' ');
+}
+
+
+const progressLabels: Record<SearchProgressStage, string> = {
+    preparing: 'Разбираю запрос…',
+    chapter: 'Ищу в открытой главе…',
+    outlines: 'Ищу по оглавлениям…',
+    related: 'Ищу связанные главы…',
+    proof: 'Проверяю совпадения в источниках…',
+    vocabulary: 'Готовлю поиск по переводам PDF…',
+    translations: searchCopy.deepStarted,
+    notes: 'Ищу по обычным заметкам…',
+    rag: 'Ищу по индексу RAG…',
+};
+
+export function formatSearchProgress(progress: SearchProgress): string {
+    const { stage, processed, total } = progress;
+    if (processed !== undefined && total && total > 0) {
+        if (stage === 'vocabulary') return `Готовлю переводы к поиску · ${processed}/${total}`;
+        if (stage === 'translations') return `Обрабатываю переводы PDF · ${processed}/${total}`;
+    }
+    return progressLabels[stage];
 }

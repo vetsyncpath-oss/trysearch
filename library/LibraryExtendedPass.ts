@@ -876,6 +876,8 @@ export class LibraryExtendedPass {
             return null;
         }
 
+        qs.execution?.reportProgress?.('related');
+
         // A single dictionary parent can open a route, regardless of class;
         // parent eligibility never replaces original-query body verification.
 
@@ -1265,6 +1267,7 @@ export class LibraryExtendedPass {
         opts: LibraryGatherOptions = {}, scoreTokens: string[] = [],
         parentConcepts?: Concept[], foregroundMaxTurns?: number,
     ): Promise<Candidate[] | null> {
+        if (candidates.length) qs.execution?.reportProgress?.('proof');
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
             (background, execution) => background ? this.deferredRoundBoundaryYield({ ...qs, execution })
                 : execution?.yield() ?? Promise.resolve(), opts, scoreTokens, parentConcepts, foregroundMaxTurns);
@@ -1561,6 +1564,7 @@ export class LibraryExtendedPass {
                 const { parentConcepts, parentNames } =
                     buildParentRoundConcepts(concepts, this.host.aliasState, this.host.classifierCache);
                 if (parentConcepts.length) {
+                    qs.execution?.reportProgress?.('related');
                     const early = await this.executeSpecificParentFirst(
                         api, parentConcepts, parentNames, concepts, opts, scoreTokens, qs.trace, qs,
                     );
@@ -1762,6 +1766,8 @@ export class LibraryExtendedPass {
         const cacheData = (bodySearchCache as any).cache as
             { files: Map<string, { pdfPath?: string | null; topicPages?: Map<string, string[]>; pillStems?: Map<string, string[]> }> } | null;
         if (!cacheData?.files || cacheData.files.size === 0) return null;
+
+        qs.execution?.reportProgress?.('related');
 
         // ── Ключи (pure-хелпер TextUtils — единая логика с гейт-скриптом W3) ──
         const keys = buildTopicsPassKeys(concepts as any, qs.uncoveredTokens ?? []);

@@ -27,6 +27,7 @@
 //    работает по чистому вопросу, чтобы не загрязнять поиск.
 // ============================================================================
 
+import type { SearchProgressListener } from '../library/SearchExecution';
 import { resolveSearchEngineSettings } from '../types/searchEngine';
 import type { App, TFile } from 'obsidian';
 import type NoteAIAssistantPlugin from '../main';
@@ -134,6 +135,7 @@ export interface AssembledContext {
 export interface AssemblerState {
     librarySearchScope?: AbortSignal;
     onLibrarySearchStart?: () => void;
+    onLibraryProgress?: SearchProgressListener;
     isLibraryInteractionActive?: () => boolean;
     /** Сырой вопрос пользователя (НЕ finalUserText — без шаблона команды). */
     rawQuestion: string;
@@ -431,6 +433,7 @@ export class ContextAssembler {
 
             // ── 3. Mentions ────────────────────────────────────────────────────────
             if (wantRetrieval && allowVaultNotes && !parts.some(part => part.kind === 'library')) {
+                state.onLibraryProgress?.({ stage: 'notes' });
                 await this.runMentionsStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
                 if (parts.some(p => p.kind === 'mentions')) coverage = 'grounded';
                 DebugLogger.ctx.debug('mentions stage done', {
@@ -456,6 +459,7 @@ export class ContextAssembler {
                 hasLibraryContent, hasMentionsContent,
             });
             if (ragWillRun) {
+                state.onLibraryProgress?.({ stage: 'rag' });
                 await this.runRagStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
                 if (parts.some(p => p.kind === 'rag')) coverage = 'grounded';
                 DebugLogger.ctx.debug('rag stage done', {
@@ -617,6 +621,7 @@ export class ContextAssembler {
             state.onLibrarySearchStart?.();
             const libBundle = await lr.gather(rawQuestion, {
                 isInteractionActive: state.isLibraryInteractionActive,
+                onProgress: state.onLibraryProgress,
                 signal: state.signal,
                 cancellationKey: state.libraryCancellationKey,
                 maxHits: opts.libraryMaxHits ?? this.DEFAULT_LIB_HITS,
