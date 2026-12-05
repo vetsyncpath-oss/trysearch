@@ -300,6 +300,8 @@ export interface SearchOptions extends ChapterSearchOptions {
     scopeFiles?: string[];
     /** [Ф2b] Зеркало BodySearch.SearchOptions.concentrationMode — см. там. */
     concentrationMode?: boolean;
+    /** Explicit one-book search keeps every matching page for chapter ranking. */
+    bookSearch?: boolean;
     /** [P0-b / Спринт 1 §10.3 стадии 4–5] Индексы R_hard в ПЕРЕДАННОМ массиве
      *  concepts (план S0.5): full-AND v2 — passesBodyConceptFilterV2 (все
      *  жёсткие концепты обязаны присутствовать; ветка mainCount===0/E5
@@ -2312,7 +2314,7 @@ export class BodySearchCache {
                     // параллельном поле cdScore (score/BM25 остаётся
                     // recall-каналом пер-файлового отбора ниже — Р7-1).
                     const cd = concentrationMode
-                        ? concentrationPageScore(combined, scoringConcepts, dfcSnapshot)
+                        ? concentrationPageScore(combined, scoringConcepts, dfcSnapshot, { bookSearch: opts.bookSearch })
                         : null;
 
                     // [Э5.5 / C-7 — 2026-09-20] ЕДИНАЯ сниппет-политика с
@@ -2366,7 +2368,7 @@ export class BodySearchCache {
                 }
 
                 if (chapterMode) {
-                    fileMatches = await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution));
+                    fileMatches = await awaitSearch(opts.execution, () => collectChapterMatches(fileMatches, opts.hardConceptIdx!, opts.driverConceptIdx, opts.resolveChapter!, opts.execution, opts.bookSearch === true));
                 }
 
                 // [Ф2b / Р7-1] Пер-файловый отбор: топ-30 страниц файла по
@@ -2375,7 +2377,7 @@ export class BodySearchCache {
                 // обнулить целые книги). Отобранные страницы уходят в общий
                 // matches БЕЗ глобального среза — дедуп по L-главам и G
                 // сделают своё сжатие в bodyBuildShelf.
-                if (concentrationMode && fileMatches.length > PER_FILE_CANDIDATES) {
+                if (concentrationMode && !opts.bookSearch && fileMatches.length > PER_FILE_CANDIDATES) {
                     fileMatches.sort((a, b) => b.score - a.score);
                     fileMatches = fileMatches.slice(0, PER_FILE_CANDIDATES);
                 }
@@ -2390,7 +2392,7 @@ export class BodySearchCache {
             // Mode среза НЕТ — пер-файловый отбор уже выполнен выше, а
             // maxResults интерпретируется acquireBodyMatches как пер-файловый
             // потолок).
-            const top = concentrationMode ? matches : matches.slice(0, maxResults);
+            const top = concentrationMode || opts.bookSearch ? matches : matches.slice(0, maxResults);
 
             DebugLogger.cache?.info?.('searchInFiles: complete', {
                 // [HF15] filesScanned теперь = реально просканированные файлы

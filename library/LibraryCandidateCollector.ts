@@ -5,7 +5,7 @@ import { awaitSearch } from './SearchExecution';
 import { chapterBounds } from './ChapterSearch';
 import { countParentConceptsInText } from './LibraryScoring';
 import { inspectSearchEvidence, supportedResultCount, supportedSourceCount, type AliasEvidence } from './SearchEvidence';
-import { termPagesGet } from '../TextUtils';
+import { searchAliasCount, termPagesGet } from '../TextUtils';
 import { resultKey } from './ResultIdentity';
 // ============================================================================
 //  LibraryCandidateCollector.ts — сборка кандидатов библиотечного поиска
@@ -651,7 +651,10 @@ export class LibraryCandidateCollector {
             return null;
         }
         const sourceEvidence = inspectSearchEvidence(evidenceFields, concepts);
-        if (concepts.length > 0 && sourceEvidence.matches.length === 0) {
+        const headingText = stripPdfWikilinks(heading);
+        const relatedTopic = !qs.parentRoundConcepts?.length && concepts.some(concept =>
+            concept.isMain === true && concept.retrievalAliases?.some(alias => searchAliasCount(headingText, alias, [], 1)));
+        if (concepts.length > 0 && sourceEvidence.matches.length === 0 && !relatedTopic) {
             DebugLogger.lib?.debug?.('candidate: rejected unconfirmed provider match', {
                 heading, kind: m.kind, reason: 'no-source-alias-match',
             });
@@ -814,7 +817,7 @@ export class LibraryCandidateCollector {
             && CHANNEL_EVIDENCE_FLOOR_KINDS.has(String(m?.kind ?? ''))
             ? CHANNEL_EVIDENCE_FLOOR : 0;
         const effectiveEvidence = chapterEvidence > 0
-            ? chapterEvidence : channelEvidenceFloor;
+            ? chapterEvidence : Math.max(channelEvidenceFloor, relatedTopic ? CHANNEL_EVIDENCE_FLOOR : 0);
 
         // Вес канала матча — computeMatchKindBoost (LibraryScoring):
         // heading=1.0; callout и callout-title=2.0; callout-body=1.2;
@@ -1021,7 +1024,8 @@ export class LibraryCandidateCollector {
         }
 
         return {
-            queryEvidence: sourceEvidence.queryEvidence,
+            queryEvidence: relatedTopic && sourceEvidence.matches.length === 0 ? 'related' : sourceEvidence.queryEvidence,
+            relatedTopic: relatedTopic || undefined,
             aliasEvidence: sourceEvidence.matches,
             filePath: r.filePath, noteName: r.noteName,
             heading, headingRaw, sectionText,
@@ -2119,7 +2123,7 @@ export class LibraryCandidateCollector {
             const hasMainInQuery = concepts.some(isMainConcept); // единый предикат
             const hasOnlySpeciesMatch = matchedConcepts.length > 0
                 && matchedConcepts.every(m => m.class === 'species');
-            if (hasMainInQuery && hasOnlySpeciesMatch && !parentRetrievalCandidate) {
+            if (hasMainInQuery && hasOnlySpeciesMatch && !parentRetrievalCandidate && !c.relatedTopic) {
                 DebugLogger.lib?.debug?.('candidate: dropped (species-only match, query has main concept)', {
                     heading: c.heading.slice(0, 60),
                     matchedClasses: matchedConcepts.map(m => m.class),
@@ -2147,7 +2151,7 @@ export class LibraryCandidateCollector {
             // Замечание: matchedConcepts видят ПОЛНЫЙ заголовок (вкл. викилинки)
             // и могут содержать фантомные мэтчи по PDF-имени файла — правило
             // выносит приговор независимо от источника совпадения.
-            if (hasMainInQuery && !parentRetrievalCandidate && matchedConcepts.length > 0
+            if (hasMainInQuery && !parentRetrievalCandidate && !c.relatedTopic && matchedConcepts.length > 0
                 && !matchedConcepts.some(isMainConcept)) {
                 // Rescue-текст: заголовок (БЕЗ PDF-wikilinks — имя книги не
                 // считается), цепочка родителей (также очищенная), текст секции.
@@ -2659,6 +2663,11 @@ export class LibraryCandidateCollector {
                     pages: c.originalBodyEvidence.pages.map(p => ({page: p.page, text: p.snippet})),
                     chapter: {from: c.originalBodyEvidence.from, to: c.originalBodyEvidence.to, verified: true},
                 } : undefined);
+                if (c.relatedTopic && (c.retrievalQuality.status === 'unverified'
+                    || (c.retrievalQuality.reason === 'missing-required-concepts'
+                        && !isShelfAlternative(c.retrievalQuality, requirements)))) {
+                    c.retrievalQuality = { ...c.retrievalQuality, reason: 'related-heading' };
+                }
             }
         }
         // One title with all terms must not prevent other high-scoring sources

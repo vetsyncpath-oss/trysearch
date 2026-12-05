@@ -1,3 +1,4 @@
+import { formatSearchNotice, searchCopy } from '../library/SearchCopy';
 import {
     ItemView,
     WorkspaceLeaf,
@@ -14,6 +15,7 @@ import {
     Modal  // [UX-4 FIX] для showConfirmDialog в clearConversation
 } from 'obsidian';
 import type NoteAIAssistantPlugin from '../main';
+import { resolveBookQueryFromApp } from '../library/BookSearch';
 import { AIChatMessage, QUIZ_INSTRUCTION_BLOCK } from '../types';
 import { DEFAULT_PROMPT_TEMPLATES } from '../types';
 import { launchQuizFromText, parseCards } from '../QuizLauncher';
@@ -248,7 +250,6 @@ export class ChatView extends ItemView {
      * только прекращает ожидание ответа. Caller должен дополнительно
      * проверять signal.aborted перед тем, как мутировать DOM/state.
      */
-    private readonly librarySearchChannel = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     private activeRequestController: AbortController | null = null;
 
     /**
@@ -441,6 +442,8 @@ export class ChatView extends ItemView {
     // утечку между вызовами sendMessage. Если sendMessage прерывается на guard
     // или exception — _previousMainForTransfer уже null, нет stale-переноса.
     private _previousMainForTransfer: ConceptLike[] | null = null;
+    /** Independent per-chat search channel: a new send supersedes the previous search. */
+    private readonly librarySearchChannel = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
     // [PR-22 / Q32] Transient-флаг: pill click ожидает IN-PAGE TOPIC SEARCH.
     //
@@ -646,6 +649,53 @@ export class ChatView extends ItemView {
     // Context Tracking
     private lastActiveFileView: FileView | null = null;
     private lastActiveFile: TFile | null = null;
+
+    private bookScope: { path: string; name: string } | null = null;
+    private bookScopeEl: HTMLElement | null = null;
+
+    private prepareBookSearch(outlinePath: string, bookName: string): void {
+        if (!outlinePath || outlinePath.includes(']]')) {
+            new Notice('Не удалось определить заметку этой книги.', 5000);
+            return;
+        }
+        const draft = this.inputTextArea.value;
+        const existing = resolveBookQueryFromApp((this as any).app, draft);
+        const topic = existing.kind !== 'none' ? existing.query : draft.trimEnd();
+        this.bookScope = { path: outlinePath, name: bookName };
+        this.inputTextArea.value = topic;
+        this.inputTextArea.dispatchEvent(new Event('input', { bubbles: true }));
+        this.renderBookScopeChip();
+        this.inputTextArea.focus();
+        this.inputTextArea.setSelectionRange(topic.length, topic.length);
+    }
+
+    private clearBookScope(): void {
+        this.bookScope = null;
+        this.renderBookScopeChip();
+    }
+
+    private renderBookScopeChip(): void {
+        const el = this.bookScopeEl;
+        if (!el) return;
+        el.empty();
+        if (!this.bookScope) { el.hide(); return; }
+        const chip = el.createDiv({ cls: 'ai-book-scope-chip' });
+        setIcon(chip.createSpan({ cls: 'ai-book-scope-icon' }), 'book-open');
+        chip.createSpan({ cls: 'ai-book-scope-label', text: 'Поиск в книге' });
+        chip.createSpan({ cls: 'ai-book-scope-name', text: this.bookScope.name });
+        const close = chip.createEl('button', { cls: 'ai-book-scope-clear clickable-icon',
+            attr: { type: 'button', title: 'Убрать ограничение книгой' } });
+        setIcon(close, 'x');
+        close.onclick = () => { this.clearBookScope(); this.inputTextArea.focus(); };
+        el.show();
+    }
+
+    /** Append the chip's book to the outgoing text unless the text names a source itself. */
+    private applyBookScope(text: string, skip: boolean): string {
+        if (skip || !text || !this.bookScope) return text;
+        if (resolveBookQueryFromApp((this as any).app, text).kind !== 'none') return text;
+        return `${text} в [[${this.bookScope.path}]]`;
+    }
 
     // ── {{quiz}} Trigger State ────────────────────────────────────────────
     private quizTriggered: boolean = false;
@@ -1323,6 +1373,9 @@ export class ChatView extends ItemView {
         this.imagePreviewContainer = wrapper.createDiv({ cls: 'ai-chat-image-preview' });
         this.imagePreviewContainer.hide();
 
+        this.bookScopeEl = wrapper.createDiv({ cls: 'ai-book-scope' });
+        this.bookScopeEl.hide();
+
         const inputRow = wrapper.createDiv({ cls: 'ai-chat-input-row' });
 
         // [LIB-DEEP-TOGGLE] Левая кнопка поля ввода: скрепка (вложение
@@ -1466,25 +1519,7 @@ export class ChatView extends ItemView {
         this.stopButton = rightActions.createDiv({ cls: 'ai-chat-input-action is-stop' });
         setIcon(this.stopButton, 'square');
         this.stopButton.style.display = 'none';
-        this.stopButton.onclick = () => {
-            this.isProcessing = false;
-            this.plugin.agentManager?.cancelActiveRequest?.();
-            // [CHAT-P0-1 FIX] Abort the active HTTP request to stop token consumption.
-            // Without this, the API call continues consuming tokens even after Stop.
-            if (this.activeRequestController) {
-                this.activeRequestController.abort();
-                this.activeRequestController = null;
-            }
-            // [BUGFIX CV-AUDIT-6] Cancel topics generation — without this,
-            // topicsGenerating stays true and blocks all subsequent sends
-            // with no UI way to cancel it.
-            if (this.topicsGenerating) {
-                this.topicsGenerating = false;
-                new Notice('Topics generation stopped');
-            }
-            this.setLoadingState(false);
-            new Notice("Processing stopped");
-        };
+        this.stopButton.onclick = () => this.stopProcessing();
 
         this.sendButton = rightActions.createDiv({ cls: 'ai-chat-input-action is-send' });
         setIcon(this.sendButton, 'send');
@@ -1850,13 +1885,16 @@ export class ChatView extends ItemView {
      *     обмена (бот-сообщение уже «Остановлено пользователем.»).
      *   - Footer перерисовывается, чтобы UI отражал открученное состояние.
      */
-    private rollbackLibraryStateAfterAbort(snap: {
-        cursor: LibraryCursor | null;
-        session: any;
-        footer: LibraryFooter | null;
-        sources: any[];
-        parts: any;
-    }): void {
+    private finishLibraryRequest(generation: number, interrupted: boolean): void {
+        const pending = this.libraryAbortSnapshot;
+        if (!pending || pending.generation !== generation) return;
+        this.libraryAbortSnapshot = null;
+        const { state: snap, restoreIfEmpty } = pending;
+        // Keep a published discovery shelf browseable after interruption. On a
+        // completed deep search restore the reading position only on an empty result.
+        if (this.librarySession.cursor?.shelfOnly || this.libraryCursor?.shelfOnly) return;
+        if (!interrupted && (!restoreIfEmpty || this.librarySession.cursor
+            || this.librarySession.footer || this.librarySession.sources.length)) return;
         try {
             if (this.libraryCursor === snap.cursor
                 && this.librarySession === snap.session
@@ -1878,13 +1916,12 @@ export class ChatView extends ItemView {
                 this.expansionReadyUnsubscribe = null;
             }
             this.rerenderLastLibraryFooter();
-            new Notice('Запрос прерван — контекст поиска сброшен к состоянию до запроса.', 3000);
-            DebugLogger.chat?.info?.('[HOTFIX-14] library state rolled back after abort', {
+            DebugLogger.chat?.info?.('[HOTFIX-14] previous library session restored', {
                 hadCursor: !!snap.cursor,
                 rolledBackToBook: snap.cursor?.bookName ?? null,
             });
         } catch (e) {
-            console.warn('[HOTFIX-14] rollbackLibraryStateAfterAbort failed (non-fatal)', e);
+            console.warn('[HOTFIX-14] finishLibraryRequest failed (non-fatal)', e);
         }
     }
 
@@ -3188,6 +3225,31 @@ export class ChatView extends ItemView {
      * Единая точка рендеринга содержимого сообщения — устраняет дублирование
      * между initial render и re-render (раньше логика была в двух местах).
      */
+    private renderBookSearchAllAction(msgId: string): void {
+        const query = this.messages.find(m => m.id === msgId)?.bookSearchQuery;
+        if (!query) return;
+        const row = this.messagesContainer?.querySelector(`[data-id="${msgId}"]`) as any;
+        if (!row || row.querySelector('.ai-lib-scope-bar')) return;
+        const bar = row.createDiv({ cls: 'ai-lib-scope-bar' });
+        setIcon(bar.createSpan({ cls: 'ai-lib-scope-bar-icon' }), 'book-open');
+        bar.createSpan({ cls: 'ai-lib-scope-bar-text', text: 'Только выбранная книга' });
+        const button = bar.createEl('button', { cls: 'ai-lib-pill-btn ai-lib-search-all-books',
+            attr: { type: 'button', title: 'Повторить этот запрос без ограничения книгой' } });
+        setIcon(button, 'library');
+        button.createSpan({ cls: 'pill-label', text: 'Искать во всей библиотеке' });
+        button.onclick = () => {
+            if (this.guardBusy?.('поиск во всей библиотеке') || this.guardDraft?.()) return;
+            this.clearBookScope();
+            this.inputTextArea.value = /^тема:\s/iu.test(query) ? query : `тема: ${query}`;
+            this.inputTextArea.focus();
+            if (!this.librarianOn) {
+                new Notice('Включите библиотекаря и отправьте запрос.', 6000);
+                return;
+            }
+            void this.sendMessage();
+        };
+    }
+
     private renderMessageRowInto(msg: UIMessage, container: HTMLElement): void {
         // [REFACTOR] Delegated to MessageRenderer.
         this.messageRenderer?.renderMessageRowInto(msg, container);
@@ -3827,6 +3889,7 @@ export class ChatView extends ItemView {
         isRetry: boolean,
         owner: string,
         signal: AbortSignal,
+        bookSearch = false,
     ): Promise<{ rawQuestion: string; finalUserText: string } | null> {
         const rawQuestion = text;
         let finalUserText = text;
@@ -3836,6 +3899,11 @@ export class ChatView extends ItemView {
                 const instructions = text ? `\n\nAdditional Instructions: ${text}` : '';
                 finalUserText = `${promptTemplate}${instructions}`;
             }
+        }
+        if (bookSearch) {
+            // These template variables otherwise resolve unrelated vault text
+            // before the selected-book search has even started.
+            finalUserText = finalUserText.replace(/\{\{\s*(?:selection|content|library)\s*\}\}/gi, '');
         }
         finalUserText = await this.resolveVariablesLocally(finalUserText, owner, signal);
         return { rawQuestion, finalUserText };
@@ -3900,6 +3968,8 @@ export class ChatView extends ItemView {
         rawQuestion: string,
         overrideSysMsg: AIChatMessage | undefined,
         messagesToSend: AIChatMessage[],
+        signal?: AbortSignal,
+        selectedBook?: ReturnType<typeof resolveBookQueryFromApp>,
     ): Promise<void> {
         // Helper: replace or insert system message at position 0.
         const injectSystemMsg = (sysMsg: AIChatMessage, debugLabel: string, extra?: any) => {
@@ -4020,6 +4090,21 @@ export class ChatView extends ItemView {
             DebugLogger.chat.debug('system message NOT rebuilt', {
                 reason: this.isAgentMode ? 'agent mode (skipped)' : 'no rawQuestion',
             });
+            return;
+        }
+
+        const bookQuery = selectedBook ?? resolveBookQueryFromApp((this as any).app, rawQuestion);
+        if (bookQuery.kind === 'matched' && bookQuery.query) {
+            this._previousMainForTransfer = null;
+            this.librarySession = resetSession();
+            this.libraryCursor = null;
+            this.lastLibraryFooter = null;
+            this.lastRoutedSources = [];
+            const scoped = await this.buildSystemMessage(bookQuery.query, signal,
+                { outlinePath: bookQuery.book.path, bookName: bookQuery.book.name });
+            injectSystemMsg(scoped, 'selected book search');
+            // Prior chat turns may contain passages from other books.
+            if (messagesToSend.length > 2) messagesToSend.splice(1, messagesToSend.length - 2);
             return;
         }
 
@@ -4369,8 +4454,7 @@ export class ChatView extends ItemView {
                             if (autoFresh) {
                                 // Tooltip + automatic fresh search
                                 new Notice(
-                                    `Похоже, вы захотели выбрать новую тему. ` +
-                                    `Ищу «${subjectWord}» по всей библиотеке...`,
+                                    `Ищу «${subjectWord}» по всей библиотеке…`,
                                     4000
                                 );
                                 // Fall through to Path 3 (fresh search via ContextAssembler)
@@ -4581,11 +4665,35 @@ export class ChatView extends ItemView {
     // ══════════════════════════════════════════════════════════════════════
     private expansionReadyUnsubscribe: (() => void) | null = null;
     private librarySearchOwner: string | null = null;
+    private libraryRequestGeneration = 0;
+    private libraryAbortSnapshot: { generation: number; restoreIfEmpty: boolean; state: {
+        cursor: LibraryCursor | null; session: LibrarySessionState; footer: LibraryFooter | null;
+        sources: any[]; parts: any;
+    } } | null = null;
     private librarySearchScope = new AbortController();
     private lastChatInputAt = 0;
 
     private isLibraryInteractionActive(): boolean {
         return Date.now() - this.lastChatInputAt < 120 || this.libraryUI?.isShelfInteracting() === true;
+    }
+
+    private stopProcessing(): void {
+        const botMsgId = this.activeBotMsgId;
+        this.isProcessing = false;
+        this.cancelLibrarySearch();
+        this.finishLibraryRequest(this.libraryRequestGeneration, true);
+        this.plugin.agentManager?.cancelActiveRequest?.();
+        this.activeRequestController?.abort();
+        this.activeRequestController = null;
+        if (botMsgId && this.messages.some(message => message.id === botMsgId && message.isLoading)) {
+            this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
+        }
+        if (this.topicsGenerating) {
+            this.topicsGenerating = false;
+            new Notice(searchCopy.topicsStopped);
+        }
+        this.setLoadingState(false);
+        new Notice(searchCopy.stopped);
     }
 
     private cancelLibrarySearch(reopen = true): void {
@@ -4614,11 +4722,11 @@ export class ChatView extends ItemView {
         const lr = this.plugin.libraryRetriever;
         if (!lr?.onExpansionReady) return;
 
-        this.expansionReadyUnsubscribe = lr.onExpansionReady((readyCursor, addedCount) => {
+        this.expansionReadyUnsubscribe = lr.onExpansionReady((readyCursor, addedCount, shelfChanged) => {
             // Ignore stale events (cursor replaced by a newer send) —
             // та же защита, что и в chapterMapReady-подписке.
             if (!isSameCursorTarget(readyCursor, cursorSnapshot)) return;
-            this.applyExpansionToCursor(readyCursor, cursorSnapshot, botMsgId, addedCount);
+            this.applyExpansionToCursor(readyCursor, cursorSnapshot, botMsgId, addedCount, shelfChanged);
         });
         // Subscribe before replay so future waves are still observed. A zero
         // count can mean an existing row gained stronger evidence.
@@ -4635,9 +4743,20 @@ export class ChatView extends ItemView {
         cursorSnapshot: LibraryCursor,
         botMsgId: string,
         addedCount: number,
+        shelfChanged = true,
     ): void {
         const msg = this.messages.find(m => m.id === botMsgId);
-        if (!msg || !this.libraryCursor || !isSameCursorTarget(this.libraryCursor, cursorSnapshot)) return;
+        const current = this.libraryCursor;
+        if (!msg || !current || !isSameCursorTarget(current, cursorSnapshot)) return;
+        if (!shelfChanged) {
+            const coverage = readyCursor.searchCoverage;
+            for (const cursor of [current, cursorSnapshot, msg.libraryContext?.cursor, msg.libraryFooter?.cursor,
+                this.lastLibraryFooter?.cursor]) {
+                if (cursor && isSameCursorTarget(cursor, cursorSnapshot)) cursor.searchCoverage = coverage;
+            }
+            this.refreshShelfForMessage(botMsgId, 0, false);
+            return;
+        }
         syncExpandedShelf(cursorSnapshot, readyCursor);
         this.lastLibraryFooter = buildFooterFromCursor(cursorSnapshot);
         if (this.lastLibraryFooter) msg.libraryFooter = this.lastLibraryFooter;
@@ -4654,7 +4773,7 @@ export class ChatView extends ItemView {
      * сообщения (по образцу refreshChapterMapForMessage): НЕ пересоздаёт
      * футер, обновляет только shelf-бейдж и открытый dropdown.
      */
-    private refreshShelfForMessage(msgId: string, addedCount: number): void {
+    private refreshShelfForMessage(msgId: string, addedCount: number, shelfChanged = true): void {
         if (!this.lastLibraryFooter) return;
         if (!this.libraryUI) return;
         const msgDiv = this.messagesContainer.querySelector(`[data-id="${msgId}"]`) as HTMLElement | null;
@@ -4665,7 +4784,7 @@ export class ChatView extends ItemView {
         if (msg) {
             msg.libraryFooter = this.lastLibraryFooter;
         }
-        this.libraryUI.refreshShelfInFooter(footerEl, this.lastLibraryFooter, msgId, addedCount);
+        this.libraryUI.refreshShelfInFooter(footerEl, this.lastLibraryFooter, msgId, addedCount, shelfChanged);
     }
 
     private async processSendResponse(
@@ -4673,10 +4792,12 @@ export class ChatView extends ItemView {
         botMsgId: string,
         overrideSysMsg: AIChatMessage | undefined,
         quizTriggered: boolean,
+        bookSearchQuery?: string,
     ): Promise<void> {
         const fixedContent = fixBrokenCitations(responseContent, this.lastRoutedSources);
         const botMsg = this.messages.find(m => m.id === botMsgId);
         if (botMsg) { botMsg.content = fixedContent; botMsg.isLoading = false; }
+        if (botMsg && !overrideSysMsg && bookSearchQuery) botMsg.bookSearchQuery = bookSearchQuery;
         if (this.isHistoryEnabled) {
             this.apiHistory.push({ role: 'assistant', content: fixedContent });
             // [TAIL-CV-3 FIX] Запоминаем индекс assistant message в apiHistory.
@@ -4815,7 +4936,7 @@ export class ChatView extends ItemView {
             && this._deepSearchArmed && this.librarianOn && !overrideSysMsg;
         if (fromDeepToggle) this._forceBodySearchThisSend = true;
 
-        const text = retryContent ?? this.inputTextArea.value.trim();
+        const text = this.applyBookScope(retryContent ?? this.inputTextArea.value.trim(), !!retryContent || !!overrideSysMsg);
         const image = retryImage ?? this.pendingImage;
 
         // Guards
@@ -4823,18 +4944,54 @@ export class ChatView extends ItemView {
         if (this.isProcessing) return;
         if (this.topicsGenerating) { new Notice('Дождитесь окончания генерации тем'); return; }
 
+        const requestedBook = !overrideSysMsg && text ? resolveBookQueryFromApp((this as any).app, text) : { kind: 'none' as const };
+        if (requestedBook.kind === 'ambiguous') {
+            new Notice(`Найдено несколько заметок с таким именем. Укажите полный путь: ${requestedBook.candidates.map(c => `[[${c.path}]]`).join(', ')}`, 12000);
+            return;
+        }
+        if (requestedBook.kind === 'missing') {
+            new Notice(`Заметка книги не найдена: ${requestedBook.reference}`, 8000);
+            return;
+        }
+        if (requestedBook.kind === 'matched' && !requestedBook.query) {
+            new Notice('Введите тему перед названием книги.', 6000);
+            this.inputTextArea.focus();
+            return;
+        }
+        if (requestedBook.kind === 'matched' && this.isAgentMode) {
+            new Notice('Поиск в выбранной книге доступен в обычном режиме чата.', 6000);
+            return;
+        }
+        if (requestedBook.kind === 'matched') {
+            this._pendingWholeChapterQuery = null;
+            this._pillClickPending = null;
+            this._pillClickPage = null;
+        }
+        // Keep this source identity stable across asynchronous template
+        // resolution, note renames and changes to the metadata cache.
+        const bookSearch = requestedBook.kind === 'matched' ? requestedBook : undefined;
+        // The chip applies to one request only.
+        if (bookSearch && this.bookScope) this.clearBookScope();
+
         const isRetry = !!retryContent;
-        // [LIB-DEEP-TOGGLE] Адаптация handleForceDeepSearch для авто-режима
-        // (guards уже пройдены — состояние можно менять безопасно):
-        //   · сбрасываем pinned cursor — глубокий поиск стартует «с чистого листа»,
-        //     иначе sticky-курсор мог бы обслужить сообщение без нового gather;
-        //   · Notice о длительности (5–15 с, findRareTerms по файлам переводов).
-        // Отличия от кнопки в footer: запрос берётся из поля ввода (его и так читает
-        // sendMessage), promptForText не нужен; guardBusy/guardDraft не дублируем —
-        // у sendMessage свои guards выше.
-        if (fromDeepToggle) {
+        const requestGeneration = ++this.libraryRequestGeneration;
+        const libStateBeforeRequest = {
+            cursor: this.libraryCursor,
+            session: this.librarySession,
+            footer: this.lastLibraryFooter,
+            sources: this.lastRoutedSources,
+            parts: this.libraryContextParts,
+        };
+        const forceBodySearch = this._forceBodySearchThisSend === true;
+        this.libraryAbortSnapshot = !overrideSysMsg
+            ? { generation: requestGeneration, state: libStateBeforeRequest, restoreIfEmpty: forceBodySearch }
+            : null;
+        if (forceBodySearch) {
             this.libraryCursor = null;
-            new Notice('Глубокий поиск по содержимому PDF… это может занять 5–15 секунд');
+            this.librarySession = resetSession();
+            this.lastLibraryFooter = null;
+            this.lastRoutedSources = [];
+            this.libraryContextParts = null;
         }
         this.quizTriggered = false;
         this.setLoadingState(true);
@@ -4868,13 +5025,7 @@ export class ChatView extends ItemView {
         // Откат — только для запросов с СОБСТВЕННОЙ поисковой фазой (без
         // overrideSysMsg: навигация по полке/«Вся глава»/сравнение меняют
         // курсор намеренно — их откатывать нельзя).
-        const libStateBeforeRequest = {
-            cursor: this.libraryCursor,
-            session: this.librarySession,
-            footer: this.lastLibraryFooter,
-            sources: this.lastRoutedSources,
-            parts: this.libraryContextParts,
-        };
+        const requestController = this.activeRequestController ?? (this.activeRequestController = new AbortController());
         // Track the exact history entry so a late failure leaves newer turns intact.
         let pushedUserMessage: AIChatMessage | undefined;
         const sendScope = this.librarySearchScope.signal;
@@ -4893,8 +5044,8 @@ export class ChatView extends ItemView {
             this.lastUserQuery = text;
         }
         const pendingBotMsgId = this.nextMsgId('assistant');
-        const prepared = await this.prepareSendInput(text, isRetry, pendingBotMsgId, sendScope);
-        if (!prepared || sendScope.aborted || !this.isProcessing) return;
+        const prepared = await this.prepareSendInput(text, isRetry, pendingBotMsgId, requestController.signal, !!bookSearch);
+        if (!prepared || sendScope.aborted || requestController.signal.aborted || !this.isProcessing) return;
         const { rawQuestion, finalUserText } = prepared;
         // Обновляем очищенным rawQuestion (после command template processing).
         this.lastRawQuestion = rawQuestion;
@@ -4926,7 +5077,7 @@ export class ChatView extends ItemView {
         // [v1.2.2] Two-phase loading text: "Ищу информацию..." during library/RAG
         // search phase, "Генерирую ответ..." during LLM generation phase.
         // Lets user distinguish retrieval from generation.
-        this.addUIMessage('assistant', 'Ищу информацию...', undefined, true, botMsgId);
+        this.addUIMessage('assistant', forceBodySearch ? searchCopy.deepStarted : 'Ищу информацию…', undefined, true, botMsgId);
         // [BUG-27 FIX] Track the active bot message ID to guard against
         // stale-result corruption after Stop+new-send sequence.
         this.activeBotMsgId = botMsgId;
@@ -5005,7 +5156,7 @@ export class ChatView extends ItemView {
             if (sendScope.aborted || !this.isProcessing || this.activeBotMsgId !== botMsgId) {
                 throw new Error('Search cancelled');
             }
-            await this.buildSystemMessageForSend(rawQuestion, overrideSys, messagesToSend);
+            await this.buildSystemMessageForSend(rawQuestion, overrideSys, messagesToSend, requestController.signal, requestedBook);
             if (sendScope.aborted || !this.isProcessing || this.activeBotMsgId !== botMsgId) {
                 throw new Error('Search cancelled');
             }
@@ -5061,13 +5212,13 @@ export class ChatView extends ItemView {
             // [D7 / audit F16] image — base64 текущего хода; attachImage в callLLM
             // доставляет его в LLM по формату kind'а (раньше — только текстовый
             // маркер '[Image Attached]').
-            this.activeRequestController = new AbortController();
+            if (this.activeRequestController !== requestController) this.activeRequestController = requestController;
 
             const aiT0 = Date.now();
             const responseContent = await this.plugin.agentManager.processUserRequest(
                 this.isAgentMode ? 'agent' : 'standard',
                 messagesToSend,
-                this.lastActiveFile,
+                bookSearch ? null : this.lastActiveFile,
                 this.selectedModel,
                 (partialResponse) => {
                     // [v1.2 / Phase 12.1 / A4 / Q1] Buffer streaming — do NOT
@@ -5104,14 +5255,15 @@ export class ChatView extends ItemView {
                 // [FIX Q3] Pass quizTriggered explicitly — capture BEFORE the
                 // finally block resets it to false. We read this.quizTriggered
                 // here (still true at this point) and pass as parameter.
-                await this.processSendResponse(responseContent, botMsgId, overrideSysMsg, this.quizTriggered);
+                await this.processSendResponse(responseContent, botMsgId, overrideSysMsg, this.quizTriggered, bookSearch?.query);
             } else {
-                this.updateUIMessage(botMsgId, '_Stopped by user._', false);
+                this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
             }
 
         } catch (error: any) {
             const msg = error?.message || String(error);
             const isCancelled = /cancelled|aborted/i.test(msg);
+            if (!sendScope.aborted) this.finishLibraryRequest(requestGeneration, true);
             // [1.3a REGRESSION FIX] Guard botMsgId (он может быть null, если
             // exception произошёл ДО создания assistant message — например, в
             // prepareSendInput). Также оборачиваем updateUIMessage/apiHistory.pop
@@ -5121,15 +5273,6 @@ export class ChatView extends ItemView {
                 if (botMsgId) {
                     if (isCancelled) {
                         this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
-                        // [HOTFIX-14 / ABORT-CONTEXT-ROLLBACK] Прерванный запрос
-                        // не должен «протекать» в следующий: откатываем
-                        // библиотечное состояние к снимку ДО поисковой фазы.
-                        // Прерывается только генерация ответа — сам поиск уже
-                        // отработал, но его результат принадлежит ОТМЕНЁННОМУ
-                        // обмену (apiHistory уже pop'нут выше по catch-ветке).
-                        if (!sendScope.aborted && this.activeBotMsgId === botMsgId && !overrideSysMsg) {
-                            this.rollbackLibraryStateAfterAbort(libStateBeforeRequest);
-                        }
                     } else {
                         // [v1.2 / Phase 12.2 / A5] Inline error + retry button.
                         // Show error message + a "🔄 Повторить" button that
@@ -5172,6 +5315,7 @@ export class ChatView extends ItemView {
                 if (failedIndex !== -1) this.apiHistory.splice(failedIndex, 1);
             }
         } finally {
+            if (!sendScope.aborted) this.finishLibraryRequest(requestGeneration, false);
             // A stopped send can finish after another send or a chat reset.
             if (!sendScope.aborted && (botMsgId == null || this.activeBotMsgId === botMsgId)) {
                 this.setLoadingState(false);
@@ -5294,7 +5438,8 @@ export class ChatView extends ItemView {
      *
      * Обновляет lastRoutedSources непустыми, raw-процитированными источниками.
      */
-    private async buildSystemMessage(rawQuestion: string): Promise<AIChatMessage> {
+    private async buildSystemMessage(rawQuestion: string, signal?: AbortSignal,
+        bookScope?: { outlinePath: string; bookName: string }): Promise<AIChatMessage> {
         // [v12-librarian] librarySearch доступен только если librarianEnabled=true.
         // [v1.2 / Phase 10.3 / D12] Merged librarianEnabled + librarySearch into
         // one toggle. Previously: librarySearchEnabled = librarianEnabled && librarySearch.
@@ -5338,6 +5483,7 @@ export class ChatView extends ItemView {
             onLibrarySearchStart: () => { this.librarySearchOwner = owner; },
             librarySearchScope: this.librarySearchScope.signal,
             isLibraryInteractionActive: () => this.isLibraryInteractionActive(),
+            signal,
             libraryCancellationKey: this.librarySearchChannel,
             rawQuestion: questionForRetrieve,
             activeFile: this.lastActiveFile,
@@ -5346,18 +5492,19 @@ export class ChatView extends ItemView {
             selectedContext: this.selectedContext as AssemblerState['selectedContext'],
             selectedScope: this.selectedScope,
             anchorFile: this.lastActiveFile,
+            bookScope,
             // [G2] Разделение forceGlobal.
             forceGlobalLibrary: libIntent || isSubject || !!explicitTheme,
             forceGlobalRag: libIntent,  // только при явном library intent
             // [PHASE 2-А / Б1] Ручной RAG — «явный спрос» кнопкой. Единственные
             // два способа запустить RAG-стейдж: этот флаг и forceGlobalRag выше.
             ragManual: this._forceRagThisSend === true,
-            retrievalEnabled: librarySearchEnabled && !this.isAgentMode,
+            retrievalEnabled: (librarySearchEnabled || !!bookScope) && !this.isAgentMode,
             // [DEEP] deepMode для стандартного чата:
             //   - При library-intent (явное «в библиотеке»), или
             //   - При предметном запросе (существительное, не continuation).
             //   - [v5→13] При явной теме «тема: X» (pills тем / search offers).
-            libraryDeepMode: libIntent || isSubject || !!explicitTheme,
+            libraryDeepMode: !!bookScope || libIntent || isSubject || !!explicitTheme,
             // [v5] Явная тема — передаётся как extraTerms.
             libraryExtraTerms: explicitTheme ? [explicitTheme.toLowerCase()] : undefined,
             // [A3 FIX] libraryForceSearchTerms — для `тема: X` передаём полный текст topic
@@ -5389,23 +5536,8 @@ export class ChatView extends ItemView {
             return { role: 'system', content: '' };
         }
 
-        // [P0-FIX-20] Notice при переходе на body search или Obsidian search.
-        // Раньше Notice показывался только для {{library}} placeholder path
-        // (в resolveVariablesLocally). Основной путь (ContextAssembler) его
-        // НЕ показывал — пользователь не знал, что сработал body fallback.
-        if (assembled.searchPath === 'body') {
-            new Notice(
-                'Похоже, вы искали редкий термин, которого нет в оглавлениях. ' +
-                'Поиск по содержимому завершён.',
-                4000
-            );
-        } else if (assembled.searchPath === 'obsidian') {
-            new Notice(
-                'Термин не найден ни в оглавлениях, ни в переводах PDF. ' +
-                'Поиск по заметкам vault завершён.',
-                4000
-            );
-        }
+        const searchNotice = formatSearchNotice(assembled.searchPath, assembled.searchIncomplete);
+        if (searchNotice) new Notice(searchNotice, 6000);
 
         // [FIX CV-1] Заменяем 3 ручных обновления (lastRoutedSources, lastLibraryFooter,
         // libraryCursor) на единый вызов updateSessionFromAssembled. Это закрывает
@@ -5420,8 +5552,8 @@ export class ChatView extends ItemView {
         if ((assembled as any).additionalNotFound || (this.libraryCursor as any)?.additionalNotFound) {
             const addTerms = this.libraryCursor?.additionalConcepts
                 ?.flatMap(c => c.terms).slice(0, 3).join(', ') ?? '';
-            new Notice(
-                `Тема "${addTerms}" не найдена в этой главе. ` +
+            if (addTerms) new Notice(
+                `В проверенном тексте главы совпадений по теме «${addTerms}» пока нет. ` +
                 `Попробуйте выбрать другую книгу на полке (📚) или загрузить «Вся глава» (📖).`,
                 6000
             );
@@ -5525,7 +5657,19 @@ export class ChatView extends ItemView {
         // [PHASE 1 / prompt-system] assembleTagRoutedSystemMessage добавляет доменные модули
         // (фармакология, гистопатология и т.д.) на основе тегов cursor'а и запроса.
         const useVolatileTail = assembled.coverage === 'grounded';
-        return this.assembleTagRoutedSystemMessage(opts, useVolatileTail);
+        const message = this.assembleTagRoutedSystemMessage(opts, useVolatileTail);
+        if (assembled.searchIncomplete) {
+            message.content += '\n\n[Поиск по библиотеке охватил не все источники. Не делай вывод об отсутствии материала во всей библиотеке.]';
+        }
+        if (bookScope) {
+            message.content += `\n\n[По запросу пользователя поиск ограничен книгой «${bookScope.bookName}». Используй для ответа только найденные в ней фрагменты. Не используй знания из других источников и не приписывай книге сведения без подтверждения.]`;
+            if (assembled.coverage !== 'grounded') {
+                message.content += assembled.searchIncomplete
+                    ? '\n[Поиск в этой книге не завершён. Сообщи об ограничении и не утверждай, что материала в книге нет.]'
+                    : '\n[Проверенные фрагменты по запросу в этой книге не найдены. Сообщи об этом и не выдумывай содержание книги.]';
+            }
+        }
+        return message;
     }
 
     // =========================================================================
@@ -5620,8 +5764,8 @@ export class ChatView extends ItemView {
         this._deepSearchArmed = !this._deepSearchArmed;
         this.updateInputActionBtn();
         new Notice(this._deepSearchArmed
-            ? 'Глубокий поиск ВКЛ: каждое сообщение будет искать по полному тексту PDF (5–15 с). Повторный клик — выключить'
-            : 'Глубокий поиск выкл');
+            ? searchCopy.deepEnabled
+            : searchCopy.deepDisabled);
     }
 
     /**
@@ -5646,8 +5790,8 @@ export class ChatView extends ItemView {
         btn.toggleClass('is-active', armed);
         btn.setAttribute('aria-label', libMode
             ? (armed
-                ? 'Глубокий поиск: ВКЛ (каждое сообщение — поиск по полному тексту PDF, 5–15 с). Клик — выключить'
-                : 'Глубокий поиск: выкл. Клик — включить авто-Force Deep Search для отправляемых сообщений')
+                ? searchCopy.deepDisableAction
+                : searchCopy.deepEnableAction)
             : 'Прикрепить изображение');
     }
 
@@ -5860,6 +6004,7 @@ export class ChatView extends ItemView {
     private renderMessageRow(msg: UIMessage): void {
         // [REFACTOR] Delegated to MessageRenderer.
         this.messageRenderer?.renderMessageRow(msg);
+        this.renderBookSearchAllAction(msg.id);
     }
 
     /**
@@ -6096,6 +6241,7 @@ export class ChatView extends ItemView {
     private removeMessagesFrom(index: number): void {
         if (this.messages.some((message, i) => i >= index && message.id === this.librarySearchOwner)) {
             this.cancelLibrarySearch();
+            this.libraryAbortSnapshot = null;
         }
         for (let i = this.messages.length - 1; i >= index; i--) {
             const node = this.messagesContainer.querySelector(`[data-id="${this.messages[i].id}"]`);
@@ -6310,6 +6456,7 @@ export class ChatView extends ItemView {
 
         if (this.librarySearchScope.signal.aborted || this.isProcessing || this.topicsGenerating) return;
         this.cancelLibrarySearch();
+        this.libraryAbortSnapshot = null;
         // [P0-FIX-5] Полный сброс library state.
         // resetSession() сбрасывает cursor + footer + sources, но НЕ трогает
         // поля, живущие вне librarySession (libraryContextParts,
@@ -6504,10 +6651,6 @@ export class ChatView extends ItemView {
 
         // Теперь безопасно сбросить pinned cursor — мы начинаем свежий поиск.
         this.libraryCursor = null;
-
-        // [Stage 6A / spec step 3] Notice to user — глубокий поиск может
-        // занять 5-15 секунд (findRareTerms по ~200 translation files).
-        new Notice('Похоже, вы ищете редкий термин. Начинаю глубокий поиск, пожалуйста, немного подождите');
 
         // Кладём rawQuestion в inputTextArea — sendMessage reads from there.
         this.inputTextArea.value = rawQuestion;
@@ -6818,6 +6961,7 @@ export class ChatView extends ItemView {
                 // использовал глобальный курсор вместо per-message snapshot.
                 libraryFooter: msg.libraryFooter ?? null,
                 libraryContext: msg.libraryContext ?? null,
+                bookSearchQuery: msg.bookSearchQuery,
                 recommendedTopics: msg.recommendedTopics,
                 topicsLoading: false,  // никогда не восстанавливаем in-flight state
             };

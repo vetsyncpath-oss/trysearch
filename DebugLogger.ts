@@ -56,6 +56,55 @@ export interface DiagnosticLogEvent {
     args: unknown[];
 }
 
+/** Лимиты ограниченного структурного снимка (см. boundedSnapshot). */
+export interface SnapshotLimits {
+    /** Максимальная глубина вложенности. */
+    depth: number;
+    /** Максимум элементов массива/Set/Map (остальные → маркер). */
+    array: number;
+    /** Максимум ключей объекта (остальные → маркер '…'). */
+    keys: number;
+    /** Максимум символов в строковом значении. */
+    strMax: number;
+}
+
+/**
+ * Ограниченный структурный снимок значения: без throw, с маркерами усечения.
+ * Циклы останавливаются лимитом глубины, функции/символы не вызываются.
+ * Используется буфером (snapshotArg) и дампа моста (DevLogBridge).
+ */
+export function boundedSnapshot(value: unknown, limits: SnapshotLimits, depth = 0): unknown {
+    if (typeof value === 'string') {
+        return value.length > limits.strMax
+            ? value.slice(0, limits.strMax) + `…[+${value.length - limits.strMax} chars]`
+            : value;
+    }
+    if (value == null || typeof value !== 'object') {
+        if (typeof value === 'bigint') return String(value);
+        return value;
+    }
+    if (depth >= limits.depth) return '[depth]';
+    if (value instanceof Error) return { name: value.name, message: value.message };
+    if (value instanceof Date) return value.toISOString();
+    if (Array.isArray(value)) {
+        const out = value.slice(0, limits.array).map(v => boundedSnapshot(v, limits, depth + 1));
+        if (value.length > limits.array) out.push(`[+${value.length - limits.array} more]`);
+        return out;
+    }
+    if (value instanceof Map) return [...value].slice(0, limits.array)
+        .map(([k, v]) => [boundedSnapshot(k, limits, depth + 1), boundedSnapshot(v, limits, depth + 1)]);
+    if (value instanceof Set) return [...value].slice(0, limits.array)
+        .map(v => boundedSnapshot(v, limits, depth + 1));
+    const out: Record<string, unknown> = {};
+    const totalKeys = Object.keys(value as object).length;
+    for (const k of Object.keys(value as object).slice(0, limits.keys)) {
+        try { out[k] = boundedSnapshot((value as Record<string, unknown>)[k], limits, depth + 1); }
+        catch { out[k] = '[unreadable]'; }
+    }
+    if (totalKeys > limits.keys) out['…'] = `[+${totalKeys - limits.keys} keys]`;
+    return out;
+}
+
 export class DebugLogger {
     private static diagnosticSinks = new Set<(event: DiagnosticLogEvent) => void>();
 
@@ -66,11 +115,66 @@ export class DebugLogger {
     }
 
     private static emit(ns: string, level: LogLevel, message: string, args: unknown[]): void {
+        this.recordToBuffer(ns, level, message, args);
         if (!this.diagnosticSinks.size) return;
         for (const sink of this.diagnosticSinks) {
             try { sink({ at: new Date().toISOString(), namespace: ns, level, message, args }); }
             catch { /* Diagnostics must not change search behavior. */ }
         }
+    }
+
+    // ── [ITER-3 / DEV-LOG-BRIDGE] Кольцевой буфер последних событий ─────────
+    // Пишет ВСЕГДА (без гейта debugMode): лог «уже произошедшего» поиска
+    // должен быть доступен пост-фактум, без включения отладки заранее.
+    // Лимиты — как у golden-раннера (bounded memory): 5000 событий / 4 МБ
+    // снапшотов. Тяжёлые args (тексты книг, страницы PDF) усекаются до
+    // 2000 символов, чтобы буфер не съедал память на длинной сессии.
+    private static buffer: DiagnosticLogEvent[] = [];
+    private static bufferChars = 0;
+    private static readonly BUFFER_MAX_EVENTS = 5000;
+    private static readonly BUFFER_MAX_CHARS = 4_000_000;
+    private static readonly ARG_MAX_CHARS = 2000;
+
+    private static snapshotArg(value: unknown): unknown {
+        // [v2 FIX] Раньше большой объект резался посреди JSON и склеивался
+        // с '"…[truncated]"' — JSON.parse падал, значение деградировало в
+        // '[object Object]'. Теперь — ограниченный структурный снимок.
+        return boundedSnapshot(value, {
+            depth: 4, array: 8, keys: 12,
+            strMax: DebugLogger.ARG_MAX_CHARS,
+        });
+    }
+
+    /** Приблизительный вклад события в bufferChars (для симметрии push/shift). */
+    private static eventChars(message: string, argCount: number): number {
+        // 64 ≈ средняя длина at/namespace/level-полей + служебные скобки JSON.
+        return message.length + argCount * 64;
+    }
+
+    private static recordToBuffer(ns: string, level: LogLevel, message: string, args: unknown[]): void {
+        try {
+            const safeArgs = args.map(a => DebugLogger.snapshotArg(a));
+            DebugLogger.buffer.push({ at: new Date().toISOString(), namespace: ns, level, message, args: safeArgs });
+            DebugLogger.bufferChars += DebugLogger.eventChars(message, safeArgs.length);
+            while (DebugLogger.buffer.length > DebugLogger.BUFFER_MAX_EVENTS
+                || DebugLogger.bufferChars > DebugLogger.BUFFER_MAX_CHARS) {
+                const dropped = DebugLogger.buffer.shift();
+                if (!dropped) break;
+                DebugLogger.bufferChars -= DebugLogger.eventChars(dropped.message, dropped.args.length);
+                if (DebugLogger.bufferChars < 0) DebugLogger.bufferChars = 0;
+            }
+        } catch { /* Буфер не должен ломать логирование. */ }
+    }
+
+    /** Копия буфера (новый массив), от старых к новым. Для dev-моста и тестов. */
+    static recentEvents(): DiagnosticLogEvent[] {
+        return DebugLogger.buffer.slice();
+    }
+
+    /** Очистить буфер (вызывается перед новым поиском из dev-консоли). */
+    static clearRecentEvents(): void {
+        DebugLogger.buffer = [];
+        DebugLogger.bufferChars = 0;
     }
 
     private static enabled = false;

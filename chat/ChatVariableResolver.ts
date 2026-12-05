@@ -1,3 +1,4 @@
+import { searchCopy } from '../library/SearchCopy';
 // ============================================================================
 //  ChatVariableResolver.ts
 //
@@ -95,7 +96,7 @@ export async function resolveChatVariables(
         const rawQuestion = ctx.getLastRawQuestion() || '';
 
         // Show "searching..." notice immediately (before gather).
-        const searchNotice = new Notice('🔍 Ищу в библиотеке...', 0);
+        const searchNotice = new Notice(searchCopy.searching, 0);
 
         let result: { text: string; cursor?: LibraryCursor; searchPath?: string; navStatus?: string };
         try {
@@ -120,21 +121,6 @@ export async function resolveChatVariables(
             }
         } finally {
             searchNotice.hide();
-        }
-
-        // Notice for body/obsidian search fallbacks.
-        if (result.searchPath === 'body') {
-            new Notice(
-                'Похоже, вы искали редкий термин, которого нет в оглавлениях. ' +
-                'Поиск по содержимому завершён.',
-                4000
-            );
-        } else if (result.searchPath === 'obsidian') {
-            new Notice(
-                'Термин не найден ни в оглавлениях, ни в переводах PDF. ' +
-                'Поиск по заметкам vault завершён.',
-                4000
-            );
         }
 
         // Update librarySession if cursor returned.

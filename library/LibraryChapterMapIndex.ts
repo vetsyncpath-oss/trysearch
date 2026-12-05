@@ -309,9 +309,10 @@ export class LibraryChapterMapIndex {
     async resolveConcentrationChapterForPdfPage(
         pdfPath: string,
         page: number,
+        selectedOutlinePath?: string,
     ): Promise<ConcentrationOutlineMatch | null> {
         return resolveConcentrationChapterForPdfPage(
-            this.host.app, this.host.plugin, this.host.outlineIndexState, this.host.libraryApi(), pdfPath, page,
+            this.host.app, this.host.plugin, this.host.outlineIndexState, this.host.libraryApi(), pdfPath, page, selectedOutlinePath,
         );
     }
 

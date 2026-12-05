@@ -77,3 +77,19 @@ test('per-page outline cache is invalidated after editing its source',async()=>{
  f.callbacks.modify(f.store.get('book.md').file);
  found=await outline.findOutlineViaLibrarySearch(f.app,api,s,'Book.pdf',2);assert.match(found.heading,/New/);
 });
+test('outline memo key normalizes [[…]], quotes, alias and #page so one book searches once [TROUBLESHOOT-2026-12-01]',async()=>{
+ const f=fixture({'book.md':'# First [[Book.pdf#page=1]]\n# Next [[Book.pdf#page=20]]'});
+ let calls=0;
+ const api={searchLibrary:async(q)=>{calls++;return [{filePath:'book.md'}];}};
+ const s=state();
+ // «Голый» путь из body-поиска и «заголовочное» написание с alias/#page — одна книга.
+ assert.equal(await outline.resolveOutlinePathForPdf(f.app,api,s,'Book.pdf'),'book.md');
+ assert.equal(await outline.resolveOutlinePathForPdf(f.app,api,s,'[[Book.pdf#page=117|p.99]]'),'book.md');
+ assert.equal(await outline.resolveOutlinePathForPdf(f.app,api,s,'"Book.pdf"'),'book.md');
+ assert.equal(calls,1,'разные написания одного PDF не должны повторять searchLibrary');
+ // Page-level мемо тоже схлопывает написания: второй вызов с alias-написанием не лезет в поиск.
+ const pageA=await outline.findOutlineViaLibrarySearch(f.app,api,s,'Book.pdf',2);
+ const pageB=await outline.findOutlineViaLibrarySearch(f.app,api,s,'[[Book.pdf#page=117|p.99]]',2);
+ assert.match(pageA.heading,/First/);assert.equal(pageB.heading,pageA.heading);
+ assert.equal(calls,1);
+});

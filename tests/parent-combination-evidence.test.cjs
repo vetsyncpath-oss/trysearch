@@ -72,17 +72,17 @@ test('parent combination ranks phrase, paragraph, page and chapter with real bou
  for(const ex of examples){const tracker=new ParentCombinationTracker(p);ex.pages.forEach((t,i)=>tracker.addText(t,i+1));const result=tracker.evaluate();
   assert.equal(result.eligible,true);assert.equal(result.reason,'combination');assert.equal(result.proximity.tier,ex.tier);}
 });
-test('deep scoring and shelf keep direct sources ahead and rank parents by actual combination strength',()=>{
+test('deep scoring and shelf rank cross-route hits by original-query proximity',()=>{
  const q=load('library/RetrievalQuality');
  const quality={status:'direct',matched:['анемия'],missing:[],weak:[],topicAligned:false,reason:'local-source-evidence',evidence:'анемия'};
  const entry=(name,isParent,level,score)=>({filePath:name,noteName:name,heading:name,headingRaw:name,score,
-  retrievalQuality:quality,parentCandidate:isParent,originalBodyEvidence:isParent?{status:'confirmed',parentProximity:{level},current:()=>true}:undefined});
- const direct=entry('direct',false,0,1),near=entry('near',true,4,1),far=entry('far',true,1,100);
+  retrievalQuality:{...quality,proximity:{level}},parentCandidate:isParent,originalBodyEvidence:isParent?{status:'confirmed',parentProximity:{level},current:()=>true}:undefined});
+ const direct=entry('direct',false,2,1),near=entry('near',true,4,1),far=entry('far',true,1,100);
  const C=methodClass('library/LibraryDeepSearch.ts','LibraryDeepSearch',['deepScoreCandidates'],{...u,DebugLogger});
  const p=new C();p.host={readAliases:()=>[]};const state={candidates:[far,near,direct],bundle:{note:null},concepts:[],opts:{}};
- p.deepScoreCandidates(state,{se:{}});assert.deepEqual(state.scored.map(x=>x.c.filePath),['direct','near','far']);
+ p.deepScoreCandidates(state,{se:{}});assert.deepEqual(state.scored.map(x=>x.c.filePath),['near','direct','far']);
  const shelf=[far,near,direct].map(x=>({...x,outlinePath:x.filePath,bookName:x.noteName}));
- assert.deepEqual(q.selectShelfEntries(shelf,[]).map(x=>x.outlinePath),['direct','near','far']);
+ assert.deepEqual(q.selectShelfEntries(shelf,[]).map(x=>x.outlinePath),['near','direct','far']);
 });
 test('one multiword parent can improve in background even after original proof is strongest',async()=>{
  const main=c('анемия',['анемия']);

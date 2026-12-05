@@ -28,3 +28,19 @@ export function removeIncompleteReasons(value: SearchIncomplete | undefined, rea
     const kept = searchIncompleteDetails(value).filter(detail => !reasons.includes(detail.reason));
     return mergeSearchIncomplete(...kept);
 }
+
+export function searchIncompleteNotice(value?: SearchIncomplete): string {
+    const reasons = new Set(searchIncompleteDetails(value).map(detail => detail.reason));
+    const messages: string[] = [];
+    if (reasons.has('provider-timeout')) messages.push('Поиск по оглавлениям не ответил вовремя.');
+    else if (reasons.has('provider-error')) messages.push('Поиск по оглавлениям завершился с ошибкой.');
+    if (reasons.has('translation-error')) messages.push('Некоторые переводы не удалось прочитать.');
+    if (reasons.has('book-missing-outline')) messages.push('Заметка выбранной книги не найдена.');
+    if (reasons.has('book-missing-pdf')) messages.push('Не удалось определить PDF выбранной книги.');
+    if (reasons.has('book-ambiguous-pdf')) messages.push('В оглавлении несколько PDF: не удалось однозначно определить книгу.');
+    if (reasons.has('book-no-translation')) messages.push('Не удалось получить перевод PDF выбранной книги.');
+    if (reasons.has('book-unavailable')) messages.push('Не удалось прочитать выбранную книгу или её перевод.');
+    if (reasons.has('parent-incomplete')) messages.push('Не все найденные главы удалось проверить.');
+    if (reasons.has('linear-files') || reasons.has('unindexed-files')) messages.push('Проверены не все доступные файлы переводов.');
+    return messages.length ? `${messages.join(' ')} Результаты поиска могут быть неполными.` : '';
+}

@@ -1,5 +1,6 @@
+import { resultKey } from './ResultIdentity';
 import { SearchDiagnosticsStore } from './SearchDiagnostics';
-import { completeSearchBundle, freshSearchBundle, validateSearchBundle } from './RetrievalQuality';
+import { completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
@@ -10,6 +11,7 @@ import { LibraryComparisonSearch } from './LibraryComparisonSearch';
 // [ВОЛНА 19 / ARTICLE-ROUTINE] Обособленная рутина статей: отбор только
 // article-кандидатов (книги → альтернативы) на границе S5/S6.
 import { LibraryArticleSearch } from './LibraryArticleSearch';
+import { invalidateBookNames, collectBookHeadings, resolveBookTranslationScope } from './BookSearch';
 import { mergeSearchIncomplete, removeIncompleteReasons } from './SearchIncomplete';
 export type { ScoredCandidateData } from './LibraryCandidateCollector';
 import type { ScoredCandidateData } from './LibraryCandidateCollector';
@@ -521,18 +523,28 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     // проходе живёт в qs.deferredCtx (DeferredPassCtx, ссылка на qs исходного
     // запроса) — наконец больше не теряется при завершении gather().
     /** Подписчики готовности фоновой подгрузки (аналог chapterMapReadyCallbacks). */
-    public expansionReadyCallbacks = new Set<(cursor: LibraryCursor, addedCount: number) => void>();
+    public expansionReadyCallbacks = new Set<(cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void>();
     /** Replay-буфер: последняя подгрузка (покрывает событие до подписки). */
     public _lastExpansion: { cursorId: string | number | undefined; addedCount: number; shelf: ShelfEntry[]; at: number } | null = null;
     /** Активная (выполняющаяся) фоновая подгрузка — для UI-индикатора «идёт расширение». */
     public _activeExpansionCursorId: string | number | undefined = undefined;
+    /**
+     * [ITER-2 / PROGRESSIVE-REDESIGN] Статус автоцепочки волн для футера:
+     * 'running' — волны ещё идут (полка может дорасти сама);
+     * 'settled' — цепочка завершилась, порог НЕ достигнут (больше ничего
+     * автоматически не подгрузится — пользователь видит честную картину);
+     * undefined — цепочки не было / порог достигнут без оговорок.
+     * Заполняется LibraryExtendedPass (волны), читается подписчиками
+     * expansionReady (ChatView → tooltip полки).
+     */
+    public expansionWaveStatus: 'running' | 'settled' | undefined = undefined;
 
     /**
      * [HOTFIX-11] Подписка на готовность фоновой подгрузки расширенного пасса.
      * Возвращает отписку. Событие пассивное (без подписчиков — просто мутация
      * полки); подписчик сам фильтрует stale-курсоры (cursorId).
      */
-    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number) => void): () => void {
+    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void): () => void {
         this.expansionReadyCallbacks.add(cb);
         return () => { this.expansionReadyCallbacks.delete(cb); };
     }
@@ -918,8 +930,18 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     shelf: bundle?.cursor?.shelf?.slice(0, 30).map(e => ({
                         heading: e.heading, path: e.outlinePath, quality: e.retrievalQuality?.status,
                         reason: e.retrievalQuality?.reason, parent: e.parentCandidate,
+                        score: e.score, rawScore: e.rawScore, scoreOrigin: e.scoreOrigin,
+                        qualityRank: qualityRank(e.retrievalQuality), proximity: e.retrievalQuality?.proximity?.level,
+                        topicAligned: e.retrievalQuality?.topicAligned,
                     })),
                 });
+                for (const entry of bundle?.cursor?.shelf ?? []) {
+                    trace.diagnostics.recordCandidate?.(resultKey(entry.outlinePath, entry.heading, entry.headingRaw), {
+                        stage: 'foreground.shelf', status: entry.retrievalQuality?.status,
+                        reason: entry.retrievalQuality?.reason, score: entry.score,
+                        qualityRank: qualityRank(entry.retrievalQuality),
+                    });
+                }
                 trace.diagnostics.finish(snapshot);
             }
             if (trace.summaryOnly) return;
@@ -1056,6 +1078,11 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     ) {
         this.pdfHelper = pdfHelper ?? new PdfTranslationHelper(app);
         this.translationIndex = new TranslationIndex(app, plugin);
+        const invalidateCatalog = () => { invalidateBookNames(app); };
+        plugin.registerEvent(app.metadataCache.on('changed', invalidateCatalog));
+        plugin.registerEvent(app.vault.on('create', invalidateCatalog));
+        plugin.registerEvent(app.vault.on('rename', invalidateCatalog));
+        plugin.registerEvent(app.vault.on('delete', invalidateCatalog));
         this.bodyConfirmer = new BodyConfirmer(app, this.pdfHelper);
         // [KS-3 / Спринт 1 §5.3] L2-warm-up словаря линейного движка — только
         // по явной настройке bodyLinearWarmup='idle' (default 'off': no-op).
@@ -1606,6 +1633,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                 && (opts.forceBodySearch === true || (opts.deepMode === true
                     && (opts.deferredExtendedPass ?? searchSettings.deferredExtendedPass) === true)),
             forceBook: opts.forceBook,
+            bookSearch: opts.bookSearch === true,
             se: searchSettings,
             trace,
             domains: null,
@@ -1655,6 +1683,14 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'parent-incomplete', total: 1, remaining: 1 });
                     DebugLogger.lib.warn('parents: synchronous continuation failed', { error: String(error) });
                 }
+            }
+            if (opts.bookSearch) {
+                // A selected source is a hard boundary. The normal rescue,
+                // vault fallback and deferred expansion below search globally.
+                if (qs.searchIncomplete) bundle0.searchIncomplete = mergeSearchIncomplete(bundle0.searchIncomplete, qs.searchIncomplete);
+                execution.check();
+                this.endTrace(trace, bundle0);
+                return bundle0;
             }
             // [ВОЛНА 6 / RS] Точка схождения всех путей (rs-rescue-wave6-spec
             // §2): пост-rescue полку видит endTrace (воронка честна) и
@@ -1874,6 +1910,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         qs.execution?.diagnostics?.record('query.plan', {
             concepts: qs.plan.R.map(p => ({
                 source: p.concept.source, class: p.concept.class, terms: p.concept.terms,
+                retrievalAliases: p.concept.retrievalAliases,
                 parents: p.concept.parents, hard: !p.soft, indexed: !p.unindexed, rarity: p.r,
             })),
             driver: qs.plan.driver?.concept.source, coldStart: qs.plan.coldStart, domains: qs.domains,
@@ -1949,6 +1986,41 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
             qs.trace?.setRoles(qs.roleTelemetry ?? undefined);
 
             this.prepareSearchPlan(concepts, qs);
+            if (opts.bookSearch) {
+                qs.trace?.pass('bookScopedSearch');
+                if (!opts.forceBook) {
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                        { reason: 'book-missing-outline', total: 1, remaining: 1 });
+                    return bundle;
+                }
+                // Explicit source searches are local and source-scoped. Headings
+                // are navigation candidates; translated pages provide evidence.
+                const scope = await resolveBookTranslationScope(this, opts.forceBook, qs.execution);
+                DebugLogger.lib?.info?.('book search scope resolved', { outlinePath: opts.forceBook, status: scope.status });
+                if ('pdfPath' in scope) {
+                    try {
+                        qs.shelfCandidates = await collectBookHeadings(this, opts.forceBook, concepts, qs, scope.pdfPath);
+                    } catch (error) {
+                        qs.execution?.check();
+                        qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete,
+                            { reason: 'book-unavailable', total: 1, remaining: 1 });
+                    }
+                }
+                if (scope.status !== 'ready') {
+                    const reason = scope.status === 'missing-outline' ? 'book-missing-outline'
+                        : scope.status === 'missing-pdf' ? 'book-missing-pdf'
+                        : scope.status === 'ambiguous-pdf' ? 'book-ambiguous-pdf'
+                        : scope.status === 'no-translation' ? 'book-no-translation' : 'book-unavailable';
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason, total: 1, remaining: 1 });
+                    return bundle;
+                }
+                const result = await awaitSearch(qs.execution, () => this.extendedPass.runBodyFallback(
+                    concepts, { ...opts, forceLibraryMode: false, forceBodySearch: true,
+                        bookTranslationPaths: scope.paths, bookPdfPath: scope.pdfPath },
+                    bundle, scoreTokens, 'book-search', qs,
+                ));
+                return result ?? bundle;
+            }
             // [Ф7 / III.8.1 — S0] Сигналы якорной заметки (A2: теги; A3: [[Book.pdf]]
             // outlinks). Активная заметка чаще всего нерелевантна запросу — бусты
             // мягкие, с потолком anchorBoostCap и трейсом источника (R1-митигация).
