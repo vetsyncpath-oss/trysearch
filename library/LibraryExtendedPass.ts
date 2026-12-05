@@ -1,8 +1,9 @@
+import { isRelatedNeoplasmHeading } from './RelatedTopic';
 import { assessRetrieval, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
 import { confirmedTopicPages } from './TopicEvidence';
 import { CANDIDATE_PAGE_READ_LIMIT, verifyCandidatePages } from './CandidatePageProof';
-import { awaitSearch, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
-import { verifyParentBodyCandidates } from './ParentBodySearch';
+import { awaitSearch, awaitSearchWithTimeout, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
+import { parentBodyCandidates, verifyParentBodyCandidates } from './ParentBodySearch';
 import { checkConceptsCoverage } from '../TextUtils';
 import { supportedResultCount, supportedSourceCount } from './SearchEvidence';
 import { buildSearchPlanFromProvider } from './LibrarySearchPlanner';
@@ -839,6 +840,17 @@ export class LibraryExtendedPass {
             debug?.debug?.('[Ф3/HF13] раунд родителей: library plugin недоступен — пропуск');
             return null;
         }
+        // A bounded anatomy-first round can establish a source before the broad
+        // parent union. The latter remains a resumable background continuation.
+        if (api.searchByTerms && qs.exhaustiveCoverage && !qs.parentBodyFullPass
+            && !qs.specificParentTried
+            && (opts.deferredExtendedPass ?? qs.se.deferredExtendedPass) === true && !opts.backgroundParentPass
+            && !opts.forceBook && !opts.forceLibraryMode) {
+            const early = await this.executeSpecificParentFirst(api, parentConcepts, parentNames,
+                concepts, opts, scoreTokens, trace, qs);
+            if (early?.length) return early;
+        }
+
         // Retrieve by parents so a noisy original acronym cannot saturate the
         // provider's result limit again. Keep the original concepts for scoring.
         const originalMainConcepts = concepts.filter(c => isMainConcept(c)
@@ -960,26 +972,257 @@ export class LibraryExtendedPass {
             routeCounts[exact ? 'exact' : specific ? 'specific' : 'broad']++;
             if (priority && highPriority.length < 12) {
                 highPriority.push({ heading: title, file: candidate.filePath, priority });
+                qs.execution?.diagnostics?.watchCandidate?.(
+                    resultKey(candidate.filePath, candidate.heading, candidate.headingRaw),
+                    { heading: title, path: candidate.filePath, stage: 'parents.route', priority },
+                );
             }
         }
         qs.execution?.diagnostics?.record('parents.routes', {
             providerRows: results.length, candidates: candidates.length, parents: parentNames,
             specificParents: specificParents.map(c => c.source), tiers: routeCounts, highPriority,
         }, routeCounts);
+        // Preserve anatomically specific neoplasm headings while their original
+        // diagnosis is still awaiting page verification.
+        const requirements = searchRequirements(concepts, originalQs);
+        const originalQuery = originalQs.roleTelemetry?.tokens.map(token => token.token).join(' ') ?? '';
+        const related: Candidate[] = [];
+        for (const candidate of candidates) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+            if (!isRelatedNeoplasmHeading(candidate.heading, candidate.headingChain ?? [], concepts)) continue;
+            const headingQuality = assessRetrieval(candidate.heading, '', requirements, originalQuery);
+            if (headingQuality.reason === 'species-conflict' || headingQuality.reason === 'opposite-direction') continue;
+            candidate.relatedTopic = true;
+            related.push({
+                ...candidate,
+                relatedTopic: true,
+                queryEvidence: 'related',
+                sectionText: '',
+                originalBodyEvidence: undefined,
+                resolvedPageProof: undefined,
+                retrievalQuality: { ...headingQuality, reason: 'related-heading' },
+            });
+        }
+        if (related.length) {
+            const previous = originalQs.shelfCandidates ?? [];
+            const protectedKeys = new Set(previous.filter(candidate =>
+                candidate.retrievalQuality?.status === 'direct'
+                || (candidate.originalBodyEvidence?.status === 'confirmed'
+                    && candidate.originalBodyEvidence.current?.() === true)
+                || candidate.resolvedPageProof?.current?.() === true,
+            ).map(candidate => resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+            const reserve = related.filter(candidate => !protectedKeys.has(
+                resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+            const newKeys = new Set(reserve.map(candidate => resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+            originalQs.shelfCandidates = [...reserve, ...previous.filter(candidate =>
+                !newKeys.has(resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)))].slice(0, 96);
+            qs.execution?.diagnostics?.record('parents.related-headings', {
+                count: related.length, examples: related.slice(0, 8).map(candidate => ({
+                    heading: candidate.heading, file: candidate.filePath,
+                })),
+            });
+        }
         const verified = await this.verifyParentBodies(candidates, concepts, originalQs, opts, scoreTokens, parentConcepts);
         trace?.funnel({ parentsRoundScanned: candidates.length, parentsRoundKept: verified?.length ?? 0 });
         return verified;
     }
 
 
+    private async executeSpecificParentFirst(
+        api: import('./LibraryRetrieverTypes').LibraryPluginLike, parentConcepts: Concept[],
+        parentNames: string[], concepts: Concept[], opts: LibraryGatherOptions,
+        scoreTokens: string[], trace: TraceCollector | null, qs: QueryState,
+    ): Promise<Candidate[] | null> {
+        const anatomy = concepts.filter(c => c.class === 'anatomy'
+            && c.terms.some(term => term.trim().split(/\s+/u).length > 1));
+        if (!anatomy.length || !api.searchByTerms
+            || !concepts.some(c => c.isMain && c.class === 'nosology'
+                && /(?:опухол|неоплаз|новообразован|tumou?r|neoplas|cancer|malignan|аденом|карцином|adenom|carcinom)/iu
+                    .test([c.source, ...(c.parents ?? []), ...c.terms].join(' ')))) return null;
+        const terms = [...new Set(anatomy.flatMap(c => c.terms)
+            .map(term => term.trim()).filter(term => term.split(/\s+/u).length > 1))];
+        if (!terms.length) return null;
+        let rows: any[];
+        try {
+            const result = await awaitSearchWithTimeout(qs.execution, () => api.searchByTerms!(terms), 1500);
+            rows = Array.isArray(result) ? result : [];
+        } catch (error) {
+            qs.execution?.check();
+            qs.execution?.diagnostics?.record('parents.specific-provider', { outcome: 'unavailable', error: String(error) });
+            return null;
+        }
+        const matching: any[] = [];
+        for (const row of rows) {
+            qs.execution?.check();
+            if (qs.execution?.needsYield()) await qs.execution.yield();
+            if (!row?.filePath || !Array.isArray(row.matches)) continue;
+            const matches = row.matches.filter((match: any) =>
+                ['heading', 'callout', 'callout-title', 'frontmatter', 'filename'].includes(match?.kind)
+                && isRelatedNeoplasmHeading(
+                    String(match.kind === 'frontmatter' || match.kind === 'filename'
+                        ? row.noteName ?? match.label ?? '' : match.label ?? ''), [], concepts,
+                ));
+            if (matches.length) matching.push({ ...row, matches });
+        }
+        // Select one heading per source before revisiting a source so one long
+        // book cannot occupy the entire early verification window.
+        const selected: any[] = [];
+        let count = 0;
+        for (let depth = 0; count < 12; depth++) {
+            let found = false;
+            for (const row of matching) {
+                const match = row.matches[depth];
+                if (!match) continue;
+                found = true;
+                selected.push({ ...row, matches: [match] });
+                if (++count >= 12) break;
+            }
+            if (!found) break;
+        }
+        qs.execution?.diagnostics?.record('parents.specific-provider', { outcome: 'ok', files: rows.length, selected: count });
+        if (!selected.length) return null;
+        const main = concepts.filter(c => isMainConcept(c)
+            && !parentNames.includes(String(c.source ?? '').toLowerCase()));
+        const scoringConcepts = [...parentConcepts, ...main];
+        const roundQs: QueryState = {
+            ...qs, trace: null, shelfCandidates: [], parentRoundConcepts: parentConcepts,
+            resolvedConcepts: parentConcepts,
+            plan: buildSearchPlanFromProvider(parentConcepts, () => this.host.plugin?.bodySearchCache?.getDfCorpus?.()),
+        };
+        const roundTokens = [...new Set([...scoreTokens, ...scoringConcepts.flatMap(c => c.terms)])];
+        let candidates: Candidate[];
+        try {
+            candidates = await awaitSearch(qs.execution, () => this.host.collector.collectCandidates(
+                selected, roundTokens, [], scoringConcepts, 1, false, roundQs, null,
+            ));
+        } catch (error) {
+            qs.execution?.check();
+            qs.execution?.diagnostics?.record('parents.specific-provider', { outcome: 'candidate-error', error: String(error) });
+            return null;
+        }
+        candidates = parentBodyCandidates(candidates.filter(candidate => isRelatedNeoplasmHeading(
+            candidate.heading, candidate.headingChain ?? [], concepts,
+        )), 4);
+        for (const candidate of candidates) {
+            candidate.parentRoutePriority = 1;
+            candidate.relatedTopic = true;
+            qs.execution?.diagnostics?.watchCandidate?.(
+                resultKey(candidate.filePath, candidate.heading, candidate.headingRaw),
+                { heading: candidate.heading, path: candidate.filePath, stage: 'parents.specific-route', priority: 1 },
+            );
+        }
+        if (!candidates.length) return null;
+        const requirements = searchRequirements(concepts, qs);
+        const query = qs.roleTelemetry?.tokens.map(token => token.token).join(' ') ?? '';
+        const previous = qs.shelfCandidates ?? [];
+        const previousByKey = new Map(previous.map(candidate => [
+            resultKey(candidate.filePath, candidate.heading, candidate.headingRaw), candidate,
+        ]));
+        const reserve: Candidate[] = [];
+        for (const candidate of candidates) {
+            const key = resultKey(candidate.filePath, candidate.heading, candidate.headingRaw);
+            const old = previousByKey.get(key);
+            if (old?.retrievalQuality?.status === 'direct'
+                || (old?.originalBodyEvidence?.status === 'confirmed'
+                    && old.originalBodyEvidence.current?.() === true)
+                || old?.resolvedPageProof?.current?.() === true) continue;
+            const quality = assessRetrieval(candidate.heading, '', requirements, query);
+            if (quality.reason === 'species-conflict' || quality.reason === 'opposite-direction') continue;
+            reserve.push({ ...candidate, queryEvidence: 'related', relatedTopic: true, sectionText: '',
+                originalBodyEvidence: undefined, resolvedPageProof: undefined,
+                retrievalQuality: { ...quality, reason: 'related-heading' } });
+        }
+        const keys = new Set(reserve.map(candidate => resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)));
+        qs.shelfCandidates = [...reserve, ...previous.filter(candidate =>
+            !keys.has(resultKey(candidate.filePath, candidate.heading, candidate.headingRaw)))].slice(0, 96);
+        const previousIncomplete = qs.searchIncomplete;
+        const previousContinuation = qs.parentBodyContinuation;
+        const verified = await this.verifyParentBodies(candidates, concepts, qs,
+            { ...opts, deferredExtendedPass: true }, scoreTokens, parentConcepts, 4);
+        const direct = (verified ?? []).filter(candidate => {
+            const proof = candidate.originalBodyEvidence;
+            if (proof?.status !== 'confirmed' || proof.current?.() !== true || !proof.pages.length) return false;
+            const pages = proof.pages.map(page => ({ page: page.page, text: page.snippet }));
+            const quality = assessRetrieval(candidate.heading, pages.map(page => page.text).join('\n\n'),
+                requirements, query, { pages, chapter: { from: proof.from, to: proof.to, verified: true } });
+            if (quality.status !== 'direct') return false;
+            candidate.retrievalQuality = quality;
+            return true;
+        });
+        if (!direct.length) {
+            qs.parentBodyContinuation = previousContinuation;
+            qs.searchIncomplete = previousIncomplete;
+            return null;
+        }
+
+        let scopedContinuation = qs.parentBodyContinuation;
+        let broadContinuation: QueryState['parentBodyContinuation'];
+        let scopedIncomplete = scopedContinuation?.getIncomplete?.();
+        let broadIncomplete: QueryState['searchIncomplete'];
+        let broadStarted = false;
+        const broadOpts = { ...opts, backgroundParentPass: true };
+        const continuation: NonNullable<QueryState['parentBodyContinuation']> = {
+            concepts, opts, scoreTokens,
+            hasPending: () => !broadStarted || scopedContinuation?.hasPending?.() === true
+                || broadContinuation?.hasPending?.() === true,
+            getIncomplete: () => mergeSearchIncomplete(
+                scopedIncomplete,
+                !broadStarted ? { reason: 'parent-incomplete', total: 1, remaining: 1 } : broadIncomplete,
+            ),
+            resume: async options => {
+                const execution = options?.execution ?? qs.execution;
+                execution?.check();
+                if (scopedContinuation?.hasPending?.()) {
+                    const next = await scopedContinuation.resume(options);
+                    scopedIncomplete = scopedContinuation.getIncomplete?.();
+                    if (!scopedContinuation.hasPending?.()) scopedContinuation = undefined;
+                    return next;
+                }
+                if (!broadStarted) {
+                    const backgroundQs: QueryState = {
+                        ...qs, execution, parentBodyContinuation: undefined,
+                        searchIncomplete: removeIncompleteReasons(qs.searchIncomplete, ['parent-incomplete']),
+                    };
+                    const next = await this.executeParentsConceptRound(
+                        concepts, broadOpts, scoreTokens, null, backgroundQs,
+                    );
+                    execution?.check();
+                    broadContinuation = backgroundQs.parentBodyContinuation;
+                    broadIncomplete = backgroundQs.searchIncomplete;
+                    broadStarted = true;
+                    if (qs.shelfCandidates && backgroundQs.shelfCandidates) {
+                        qs.shelfCandidates.splice(0, qs.shelfCandidates.length, ...backgroundQs.shelfCandidates);
+                    } else {
+                        qs.shelfCandidates = backgroundQs.shelfCandidates;
+                    }
+                    qs.searchIncomplete = backgroundQs.searchIncomplete;
+                    return next;
+                }
+                const next = await broadContinuation?.resume(options) ?? null;
+                if (broadContinuation?.getIncomplete) {
+                    broadIncomplete = mergeSearchIncomplete(
+                        removeIncompleteReasons(broadIncomplete, ['parent-incomplete']), broadContinuation.getIncomplete(),
+                    );
+                }
+                if (!broadContinuation?.hasPending?.()) broadContinuation = undefined;
+                return next;
+            },
+        };
+        qs.parentBodyContinuation = continuation;
+        qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, { reason: 'parent-incomplete', total: 1, remaining: 1 });
+        trace?.funnel({ specificParentCandidates: candidates.length, specificParentConfirmed: direct.length });
+        return direct;
+    }
+
     /** Parents retrieve candidates; only original-query body evidence admits them. */
     private async verifyParentBodies(candidates: Candidate[], concepts: Concept[], qs: QueryState,
         opts: LibraryGatherOptions = {}, scoreTokens: string[] = [],
-        parentConcepts?: Concept[],
+        parentConcepts?: Concept[], foregroundMaxTurns?: number,
     ): Promise<Candidate[] | null> {
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
             (background, execution) => background ? this.deferredRoundBoundaryYield({ ...qs, execution })
-                : execution?.yield() ?? Promise.resolve(), opts, scoreTokens, parentConcepts);
+                : execution?.yield() ?? Promise.resolve(), opts, scoreTokens, parentConcepts, foregroundMaxTurns);
     }
 
     public async runExtendedPass(
@@ -1260,6 +1503,33 @@ export class LibraryExtendedPass {
         // ниже порога его кандидаты идут в мердж, а цепочка продолжается
         // (parents/explosion → domain/body) — v2-семантика восстановлена.
         let topicsMerge: Candidate[] = [];
+        // A small anatomy-specific lookup can establish a supported source
+        // before the corpus-wide topic scan. Both B2 and the broad parent round
+        // remain scheduled behind the returned foreground result.
+        if (qs.se.unifiedExtendedPass === true && qs.se.parentsAsConcepts === true
+            && qs.exhaustiveCoverage && !qs.parentBodyFullPass && !qs.extendedPassTried
+            && !qs.specificParentTried && (opts.deferredExtendedPass ?? qs.se.deferredExtendedPass) === true
+            && !opts.forceBook && !opts.forceLibraryMode && !opts.backgroundParentPass) {
+            const api = this.host.libraryApi();
+            if (api?.searchByTerms) {
+                qs.specificParentTried = true;
+                const { parentConcepts, parentNames } =
+                    buildParentRoundConcepts(concepts, this.host.aliasState, this.host.classifierCache);
+                if (parentConcepts.length) {
+                    const early = await this.executeSpecificParentFirst(
+                        api, parentConcepts, parentNames, concepts, opts, scoreTokens, qs.trace, qs,
+                    );
+                    if (early?.length && qs.parentBodyContinuation) {
+                        qs.extendedPassTried = true;
+                        if (qs.se.topicsPass !== false && (qs as any).topicsPassTried !== true) {
+                            qs.deferredTopicsPending = true;
+                            qs.execution?.diagnostics?.record('topics.deferred', { reason: 'specific-parent-confirmed' });
+                        }
+                        return { extendedCandidates: early, bodyBundle: null };
+                    }
+                }
+            }
+        }
         // [FIX P2-11 / OVERHAUL] Гейт unifiedExtendedPass: topics-pass — часть
         // НОВОЙ топологии. Прежде при unifiedExtendedPass=OFF (заявлено:
         // «OFF: прежняя семантика executeChapterExplosion… канал отката
@@ -1284,11 +1554,13 @@ export class LibraryExtendedPass {
                 ? Math.max(1, Math.round(qs.se.extendedPassMinCandidates))
                 : 1;
             if (topicCandidates?.length) {
+                const proofStart = Date.now();
                 await verifyCandidatePages(this.host, topicCandidates, concepts, qs);
                 const verified = topicCandidates.filter(candidate => candidate.retrievalQuality?.status === 'direct');
                 qs.execution?.diagnostics?.record('topics.proof', {
                     candidates: topicCandidates.length, verified: verified.length,
                     threshold: topicsMinHits, readLimit: CANDIDATE_PAGE_READ_LIMIT,
+                    elapsedMs: Date.now() - proofStart,
                 });
                 if (supportedResultCount(verified) >= topicsMinHits && topicsPassCoversMain(concepts, verified)) {
                     qs.trace?.pass('topicsPassWon');
@@ -1572,7 +1844,15 @@ export class LibraryExtendedPass {
             scopedBook: qs.forceBook, indexedFiles: cacheData.files.size,
             scanned: scanFiles, matchedLines: hits.length, elapsedMs: Date.now() - tScanStart,
         }, { scanned: scanFiles, matchedLines: hits.length });
-        if (hits.length === 0) return null;
+        const funnel = {
+            matchedLines: hits.length, frequencyDropped: 0, resolveLimitDropped: 0,
+            unresolvedOutline: 0, outOfScope: 0, contextMismatch: 0, resolveError: 0,
+            chapters: 0, chaptersChecked: 0, proofUnavailable: 0, proofMissing: 0,
+            fullProof: 0, contextualProof: 0, candidateLimitSkipped: 0, outlineResolveMs: 0, pageProofMs: 0,
+        };
+        const examples: Array<{ heading: string; path: string; outcome: string; pages: number[] }> = [];
+        const reportFunnel = () => qs.execution?.diagnostics?.record('topics.funnel', { ...funnel, examples });
+        if (hits.length === 0) { reportFunnel(); return null; }
 
         // Антишум ([TextUtils] topicsPassKeyAllowed — единый источник):
         //   ключ 2 — файловый лимит (без изменений);
@@ -1581,7 +1861,9 @@ export class LibraryExtendedPass {
         //            подзаголовки, а не тема запроса);
         //   ключи 0/1 — exempt (фраза/конъюнкция самодостаточно специфичны).
         const gated = hits.filter(h => topicsPassKeyAllowed(h.keyType, freqByKey.get(h.key)));
+        funnel.frequencyDropped = hits.length - gated.length;
         if (gated.length === 0) {
+            reportFunnel();
             debug?.info?.('[W3/B2] topics-pass: хиты есть, но все ключи за антишум-лимитом', {
                 hits: hits.length,
                 keyFiles: [...freqByKey.entries()].map(([k, f]) => `${k}:files=${f.files.size},hits=${f.hits}`),
@@ -1592,6 +1874,7 @@ export class LibraryExtendedPass {
         // Приоритизация: специфичность ключа → страница; кап резолвов.
         gated.sort((a, b) => a.keyType - b.keyType || a.page - b.page);
         const toResolve = gated.slice(0, TOPICS_PASS_MAX_HITS);
+        funnel.resolveLimitDropped = gated.length - toResolve.length;
 
         // ── Резолв outline-глав + группировка по главам ──
         interface ChapterAgg {
@@ -1603,6 +1886,7 @@ export class LibraryExtendedPass {
             contextPages: Set<number>;
         }
         const chapters = new Map<string, ChapterAgg>();
+        const resolveStarted = Date.now();
         let resolveYield = 0;
         for (const hit of toResolve) {
             qs.execution?.check();
@@ -1610,11 +1894,15 @@ export class LibraryExtendedPass {
 
             try {
                 const outline = await awaitSearch(qs.execution, () => this.host.chapterMap.resolveOutlineChapterForPdfPage(hit.pdfPath, hit.page));
-                if (!outline || (requestedOutline && outline.outlinePath !== requestedOutline)) continue;
+                if (!outline) { funnel.unresolvedOutline++; continue; }
+                if (requestedOutline && outline.outlinePath !== requestedOutline) { funnel.outOfScope++; continue; }
                 // A short heading is a page hint only inside its own known chapter.
                 if (hit.contextual && (hit.page !== outline.chapterFrom && (!outline.chapterEndKnown
-                    || hit.page < outline.chapterFrom || hit.page >= outline.chapterTo))) continue;
-                if (hit.contextual && !checkConceptsCoverage(stripPdfWikilinks(outline.heading), anatomy).perConcept.every(Boolean)) continue;
+                    || hit.page < outline.chapterFrom || hit.page >= outline.chapterTo))) { funnel.contextMismatch++; continue; }
+                if (hit.contextual && !checkConceptsCoverage(stripPdfWikilinks(outline.heading), anatomy).perConcept.every(Boolean)) {
+                    funnel.contextMismatch++;
+                    continue;
+                }
                 const raw = outline.headingRaw || (outline.headingPage
                     ? `[[${hit.pdfPath}#page=${outline.headingPage}]]` : undefined);
                 const dedupKey = resultKey(outline.outlinePath, outline.heading, raw);
@@ -1633,15 +1921,18 @@ export class LibraryExtendedPass {
                         contextPages: new Set(hit.contextual ? [hit.page] : []),
                     });
                 }
-            } catch { qs.execution?.check(); /* резолв отдельного хита — non-fatal */ }
+            } catch { qs.execution?.check(); funnel.resolveError++; }
             // [ВОЛНА 9 / DEEP-YIELD] Слот рендера между резолвами.
             if (++resolveYield % 8 === 0) await awaitSearch(qs.execution, () => yieldToEventLoop());
         }
-        if (chapters.size === 0) return null;
+        funnel.outlineResolveMs = Date.now() - resolveStarted;
+        funnel.chapters = chapters.size;
+        if (!chapters.size) { reportFunnel(); return null; }
 
         // ── Кандидаты ──
         const KEY_BASE: Record<PassKeyType, number> = { 0: 70, 1: 68, 2: 62, 3: 52 };
         const out: Candidate[] = [];
+        const pageProofStarted = Date.now();
         const ordered = [...chapters.values()].sort((a, b) =>
             (KEY_BASE[b.bestType] + Math.min(16, (b.pages.size - 1) * 4))
             - (KEY_BASE[a.bestType] + Math.min(16, (a.pages.size - 1) * 4)));
@@ -1650,11 +1941,13 @@ export class LibraryExtendedPass {
             if (qs.execution?.needsYield()) await qs.execution.yield();
 
             if (out.length >= TOPICS_PASS_MAX_CANDIDATES) break;
+            funnel.chaptersChecked++;
             const proposed = [...agg.pages].sort((a, b) => a - b);
             const required = qs.plan?.R_hard.map(p => p.idx)
                 ?? concepts.map((c, i) => isMainConcept(c) ? i : -1).filter(i => i >= 0);
             let pages: number[] = [];
             let hasFullCoverage = false;
+            let proofUnavailable = false;
             try {
                 const verificationConcepts = agg.contextPages.size
                     ? [...concepts, { terms: contextTerms }]
@@ -1668,10 +1961,21 @@ export class LibraryExtendedPass {
                 }
             } catch (error) {
                 qs.execution?.check();
+                proofUnavailable = true;
                 debug?.debug?.('topics-pass: page verification unavailable', {
                     heading: agg.outline.heading, error: String(error),
                 });
             }
+            const outcome = proofUnavailable ? 'proof-unavailable' : hasFullCoverage ? 'full-proof'
+                : pages.length ? 'contextual-proof' : 'proof-missing';
+            if (proofUnavailable) funnel.proofUnavailable++;
+            else if (hasFullCoverage) funnel.fullProof++;
+            else if (pages.length) funnel.contextualProof++;
+            else funnel.proofMissing++;
+            if (examples.length < 8) examples.push({
+                heading: agg.outline.heading, path: agg.outline.outlinePath,
+                outcome, pages: (pages.length ? pages : proposed).slice(0, 8),
+            });
             if (!pages.length) {
                 debug?.debug?.('topics-pass: rejected unconfirmed map candidate', {
                     heading: agg.outline.heading, proposed, required,
@@ -1714,6 +2018,9 @@ export class LibraryExtendedPass {
             (candidate as any).topicsPassKeyType = agg.bestType;
             out.push(candidate);
         }
+        funnel.candidateLimitSkipped = chapters.size - funnel.chaptersChecked;
+        funnel.pageProofMs = Date.now() - pageProofStarted;
+        reportFunnel();
         debug?.info?.('[W3/B2] topics-pass: complete', {
             hits: hits.length,
             gated: gated.length,
@@ -2021,7 +2328,15 @@ export class LibraryExtendedPass {
             this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
             qs.execution?.diagnostics?.record('shelf.body-publication', {
                 newRows: added.length, proofUpdates: updated, shelf: cursor.shelf.length,
+                examples: added.slice(0, 6).map(entry => ({
+                    heading: entry.heading, path: entry.outlinePath, score: entry.score,
+                    quality: entry.retrievalQuality?.status, reason: entry.retrievalQuality?.reason,
+                })),
             }, { newRows: added.length, proofUpdates: updated });
+            for (const entry of added) qs.execution?.diagnostics?.recordCandidate?.(shelfEntryKey(entry), {
+                stage: 'body.shelf', status: entry.retrievalQuality?.status,
+                reason: entry.retrievalQuality?.reason, score: entry.score,
+            });
             DebugLogger.lib?.info?.('deferred body search: shelf updated', { added: added.length, updated, shelfCount: cursor.shelf.length });
             for (const cb of this.host.expansionReadyCallbacks) {
                 qs.execution?.check();
@@ -2056,7 +2371,12 @@ export class LibraryExtendedPass {
             parentRemaining: pendingProof?.remaining,
         };
         const cancelBeforeStart = () => {
-            if (cursor.searchCoverage?.status === 'running') cursor.searchCoverage.status = 'cancelled';
+            const coverage = cursor.searchCoverage;
+            if (coverage?.status !== 'running') return;
+            coverage.status = 'cancelled';
+            qs.execution?.diagnostics?.record('coverage.terminal', {
+                ...coverage, shelf: cursor.shelf.length, scheduler: qs.execution.stats(),
+            });
         };
         qs.execution?.signal.addEventListener('abort', cancelBeforeStart, { once: true });
         // Give the foreground result an event-loop turn before the first text batch.
@@ -2079,13 +2399,27 @@ export class LibraryExtendedPass {
         const execution = qs.execution;
         const coverage = cursor.searchCoverage!;
         let paths: string[] = [];
-        let parentsPending = startParents;
+        let parentsPending = startParents || qs.deferredTopicsPending === true;
         let parentFailure = false;
+        let publishedProgress: string | undefined;
+        const publishProgress = (shelfPublished = false) => {
+            if (execution?.signal.aborted || bundle.cursor !== cursor) return;
+            const snapshot = [coverage.status, coverage.filesTotal, coverage.filesFinished,
+                coverage.bodyUnavailable, coverage.parentRemaining].join(':');
+            if (publishedProgress === snapshot) return;
+            publishedProgress = snapshot;
+            if (shelfPublished) return;
+            for (const cb of this.host.expansionReadyCallbacks) {
+                if (execution?.signal.aborted || bundle.cursor !== cursor) break;
+                try { cb(cursor, 0, false); } catch { /* Subscriber failure cannot block coverage. */ }
+            }
+        };
         try {
             const allowed = qs.translationPaths?.();
             paths = [...new Set(this.host.translationIndex.getAllTransPathsSync())]
                 .filter(path => !allowed || allowed.has(path));
             coverage.filesTotal = paths.length;
+            publishProgress();
             const domains = qs.se.deferredDomainRound2 !== false
                 ? this.host.intake.detectDomainsFromConcepts(ctx.concepts) : [];
             execution?.diagnostics?.record('coverage.start', { files: paths.length, domains, parentsPending });
@@ -2129,7 +2463,10 @@ export class LibraryExtendedPass {
                     }
                     coverage.filesFinished += pathsInBatch.length;
                     const verified = this.mergeDomainShelfEntries(shelf, [], requirements);
-                    if (verified.length) await this.runDeferredBodySearch(bodyQs, bundle, cursor, async function* () { yield verified; });
+                    const progress = verified.length
+                        ? await this.runDeferredBodySearch(bodyQs, bundle, cursor, async function* () { yield verified; })
+                        : undefined;
+                    publishProgress(!!(progress?.added || progress?.updated));
                     execution?.diagnostics?.record('coverage.batch', {
                         filesFinished: coverage.filesFinished, total: paths.length, unavailable: coverage.bodyUnavailable,
                         shelf: cursor.shelf.length,
@@ -2139,15 +2476,18 @@ export class LibraryExtendedPass {
                 if (parentsPending && bundle.cursor === cursor) {
                     try {
                         await this.runDeferredExtendedPass(ctx, bundle);
-                        parentsPending = qs.parentBodyContinuation?.hasPending?.() === true;
-                        const detail = searchIncompleteDetails(bundle.searchIncomplete).find(value => value.reason === 'parent-incomplete');
-                        coverage.parentRemaining = detail?.remaining ?? 0;
+                        parentsPending = qs.parentBodyContinuation?.hasPending?.() === true || qs.deferredTopicsPending === true;
+                        coverage.parentRemaining = searchIncompleteDetails(bundle.searchIncomplete)
+                            .find(value => value.reason === 'parent-incomplete')?.remaining ?? 0;
+                        parentFailure ||= searchIncompleteDetails(mergeSearchIncomplete(bundle.searchIncomplete, qs.searchIncomplete))
+                            .some(value => value.reason === 'provider-timeout' || value.reason === 'provider-error' || value.reason === 'translation-error');
                     } catch (error) {
                         execution?.check();
                         parentFailure = true;
                         parentsPending = false;
                         execution?.diagnostics?.record('coverage.parents-error', { error: String(error) });
                     }
+                    publishProgress();
                 }
                 if (execution) await execution.yield();
                 else await yieldToEventLoop();
@@ -2158,13 +2498,7 @@ export class LibraryExtendedPass {
             if (coverage.status === 'running') coverage.status = execution?.signal.aborted || bundle.cursor !== cursor
                 ? 'cancelled' : 'partial';
             execution?.diagnostics?.record('coverage.terminal', { ...coverage, shelf: cursor.shelf.length, scheduler: execution.stats() });
-            if (!execution?.signal.aborted && bundle.cursor === cursor) {
-                this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
-                for (const cb of this.host.expansionReadyCallbacks) {
-                    if (execution?.signal.aborted) break;
-                    try { cb(cursor, 0); } catch { /* Subscriber failure cannot block coverage. */ }
-                }
-            }
+            publishProgress();
         }
     }
 
@@ -2506,13 +2840,38 @@ export class LibraryExtendedPass {
             // фоновой цепочке; трейс — явно null (паритет: меток нет).
             const continuation = qs.parentBodyContinuation;
             qs.parentBodyContinuation = undefined;
-            let candidates = continuation
-                ? await awaitSearch(qs.execution, () => continuation.resume({ maxTurns: qs.exhaustiveCoverage ? 4 : 12, execution: qs.execution }))
-                : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
-                ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
-                'deferred-shelf-low-hits',
-                null, ctx.qs,
-            ));
+            let candidates: Candidate[] | null = null;
+            if (qs.deferredTopicsPending) {
+                qs.deferredTopicsPending = false;
+                (qs as any).topicsPassTried = true;
+                try {
+                    const bgQs: QueryState = { ...qs, trace: null };
+                    const found = await awaitSearch(qs.execution, () =>
+                        this.executeTopicsPass(ctx.concepts, bgQs, ctx.opts.forceBook));
+                    candidates = ctx.opts.forceBook ? found?.filter(c => c.filePath === ctx.opts.forceBook) ?? null : found;
+                    if (candidates?.length) {
+                        const proofStart = Date.now();
+                        await verifyCandidatePages(this.host, candidates, ctx.concepts, bgQs);
+                        const verified = candidates.filter(c => c.retrievalQuality?.status === 'direct');
+                        qs.execution?.diagnostics?.record('topics.proof', {
+                            phase: 'background', candidates: candidates.length, verified: verified.length,
+                            readLimit: CANDIDATE_PAGE_READ_LIMIT, elapsedMs: Date.now() - proofStart,
+                        });
+                        finalizeShelfScores(candidates, 'explosion', { stashRawScore: true });
+                    }
+                    qs.searchIncomplete = mergeSearchIncomplete(qs.searchIncomplete, bgQs.searchIncomplete);
+                } catch (error) {
+                    qs.execution?.check();
+                    qs.execution?.diagnostics?.record('topics.deferred-error', { error: String(error) });
+                }
+            } else {
+                candidates = continuation
+                    ? await awaitSearch(qs.execution, () => continuation.resume({ maxTurns: qs.exhaustiveCoverage ? 4 : 12, execution: qs.execution }))
+                    : await awaitSearch(qs.execution, () => this.runExtendedPassCore(
+                        ctx.concepts, { ...ctx.opts, backgroundParentPass: true }, bundle, ctx.scoreTokens,
+                        'deferred-shelf-low-hits', null, ctx.qs,
+                    ));
+            }
             // A parent queue can now finish work that was incomplete when
             // the answer was returned. Update only its own status and only
             // while the original cursor is still current.
@@ -2577,13 +2936,14 @@ export class LibraryExtendedPass {
                 }
             }
             if (ctx.opts.forceBook && candidates) candidates = candidates.filter(c => c.filePath === ctx.opts.forceBook);
-            if (!candidates || candidates.length === 0) {
+            const relatedCandidates = (ctx.qs.shelfCandidates ?? []).filter(candidate =>
+                candidate.relatedTopic && (!ctx.opts.forceBook || candidate.filePath === ctx.opts.forceBook));
+            if ((!candidates || candidates.length === 0) && !relatedCandidates.length) {
                 debug?.info?.('[Ф3/HF11] фоновый проход: расширений не найдено', { durationMs: Date.now() - t0 });
                 if (parentStatusChanged && cursor && bundle.cursor === cursor) {
-                    this.host._lastExpansion = { cursorId, addedCount: 0, shelf: cursor.shelf, at: Date.now() };
                     for (const cb of this.host.expansionReadyCallbacks) {
                         qs.execution?.check();
-                        try { cb(cursor, 0); } catch { qs.execution?.check(); }
+                        try { cb(cursor, 0, false); } catch { qs.execution?.check(); }
                     }
                 }
                 return 0;
@@ -2611,7 +2971,25 @@ export class LibraryExtendedPass {
             }
             const requirements = searchRequirements(ctx.concepts, ctx.qs);
             const query = ctx.qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+            candidates ??= [];
             let newEntries = this.buildDeferredShelfEntries(candidates, ctx.scoreTokens, cursor.shelf, true, requirements, query);
+            const shelfKeys = new Set([...cursor.shelf, ...newEntries].map(shelfEntryKey));
+            for (const candidate of relatedCandidates) {
+                qs.execution?.check();
+                if (qs.execution?.needsYield()) await qs.execution.yield();
+                const entry: ShelfEntry = {
+                    outlinePath: candidate.filePath, bookName: candidate.noteName,
+                    heading: candidate.heading, headingRaw: candidate.headingRaw,
+                    headingChain: candidate.headingChain, kind: candidate.kind,
+                    score: candidate.score, relatedTopic: true, needsSourceCheck: true,
+                    isWeakAlternative: true, queryEvidence: 'related', extendedPass: true,
+                    retrievalQuality: candidate.retrievalQuality,
+                };
+                const key = shelfEntryKey(entry);
+                if (shelfKeys.has(key)) continue;
+                shelfKeys.add(key);
+                newEntries.push(entry);
+            }
             // [HOTFIX-9/FIX-1] Бейджи «без перевода» для новых записей — тот же
             // fast-path, что и для родной полки (extractPdfWikilink из заголовка).
             if (newEntries.length) try {
@@ -2655,16 +3033,42 @@ export class LibraryExtendedPass {
                 entry.matchExcerpt = quality.evidence || support || undefined;
                 entry.mapRescuePages = proof.pages.map(p => p.page);
                 entry.queryEvidence = candidate.queryEvidence;
+                if (quality.status === 'direct') {
+                    entry.needsSourceCheck = false;
+                    entry.isWeakAlternative = false;
+                    entry.relatedTopic = false;
+                    entry.parentCandidate = candidate.parentCandidate;
+                }
+                qs.execution?.diagnostics?.recordCandidate?.(shelfEntryKey(entry), {
+                    stage: 'parents.shelf', outcome: 'proof-updated', status: entry.retrievalQuality?.status,
+                    matchedPages: proof.pages.slice(0, 8).map(page => page.page),
+                });
                 updated++;
             }
-            if (!newEntries.length && !updated && !parentStatusChanged) return 0;
+            if (!newEntries.length && !updated) {
+                if (parentStatusChanged) for (const cb of this.host.expansionReadyCallbacks) {
+                    qs.execution?.check();
+                    if (bundle.cursor !== cursor) break;
+                    try { cb(cursor, 0, false); } catch { qs.execution?.check(); }
+                }
+                return 0;
+            }
             cursor.shelf.push(...newEntries);
+            for (const entry of newEntries) qs.execution?.diagnostics?.recordCandidate?.(shelfEntryKey(entry), {
+                stage: 'parents.shelf', outcome: 'added', status: entry.retrievalQuality?.status,
+                reason: entry.retrievalQuality?.reason, score: entry.score,
+            });
             // Reorder only the parent rows; keep other rows stable and preserve
             // the selected entry by identity when its position changes.
             const currentEntry = cursor.currentIndex >= 0 ? cursor.shelf[cursor.currentIndex] : undefined;
             const parentPositions = cursor.shelf.flatMap((entry, index) => entry.parentCandidate ? [index] : []);
             const parentRows = parentPositions.map(index => cursor.shelf[index]);
-            parentRows.sort((a, b) => compareEvidencePriority(a, b));
+            parentRows.sort((a, b) => {
+                const strength = (entry: ShelfEntry) => entry.originalBodyEvidence?.status === 'confirmed'
+                    && entry.originalBodyEvidence.current?.() === true
+                    ? entry.originalBodyEvidence.parentProximity?.level ?? 0 : 0;
+                return strength(b) - strength(a) || compareEvidencePriority(a, b);
+            });
             parentPositions.forEach((position, index) => { cursor.shelf[position] = parentRows[index]; });
             if (currentEntry) cursor.currentIndex = cursor.shelf.indexOf(currentEntry);
             this.host._lastExpansion = { cursorId, addedCount: newEntries.length, shelf: cursor.shelf, at: Date.now() };

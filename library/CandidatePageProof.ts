@@ -19,10 +19,14 @@ export async function verifyCandidatePages(host: LibraryRetriever, candidates: C
     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
     let attempted = 0;
     let inspected = 0;
-    for (const c of candidates) {
+    const candidatesToCheck = [
+        ...candidates.filter(c => c.queryEvidence === 'topic'),
+        ...candidates.filter(c => c.queryEvidence !== 'topic' && c.relatedTopic && !c.parentCandidate),
+    ];
+    for (const c of candidatesToCheck) {
         qs.execution?.check();
         if (attempted >= CANDIDATE_PAGE_READ_LIMIT || inspected >= 30) break;
-        if (c.retrievalQuality?.status === 'direct' || c.queryEvidence !== 'topic') continue;
+        if (c.retrievalQuality?.status === 'direct') continue;
         const link = extractPdfWikilink(c.headingRaw || c.heading);
         if (!link?.page) continue;
         inspected++;

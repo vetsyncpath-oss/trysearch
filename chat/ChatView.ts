@@ -1,3 +1,4 @@
+import { formatSearchNotice, searchCopy } from '../library/SearchCopy';
 import {
     ItemView,
     WorkspaceLeaf,
@@ -1466,25 +1467,7 @@ export class ChatView extends ItemView {
         this.stopButton = rightActions.createDiv({ cls: 'ai-chat-input-action is-stop' });
         setIcon(this.stopButton, 'square');
         this.stopButton.style.display = 'none';
-        this.stopButton.onclick = () => {
-            this.isProcessing = false;
-            this.plugin.agentManager?.cancelActiveRequest?.();
-            // [CHAT-P0-1 FIX] Abort the active HTTP request to stop token consumption.
-            // Without this, the API call continues consuming tokens even after Stop.
-            if (this.activeRequestController) {
-                this.activeRequestController.abort();
-                this.activeRequestController = null;
-            }
-            // [BUGFIX CV-AUDIT-6] Cancel topics generation — without this,
-            // topicsGenerating stays true and blocks all subsequent sends
-            // with no UI way to cancel it.
-            if (this.topicsGenerating) {
-                this.topicsGenerating = false;
-                new Notice('Topics generation stopped');
-            }
-            this.setLoadingState(false);
-            new Notice("Processing stopped");
-        };
+        this.stopButton.onclick = () => this.stopProcessing();
 
         this.sendButton = rightActions.createDiv({ cls: 'ai-chat-input-action is-send' });
         setIcon(this.sendButton, 'send');
@@ -1850,13 +1833,16 @@ export class ChatView extends ItemView {
      *     обмена (бот-сообщение уже «Остановлено пользователем.»).
      *   - Footer перерисовывается, чтобы UI отражал открученное состояние.
      */
-    private rollbackLibraryStateAfterAbort(snap: {
-        cursor: LibraryCursor | null;
-        session: any;
-        footer: LibraryFooter | null;
-        sources: any[];
-        parts: any;
-    }): void {
+    private finishLibraryRequest(generation: number, interrupted: boolean): void {
+        const pending = this.libraryAbortSnapshot;
+        if (!pending || pending.generation !== generation) return;
+        this.libraryAbortSnapshot = null;
+        const { state: snap, restoreIfEmpty } = pending;
+        // Keep a published discovery shelf browseable after interruption. On a
+        // completed deep search restore the reading position only on an empty result.
+        if (this.librarySession.cursor?.shelfOnly || this.libraryCursor?.shelfOnly) return;
+        if (!interrupted && (!restoreIfEmpty || this.librarySession.cursor
+            || this.librarySession.footer || this.librarySession.sources.length)) return;
         try {
             if (this.libraryCursor === snap.cursor
                 && this.librarySession === snap.session
@@ -1878,13 +1864,12 @@ export class ChatView extends ItemView {
                 this.expansionReadyUnsubscribe = null;
             }
             this.rerenderLastLibraryFooter();
-            new Notice('Запрос прерван — контекст поиска сброшен к состоянию до запроса.', 3000);
-            DebugLogger.chat?.info?.('[HOTFIX-14] library state rolled back after abort', {
+            DebugLogger.chat?.info?.('[HOTFIX-14] previous library session restored', {
                 hadCursor: !!snap.cursor,
                 rolledBackToBook: snap.cursor?.bookName ?? null,
             });
         } catch (e) {
-            console.warn('[HOTFIX-14] rollbackLibraryStateAfterAbort failed (non-fatal)', e);
+            console.warn('[HOTFIX-14] finishLibraryRequest failed (non-fatal)', e);
         }
     }
 
@@ -4369,8 +4354,7 @@ export class ChatView extends ItemView {
                             if (autoFresh) {
                                 // Tooltip + automatic fresh search
                                 new Notice(
-                                    `Похоже, вы захотели выбрать новую тему. ` +
-                                    `Ищу «${subjectWord}» по всей библиотеке...`,
+                                    `Ищу «${subjectWord}» по всей библиотеке…`,
                                     4000
                                 );
                                 // Fall through to Path 3 (fresh search via ContextAssembler)
@@ -4581,11 +4565,35 @@ export class ChatView extends ItemView {
     // ══════════════════════════════════════════════════════════════════════
     private expansionReadyUnsubscribe: (() => void) | null = null;
     private librarySearchOwner: string | null = null;
+    private libraryRequestGeneration = 0;
+    private libraryAbortSnapshot: { generation: number; restoreIfEmpty: boolean; state: {
+        cursor: LibraryCursor | null; session: LibrarySessionState; footer: LibraryFooter | null;
+        sources: any[]; parts: any;
+    } } | null = null;
     private librarySearchScope = new AbortController();
     private lastChatInputAt = 0;
 
     private isLibraryInteractionActive(): boolean {
         return Date.now() - this.lastChatInputAt < 120 || this.libraryUI?.isShelfInteracting() === true;
+    }
+
+    private stopProcessing(): void {
+        const botMsgId = this.activeBotMsgId;
+        this.isProcessing = false;
+        this.cancelLibrarySearch();
+        this.finishLibraryRequest(this.libraryRequestGeneration, true);
+        this.plugin.agentManager?.cancelActiveRequest?.();
+        this.activeRequestController?.abort();
+        this.activeRequestController = null;
+        if (botMsgId && this.messages.some(message => message.id === botMsgId && message.isLoading)) {
+            this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
+        }
+        if (this.topicsGenerating) {
+            this.topicsGenerating = false;
+            new Notice(searchCopy.topicsStopped);
+        }
+        this.setLoadingState(false);
+        new Notice(searchCopy.stopped);
     }
 
     private cancelLibrarySearch(reopen = true): void {
@@ -4614,11 +4622,11 @@ export class ChatView extends ItemView {
         const lr = this.plugin.libraryRetriever;
         if (!lr?.onExpansionReady) return;
 
-        this.expansionReadyUnsubscribe = lr.onExpansionReady((readyCursor, addedCount) => {
+        this.expansionReadyUnsubscribe = lr.onExpansionReady((readyCursor, addedCount, shelfChanged) => {
             // Ignore stale events (cursor replaced by a newer send) —
             // та же защита, что и в chapterMapReady-подписке.
             if (!isSameCursorTarget(readyCursor, cursorSnapshot)) return;
-            this.applyExpansionToCursor(readyCursor, cursorSnapshot, botMsgId, addedCount);
+            this.applyExpansionToCursor(readyCursor, cursorSnapshot, botMsgId, addedCount, shelfChanged);
         });
         // Subscribe before replay so future waves are still observed. A zero
         // count can mean an existing row gained stronger evidence.
@@ -4635,9 +4643,20 @@ export class ChatView extends ItemView {
         cursorSnapshot: LibraryCursor,
         botMsgId: string,
         addedCount: number,
+        shelfChanged = true,
     ): void {
         const msg = this.messages.find(m => m.id === botMsgId);
-        if (!msg || !this.libraryCursor || !isSameCursorTarget(this.libraryCursor, cursorSnapshot)) return;
+        const current = this.libraryCursor;
+        if (!msg || !current || !isSameCursorTarget(current, cursorSnapshot)) return;
+        if (!shelfChanged) {
+            const coverage = readyCursor.searchCoverage;
+            for (const cursor of [current, cursorSnapshot, msg.libraryContext?.cursor, msg.libraryFooter?.cursor,
+                this.lastLibraryFooter?.cursor]) {
+                if (cursor && isSameCursorTarget(cursor, cursorSnapshot)) cursor.searchCoverage = coverage;
+            }
+            this.refreshShelfForMessage(botMsgId, 0, false);
+            return;
+        }
         syncExpandedShelf(cursorSnapshot, readyCursor);
         this.lastLibraryFooter = buildFooterFromCursor(cursorSnapshot);
         if (this.lastLibraryFooter) msg.libraryFooter = this.lastLibraryFooter;
@@ -4654,7 +4673,7 @@ export class ChatView extends ItemView {
      * сообщения (по образцу refreshChapterMapForMessage): НЕ пересоздаёт
      * футер, обновляет только shelf-бейдж и открытый dropdown.
      */
-    private refreshShelfForMessage(msgId: string, addedCount: number): void {
+    private refreshShelfForMessage(msgId: string, addedCount: number, shelfChanged = true): void {
         if (!this.lastLibraryFooter) return;
         if (!this.libraryUI) return;
         const msgDiv = this.messagesContainer.querySelector(`[data-id="${msgId}"]`) as HTMLElement | null;
@@ -4665,7 +4684,7 @@ export class ChatView extends ItemView {
         if (msg) {
             msg.libraryFooter = this.lastLibraryFooter;
         }
-        this.libraryUI.refreshShelfInFooter(footerEl, this.lastLibraryFooter, msgId, addedCount);
+        this.libraryUI.refreshShelfInFooter(footerEl, this.lastLibraryFooter, msgId, addedCount, shelfChanged);
     }
 
     private async processSendResponse(
@@ -4824,17 +4843,24 @@ export class ChatView extends ItemView {
         if (this.topicsGenerating) { new Notice('Дождитесь окончания генерации тем'); return; }
 
         const isRetry = !!retryContent;
-        // [LIB-DEEP-TOGGLE] Адаптация handleForceDeepSearch для авто-режима
-        // (guards уже пройдены — состояние можно менять безопасно):
-        //   · сбрасываем pinned cursor — глубокий поиск стартует «с чистого листа»,
-        //     иначе sticky-курсор мог бы обслужить сообщение без нового gather;
-        //   · Notice о длительности (5–15 с, findRareTerms по файлам переводов).
-        // Отличия от кнопки в footer: запрос берётся из поля ввода (его и так читает
-        // sendMessage), promptForText не нужен; guardBusy/guardDraft не дублируем —
-        // у sendMessage свои guards выше.
-        if (fromDeepToggle) {
+        const requestGeneration = ++this.libraryRequestGeneration;
+        const libStateBeforeRequest = {
+            cursor: this.libraryCursor,
+            session: this.librarySession,
+            footer: this.lastLibraryFooter,
+            sources: this.lastRoutedSources,
+            parts: this.libraryContextParts,
+        };
+        const forceBodySearch = this._forceBodySearchThisSend === true;
+        this.libraryAbortSnapshot = !overrideSysMsg
+            ? { generation: requestGeneration, state: libStateBeforeRequest, restoreIfEmpty: forceBodySearch }
+            : null;
+        if (forceBodySearch) {
             this.libraryCursor = null;
-            new Notice('Глубокий поиск по содержимому PDF… это может занять 5–15 секунд');
+            this.librarySession = resetSession();
+            this.lastLibraryFooter = null;
+            this.lastRoutedSources = [];
+            this.libraryContextParts = null;
         }
         this.quizTriggered = false;
         this.setLoadingState(true);
@@ -4868,13 +4894,6 @@ export class ChatView extends ItemView {
         // Откат — только для запросов с СОБСТВЕННОЙ поисковой фазой (без
         // overrideSysMsg: навигация по полке/«Вся глава»/сравнение меняют
         // курсор намеренно — их откатывать нельзя).
-        const libStateBeforeRequest = {
-            cursor: this.libraryCursor,
-            session: this.librarySession,
-            footer: this.lastLibraryFooter,
-            sources: this.lastRoutedSources,
-            parts: this.libraryContextParts,
-        };
         // Track the exact history entry so a late failure leaves newer turns intact.
         let pushedUserMessage: AIChatMessage | undefined;
         const sendScope = this.librarySearchScope.signal;
@@ -4926,7 +4945,7 @@ export class ChatView extends ItemView {
         // [v1.2.2] Two-phase loading text: "Ищу информацию..." during library/RAG
         // search phase, "Генерирую ответ..." during LLM generation phase.
         // Lets user distinguish retrieval from generation.
-        this.addUIMessage('assistant', 'Ищу информацию...', undefined, true, botMsgId);
+        this.addUIMessage('assistant', forceBodySearch ? searchCopy.deepStarted : 'Ищу информацию…', undefined, true, botMsgId);
         // [BUG-27 FIX] Track the active bot message ID to guard against
         // stale-result corruption after Stop+new-send sequence.
         this.activeBotMsgId = botMsgId;
@@ -5106,12 +5125,13 @@ export class ChatView extends ItemView {
                 // here (still true at this point) and pass as parameter.
                 await this.processSendResponse(responseContent, botMsgId, overrideSysMsg, this.quizTriggered);
             } else {
-                this.updateUIMessage(botMsgId, '_Stopped by user._', false);
+                this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
             }
 
         } catch (error: any) {
             const msg = error?.message || String(error);
             const isCancelled = /cancelled|aborted/i.test(msg);
+            if (!sendScope.aborted) this.finishLibraryRequest(requestGeneration, true);
             // [1.3a REGRESSION FIX] Guard botMsgId (он может быть null, если
             // exception произошёл ДО создания assistant message — например, в
             // prepareSendInput). Также оборачиваем updateUIMessage/apiHistory.pop
@@ -5121,15 +5141,6 @@ export class ChatView extends ItemView {
                 if (botMsgId) {
                     if (isCancelled) {
                         this.updateUIMessage(botMsgId, '_Остановлено пользователем._', false);
-                        // [HOTFIX-14 / ABORT-CONTEXT-ROLLBACK] Прерванный запрос
-                        // не должен «протекать» в следующий: откатываем
-                        // библиотечное состояние к снимку ДО поисковой фазы.
-                        // Прерывается только генерация ответа — сам поиск уже
-                        // отработал, но его результат принадлежит ОТМЕНЁННОМУ
-                        // обмену (apiHistory уже pop'нут выше по catch-ветке).
-                        if (!sendScope.aborted && this.activeBotMsgId === botMsgId && !overrideSysMsg) {
-                            this.rollbackLibraryStateAfterAbort(libStateBeforeRequest);
-                        }
                     } else {
                         // [v1.2 / Phase 12.2 / A5] Inline error + retry button.
                         // Show error message + a "🔄 Повторить" button that
@@ -5172,6 +5183,7 @@ export class ChatView extends ItemView {
                 if (failedIndex !== -1) this.apiHistory.splice(failedIndex, 1);
             }
         } finally {
+            if (!sendScope.aborted) this.finishLibraryRequest(requestGeneration, false);
             // A stopped send can finish after another send or a chat reset.
             if (!sendScope.aborted && (botMsgId == null || this.activeBotMsgId === botMsgId)) {
                 this.setLoadingState(false);
@@ -5389,23 +5401,8 @@ export class ChatView extends ItemView {
             return { role: 'system', content: '' };
         }
 
-        // [P0-FIX-20] Notice при переходе на body search или Obsidian search.
-        // Раньше Notice показывался только для {{library}} placeholder path
-        // (в resolveVariablesLocally). Основной путь (ContextAssembler) его
-        // НЕ показывал — пользователь не знал, что сработал body fallback.
-        if (assembled.searchPath === 'body') {
-            new Notice(
-                'Похоже, вы искали редкий термин, которого нет в оглавлениях. ' +
-                'Поиск по содержимому завершён.',
-                4000
-            );
-        } else if (assembled.searchPath === 'obsidian') {
-            new Notice(
-                'Термин не найден ни в оглавлениях, ни в переводах PDF. ' +
-                'Поиск по заметкам vault завершён.',
-                4000
-            );
-        }
+        const searchNotice = formatSearchNotice(assembled.searchPath, assembled.searchIncomplete);
+        if (searchNotice) new Notice(searchNotice, 6000);
 
         // [FIX CV-1] Заменяем 3 ручных обновления (lastRoutedSources, lastLibraryFooter,
         // libraryCursor) на единый вызов updateSessionFromAssembled. Это закрывает
@@ -5420,8 +5417,8 @@ export class ChatView extends ItemView {
         if ((assembled as any).additionalNotFound || (this.libraryCursor as any)?.additionalNotFound) {
             const addTerms = this.libraryCursor?.additionalConcepts
                 ?.flatMap(c => c.terms).slice(0, 3).join(', ') ?? '';
-            new Notice(
-                `Тема "${addTerms}" не найдена в этой главе. ` +
+            if (addTerms) new Notice(
+                `В проверенном тексте главы совпадений по теме «${addTerms}» пока нет. ` +
                 `Попробуйте выбрать другую книгу на полке (📚) или загрузить «Вся глава» (📖).`,
                 6000
             );
@@ -5620,8 +5617,8 @@ export class ChatView extends ItemView {
         this._deepSearchArmed = !this._deepSearchArmed;
         this.updateInputActionBtn();
         new Notice(this._deepSearchArmed
-            ? 'Глубокий поиск ВКЛ: каждое сообщение будет искать по полному тексту PDF (5–15 с). Повторный клик — выключить'
-            : 'Глубокий поиск выкл');
+            ? searchCopy.deepEnabled
+            : searchCopy.deepDisabled);
     }
 
     /**
@@ -5646,8 +5643,8 @@ export class ChatView extends ItemView {
         btn.toggleClass('is-active', armed);
         btn.setAttribute('aria-label', libMode
             ? (armed
-                ? 'Глубокий поиск: ВКЛ (каждое сообщение — поиск по полному тексту PDF, 5–15 с). Клик — выключить'
-                : 'Глубокий поиск: выкл. Клик — включить авто-Force Deep Search для отправляемых сообщений')
+                ? searchCopy.deepDisableAction
+                : searchCopy.deepEnableAction)
             : 'Прикрепить изображение');
     }
 
@@ -6096,6 +6093,7 @@ export class ChatView extends ItemView {
     private removeMessagesFrom(index: number): void {
         if (this.messages.some((message, i) => i >= index && message.id === this.librarySearchOwner)) {
             this.cancelLibrarySearch();
+            this.libraryAbortSnapshot = null;
         }
         for (let i = this.messages.length - 1; i >= index; i--) {
             const node = this.messagesContainer.querySelector(`[data-id="${this.messages[i].id}"]`);
@@ -6310,6 +6308,7 @@ export class ChatView extends ItemView {
 
         if (this.librarySearchScope.signal.aborted || this.isProcessing || this.topicsGenerating) return;
         this.cancelLibrarySearch();
+        this.libraryAbortSnapshot = null;
         // [P0-FIX-5] Полный сброс library state.
         // resetSession() сбрасывает cursor + footer + sources, но НЕ трогает
         // поля, живущие вне librarySession (libraryContextParts,
@@ -6501,13 +6500,6 @@ export class ChatView extends ItemView {
             });
             if (!rawQuestion) return;  // user cancelled
         }
-
-        // Теперь безопасно сбросить pinned cursor — мы начинаем свежий поиск.
-        this.libraryCursor = null;
-
-        // [Stage 6A / spec step 3] Notice to user — глубокий поиск может
-        // занять 5-15 секунд (findRareTerms по ~200 translation files).
-        new Notice('Похоже, вы ищете редкий термин. Начинаю глубокий поиск, пожалуйста, немного подождите');
 
         // Кладём rawQuestion в inputTextArea — sendMessage reads from there.
         this.inputTextArea.value = rawQuestion;

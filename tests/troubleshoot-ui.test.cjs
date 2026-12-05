@@ -15,9 +15,9 @@ class Element {
   addEventListener(name, cb) { this.listeners[name] = cb; }
   setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
   querySelector(selector) {
-    const cls = selector.startsWith('.') ? selector.slice(1) : '';
+    const classes = selector.startsWith('.') ? selector.slice(1).split('.') : [];
     for (const child of this.children) {
-      if (cls && child.cls.split(/\s+/).includes(cls)) return child;
+      if (classes.length && classes.every(cls => child.cls.split(/\s+/).includes(cls))) return child;
       const found = child.querySelector(selector); if (found) return found;
     }
     return null;
@@ -35,6 +35,8 @@ class Element {
     return { top, bottom: top + 20 };
   }
   empty() { this.children = []; }
+  get textContent() { return this.text; }
+  set textContent(value) { this.text = value; }
   setText(value) { this.text = value; }
   remove() { this.isConnected = false; }
   contains() { return false; }
@@ -43,6 +45,7 @@ class Element {
 const Notice = class { constructor() {} };
 const UI = methodClass('library/LibraryUIController.ts', 'LibraryUIController', [
   'toggleBooksDropdown', 'closeShelfDropdown', 'refreshShelfInFooter', 'isShelfInteracting',
+  'shelfCoverageLabel', 'updateShelfCoverageStatus',
 ], { Notice, shelfDisplayText, HTMLElement: Element });
 
 function setupDropdown() {
@@ -184,6 +187,32 @@ test('closing the dropdown disposes pending filter and refresh timers and outsid
   } finally { f.restore(); }
 });
 
+test('a progress-only event updates visible coverage without repainting shelf rows', () => {
+  const f = setupDropdown();
+  try {
+    const button = f.root.createDiv({ cls: 'ai-lib-pill-btn is-standalone' });
+    const label = button.createSpan({ cls: 'pill-label', text: 'Полка' });
+    const coverage = f.live.cursor.searchCoverage = {
+      status: 'running', filesFinished: 6, filesTotal: 45, bodyUnavailable: 0,
+    };
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0, false);
+    const status = f.dropdown.querySelector('.ai-lib-shelf-coverage');
+    assert.match(status.text, /6\/45/);
+    assert.match(label.text, /6\/45/);
+    coverage.status = 'partial';
+    coverage.filesFinished = 45;
+    coverage.bodyUnavailable = 6;
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0, false);
+    assert.match(status.text, /45\/45.*не удалось проверить 6/);
+    assert.match(label.text, /неполный/);
+    f.advance(500);
+    assert.equal(f.rendered(), 1);
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0);
+    f.advance(80);
+    assert.equal(f.rendered(), 2);
+  } finally { f.restore(); }
+});
+
 test('direct open uses the outline as source and observes async rejection', async () => {
   let args, notices = [];
   class TestNotice { constructor(message) { notices.push(message); } }
@@ -200,7 +229,7 @@ test('direct open uses the outline as source and observes async rejection', asyn
 });
 
 test('candidate-only shelf shows an honest source label and opens the shelf', () => {
-  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderLibraryFooter']);
+  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['renderLibraryFooter', 'shelfCoverageLabel']);
   const ui = new C(), root = new Element(), footer = { cursor: { shelfOnly: true }, shelfSize: 5 };
   let opened = false; ui.toggleBooksDropdown = () => { opened = true; };
   ui.makeLabeledButton = () => new Element(); ui.view = {};

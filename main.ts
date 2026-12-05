@@ -1,3 +1,4 @@
+import { formatSearchNotice } from './library/SearchCopy';
 import {
     App,
     Editor,
@@ -321,15 +322,8 @@ export default class NoteAIAssistantPlugin extends Plugin {
                 // с начала, cursor return value был dead data).
                 cursor: opts.cursor,
             });
-            if (bundle?.searchIncomplete) {
-                new Notice(bundle.searchIncomplete.reason === 'provider-timeout'
-                    ? 'Поиск по оглавлениям не ответил вовремя; результаты из других источников могут быть неполными.'
-                    : bundle.searchIncomplete.reason === 'provider-error'
-                    ? 'Поиск по оглавлениям завершился с ошибкой; найденные источники могут быть неполными.'
-                    : bundle.searchIncomplete.reason === 'parent-incomplete'
-                    ? 'Часть глав, найденных через родительские понятия, не удалось полностью проверить; результаты могут быть неполными.'
-                    : 'Поиск по переводам охватил не все доступные файлы. Повторите поиск после завершения индексации.', 6000);
-            }
+            const searchNotice = formatSearchNotice(bundle?.searchPath, bundle?.searchIncomplete);
+            if (searchNotice && !opts.signal?.aborted) new Notice(searchNotice, 6000);
             if (bundle && (bundle.source !== 'none' || (bundle.cursor?.shelfOnly && bundle.cursor.shelf.length > 0))) {
                 // [TAIL-MAIN-2 FIX] Используем libraryContextMaxChars из settings,
                 // не хардкод 200000.

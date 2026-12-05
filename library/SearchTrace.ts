@@ -97,6 +97,8 @@ export interface TraceFunnel {
      * (писалось с HOTFIX-13, тип не был объявлен — единственный LR-typegap,
      * найденный полным tsc-прогоном Э3). */
     parentsRoundScanned?: number;
+    specificParentCandidates?: number;
+    specificParentConfirmed?: number;
     /** [Э3.1 / type-check debt] Раунд родителей: кандидатов найдено. */
     parentsRoundCandidates?: number;
     /** [Э3.1 / type-check debt] Раунд родителей: кандидатов после фильтра сочетаний. */

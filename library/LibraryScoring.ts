@@ -1805,7 +1805,26 @@ export function shelfEntryKey(entry: { outlinePath: string; heading: string; hea
  * клонируются (перенос mapRescuePages мутирует выжившего — тот же паттерн,
  * что у mergeExtendedCandidates).
  */
-export function dedupCandidatesByShelfKey<T extends { filePath: string; heading: string; headingRaw?: string; score: number }>(
+type DedupEvidence = {
+    retrievalQuality?: { status?: string };
+    originalBodyEvidence?: { status?: string; current?: () => boolean };
+    resolvedPageProof?: { current?: () => boolean };
+    chapterEvidence?: unknown;
+    queryEvidence?: unknown;
+    mapRescuePages?: unknown[];
+};
+
+function dedupEvidenceRank(candidate: DedupEvidence): number {
+    if (candidate.originalBodyEvidence?.status === 'confirmed' && candidate.originalBodyEvidence.current?.() === true) return 5;
+    if (candidate.resolvedPageProof?.current?.() === true
+        || (candidate.chapterEvidence as { verified?: boolean } | undefined)?.verified === true) return 4;
+    if (candidate.retrievalQuality?.status === 'direct') return 3;
+    if (candidate.retrievalQuality?.status === 'partial') return 2;
+    if (candidate.retrievalQuality?.status === 'incidental') return 1;
+    return 0;
+}
+
+export function dedupCandidatesByShelfKey<T extends { filePath: string; heading: string; headingRaw?: string; score: number } & DedupEvidence>(
     candidates: readonly T[],
 ): T[] {
     if (!candidates || candidates.length <= 1) return [...(candidates as T[])];
@@ -1822,13 +1841,19 @@ export function dedupCandidatesByShelfKey<T extends { filePath: string; heading:
         const survivor = out[idx];
         const cScore = Number.isFinite(c.score) ? c.score : -Infinity;
         const sScore = Number.isFinite(survivor.score) ? survivor.score : -Infinity;
-        const loser = cScore > sScore ? survivor : c;
-        const winner = cScore > sScore ? c : survivor;
+        // Deduplication must not erase a stronger source proof simply because
+        // another producer emitted a larger generic score.
+        const cEvidence = dedupEvidenceRank(c);
+        const sEvidence = dedupEvidenceRank(survivor);
+        const cWins = cEvidence !== sEvidence ? cEvidence > sEvidence : cScore > sScore;
+        const loser = cWins ? survivor : c;
+        const winner = cWins ? c : survivor;
         out[idx] = winner;
-        // Перенос page-hints дубликата, если у выжившего их нет.
-        if (!(winner as any).mapRescuePages && Array.isArray((loser as any).mapRescuePages)) {
-            (winner as any).mapRescuePages = [...(loser as any).mapRescuePages];
-        }
+        // Page hints are advisory and can be merged for this identical shelf
+        // key. Proof objects stay with their originating candidate: their
+        // freshness and page identity may differ even when headings collide.
+        if (!winner.mapRescuePages?.length && loser.mapRescuePages?.length)
+            Object.assign(winner, { mapRescuePages: [...loser.mapRescuePages] });
     }
     return out;
 }

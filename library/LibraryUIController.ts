@@ -1,3 +1,4 @@
+import { searchCopy } from './SearchCopy';
 import { shelfPreview } from './ShelfPreview';
 import { shelfDisplayText } from './ShelfDisplay';
 import { prepareShelfNavigation } from './ShelfNavigation';
@@ -148,9 +149,9 @@ export class LibraryUIController {
             const button = group.createEl('button', { cls: 'ai-lib-pill-btn is-standalone',
                 attr: { title: `Кандидаты для проверки: ${footer.shelfSize}. Соответствие запросу может быть неполным.` } });
             button.createSpan({ cls: 'pill-emoji', text: '📚' });
-            button.createSpan({ cls: 'pill-label', text: 'Полка' });
+            button.createSpan({ cls: 'pill-label', text: this.shelfCoverageLabel(footer) });
             button.onclick = (e: MouseEvent) => { e.stopPropagation(); this.toggleBooksDropdown(footerEl, footer, msgId); };
-            this.makeLabeledButton(group, 'search', '', 'Полный глубокий поиск по переводам PDF; может занять продолжительное время.',
+            this.makeLabeledButton(group, 'search', '', searchCopy.deepAction,
                 () => this.view.handleForceDeepSearch(msgId));
             return;
         }
@@ -185,20 +186,20 @@ export class LibraryUIController {
         // Path badge — soft-bg badge, not string suffix
         const searchPath = footer.cursor?.searchPath;
         if (searchPath === 'body') {
-            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-body', text: 'Body',
-                attr: { title: 'Результат найден через поиск по содержимому PDF. Попробуйте «Глубокий поиск» для уточнения.' },
+            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-body', text: 'Текст PDF',
+                attr: { title: searchCopy.fromTranslations },
             });
         } else if (searchPath === 'obsidian') {
-            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-vault', text: 'Vault',
-                attr: { title: 'Результат найден через поиск по заметкам vault. Добавьте переводы PDF для лучших результатов.' },
+            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-vault', text: 'Заметки',
+                attr: { title: searchCopy.fromNotes },
             });
         } else if (searchPath === 'domain') {
-            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-domain', text: 'Domain',
-                attr: { title: 'Результат найден через domain-scoped body search.' },
+            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-domain', text: 'Книги по теме',
+                attr: { title: 'Совпадение в тексте книги по теме запроса.' },
             });
         } else if (searchPath === 'chapter-explosion') {
-            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-explosion', text: '💥',
-                attr: { title: 'Глава найдена через chapter explosion (parents-based).' },
+            sourceLine.createSpan({ cls: 'ai-lib-source-badge is-explosion', text: 'Связанные главы',
+                attr: { title: 'Глава найдена при поиске по связанным темам.' },
             });
         }
 
@@ -315,7 +316,7 @@ export class LibraryUIController {
         sourceGroup.createSpan({ cls: 'ai-lib-group-label', text: 'Источник' });
 
         // Shelf — standalone labeled pill with emoji 📚
-        if (footer.shelf && footer.shelf.length > 0) {
+        if (footer.shelf?.length || footer.cursor?.searchCoverage) {
             // [Stage 4.5 / Q7+Q18+Q19] Shelf button tooltip:
             //   - Заголовок «По этой теме найдено —» (Q7, вариант Г — просто показываем)
             //   - Расширенный tooltip про страницу перед началом главы (Q18 вариант A, Q19 формулировка)
@@ -327,7 +328,7 @@ export class LibraryUIController {
                 },
             });
             shelfBtn.createSpan({ cls: 'pill-emoji', text: '📚' });
-            shelfBtn.createSpan({ cls: 'pill-label', text: 'Полка' });
+            shelfBtn.createSpan({ cls: 'pill-label', text: this.shelfCoverageLabel(footer) });
 
             shelfBtn.onclick = (e: MouseEvent) => {
                 e.stopPropagation();
@@ -439,7 +440,7 @@ export class LibraryUIController {
         // [v1.2 / Phase 13.1 / D14] Removed label text — icon only.
         // Pill was too wide with text. Tooltip provides description.
         this.makeLabeledButton(sourceGroup, 'search', '',
-            'Глубокий поиск по содержимому PDF (минует оглавления, ищет по полным переводам). Используйте, если обычный поиск дал нерелевантные результаты. Может занять 5-15 секунд.',
+            searchCopy.deepAction,
             () => this.view.handleForceDeepSearch(msgId));
 
         // ── Gallery Backdoor ──────────────────────────────────────────────
@@ -1155,7 +1156,7 @@ export class LibraryUIController {
         footerEl: HTMLElement;
         dropdownEl: HTMLElement;
         renderList: () => void;
-        queueRefresh: (footer: LibraryFooter) => void;
+        queueRefresh: (footer: LibraryFooter, shelfChanged: boolean) => void;
         isInteracting: () => boolean;
         close: () => void;
     } | null = null;
@@ -1174,13 +1175,39 @@ export class LibraryUIController {
         return !!active?.dropdownEl.isConnected && active.isInteracting();
     }
 
+    private shelfCoverageLabel(footer: LibraryFooter): string {
+        const coverage = footer.cursor?.searchCoverage;
+        if (!coverage) return 'Полка';
+        if (coverage.status === 'running') return coverage.filesTotal
+            ? `Полка · ${coverage.filesFinished}/${coverage.filesTotal}`
+            : 'Полка · поиск идёт';
+        if (coverage.status === 'partial') return 'Полка · неполный обход';
+        if (coverage.status === 'cancelled') return 'Полка · обход остановлен';
+        return 'Полка';
+    }
+
+    private updateShelfCoverageStatus(element: HTMLElement, coverage: LibraryCursor['searchCoverage']): void {
+        element.hidden = !coverage;
+        if (!coverage) return;
+        const { status, filesFinished, filesTotal, bodyUnavailable, parentRemaining } = coverage;
+        const phase = status === 'complete' ? 'Обход завершён'
+            : status === 'partial' ? 'Обход завершён частично'
+            : status === 'cancelled' ? 'Обход остановлен' : 'Идёт обход переводов';
+        const files = filesTotal ? ` · обработано ${filesFinished}/${filesTotal}`
+            : status === 'running' ? ' · подготовка списка' : ' · нет файлов переводов';
+        const unavailable = bodyUnavailable ? ` · не удалось проверить ${bodyUnavailable}` : '';
+        const parents = parentRemaining ? ` · глав по связанным темам осталось ${parentRemaining}` : '';
+        const text = phase + files + unavailable + parents;
+        if (element.textContent !== text) element.textContent = text;
+    }
+
     /** Queue a repaint of the open shelf and update the footer badge immediately. */
-    refreshShelfInFooter(footerEl: HTMLElement, footer: LibraryFooter, msgId: string, addedCount: number): void {
+    refreshShelfInFooter(footerEl: HTMLElement, footer: LibraryFooter, msgId: string, addedCount: number, shelfChanged = true): void {
         try {
             const active = this.activeShelfDropdown;
             if (active && !active.dropdownEl.isConnected) active.close();
             if (active?.footerEl === footerEl && active.dropdownEl.isConnected) {
-                active.queueRefresh(footer);
+                active.queueRefresh(footer, shelfChanged);
             }
             // (2) Бейдж «+N» на кнопке полки (единственный .is-standalone в футере).
             const shelfBtn = footerEl.querySelector('.ai-lib-pill-btn.is-standalone');
@@ -1200,6 +1227,11 @@ export class LibraryUIController {
             }
             // (3) Обновить tooltip кнопки (размер полки изменился).
             if (shelfBtn instanceof HTMLElement && footer.shelf) {
+                const label = shelfBtn.querySelector('.pill-label');
+                if (label) {
+                    const text = this.shelfCoverageLabel(footer);
+                    if (label.textContent !== text) label.textContent = text;
+                }
                 const coverage = footer.cursor?.searchCoverage;
                 const coverageNote = coverage
                     ? `Обход переводов: ${coverage.filesFinished}/${coverage.filesTotal}`
@@ -1284,7 +1316,7 @@ export class LibraryUIController {
             return;
         }
         const shelf = footer.shelf || [];
-        if (shelf.length === 0) return;
+        if (shelf.length === 0 && !footer.cursor?.searchCoverage) return;
 
         this.closeShelfDropdown();
         const dropdown = footerEl.createDiv({ cls: 'ai-lib-shelf-dropdown' });
@@ -1320,6 +1352,12 @@ export class LibraryUIController {
                 'aria-label': 'Фильтр по shelf entries',
             },
         });
+
+        const coverageStatus = dropdown.createDiv({
+            cls: 'ai-lib-shelf-coverage ai-lib-shelf-dropdown-title',
+            attr: { role: 'status', 'aria-atomic': 'true' },
+        });
+        this.updateShelfCoverageStatus(coverageStatus, getFooter().cursor?.searchCoverage);
 
         // Контейнер для list entries — будет re-render'иться при поиске.
         const listContainer = dropdown.createDiv({ cls: 'ai-lib-shelf-list-container' });
@@ -1737,10 +1775,13 @@ export class LibraryUIController {
         renderList();
         this.activeShelfDropdown = {
             footerEl, dropdownEl: dropdown, renderList,
-            queueRefresh: next => {
+            queueRefresh: (next, shelfChanged) => {
                 latestFooter = next;
-                pendingRefresh = true;
-                scheduleRefresh();
+                this.updateShelfCoverageStatus(coverageStatus, next.cursor?.searchCoverage);
+                if (shelfChanged) {
+                    pendingRefresh = true;
+                    scheduleRefresh();
+                }
             },
             isInteracting, close,
         };
@@ -1892,7 +1933,9 @@ export class LibraryUIController {
         } else {
             headingEl.setText(displayHeading);
         }
-        if (!entry.isWeakAlternative && !entry.needsSourceCheck && entry.retrievalQuality?.status === 'partial') {
+        if (entry.retrievalQuality?.reason === 'related-heading') {
+            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Близкая тема' });
+        } else if (!entry.isWeakAlternative && !entry.needsSourceCheck && entry.retrievalQuality?.status === 'partial') {
             headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Частичное совпадение' });
         }
         if (hasNoTranslation) {

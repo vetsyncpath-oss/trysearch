@@ -92,6 +92,8 @@ export interface DomainDef {
 
 export interface AliasEntry {
     aliases: string[];
+    /** Broader terms used for discovery. These do not establish equivalence. */
+    retrievalAliases?: string[];
     /** Optional explicit acronym list; [] disables uppercase inference for this entry. */
     abbreviations?: string[];
     class?: ConceptClass;
@@ -148,6 +150,7 @@ export interface AliasState {
         abbreviations?: string[];
         class?: ConceptClass;
         synonyms?: string[];
+        retrievalAliases?: string[];
         /** [DOMAIN v3] Domain key(s) — string or string[] for multi-domain. */
         domain?: string | string[];
         /** [DOMAIN v3] Optional parent terms override. */
@@ -297,28 +300,39 @@ export const FALLBACK_MEDICAL_TRANSLATIONS_V2: Record<string, AliasEntry> = {
     'остеосаркома': { aliases: ['osteosarcoma'], class: 'nosology' },
     'саркома': { aliases: ['sarcoma'], class: 'nosology' },
     'карцинома': { aliases: ['carcinoma'], class: 'nosology' },
-    // [W4 / OVERHAUL v3 — ГИПЕРНИМНЫЕ АЛИАСЫ] Кейс «солидная карцинома
-    // молочной железы собаки»: канон «аденокарцинома молочных желез» поглотил
-    // head-слово «карциному» (synonym-merge R4), но алиасы не покрывали
-    // гипернимы «опухоли/образования» — Phase1 не видела заголовки «Tumors of
-    // the Mammary Gland». Синонимы-гипернимы (RU) + EN-алиасы tumor-семьи
-    // закрывают разрыв канон↔заголовок. Дублируется патчем пользовательского
-    // medical-translations.json (tools/patch_medical_translations.py).
     'аденокарцинома молочных желез': {
-        aliases: [
-            'mammary adenocarcinoma', 'mammary gland adenocarcinoma',
-            'mammary tumor', 'mammary tumors', 'mammary gland tumor',
-            'mammary gland tumors', 'mammary neoplasm', 'mammary neoplasms',
-            'mammary carcinoma', 'breast tumor', 'breast cancer',
-        ],
+        aliases: ['mammary adenocarcinoma', 'mammary gland adenocarcinoma', 'mammary carcinoma'],
         class: 'nosology',
-        synonyms: [
-            'карцинома молочной железы', 'опухоль молочной железы',
-            'опухоли молочной железы', 'образования молочной железы',
-            'новообразования молочной железы', 'рак молочной железы',
-            'маммарные опухоли',
+        synonyms: ['карцинома молочной железы', 'рак молочной железы'],
+        retrievalAliases: [
+            'mammary tumor', 'mammary tumors', 'mammary gland tumor', 'mammary gland tumors',
+            'mammary neoplasm', 'mammary neoplasms', 'breast tumor', 'breast cancer',
+            'опухоль молочной железы', 'опухоли молочной железы', 'образования молочной железы',
+            'новообразования молочной железы', 'маммарные опухоли', 'злокачественное образование молочной железы',
         ],
         parents: ['опухоль', 'молочная железа'],
+    },
+    'аденома гепатоидной железы': {
+        aliases: ['hepatoid gland adenoma', 'perianal adenoma', 'perianal gland adenoma', 'circumanal adenoma'],
+        class: 'nosology',
+        synonyms: ['перианальная аденома гепатоидной железы'],
+        domain: ['oncology', 'dermatology'],
+        parents: ['опухоль', 'гепатоидная железа', 'аденома'],
+    },
+    'карцинома гепатоидной железы': {
+        aliases: ['hepatoid gland carcinoma', 'perianal gland carcinoma', 'circumanal gland carcinoma'],
+        class: 'nosology',
+        synonyms: ['карцинома параанальной железы', 'гепатоидная карцинома'],
+        retrievalAliases: ['опухоль гепатоидной железы'],
+        domain: ['oncology', 'dermatology'],
+        parents: ['опухоль', 'карцинома', 'гепатоидная железа'],
+    },
+    'гепатоидная железа': {
+        aliases: ['hepatoid gland', 'perianal gland', 'circumanal gland'],
+        class: 'anatomy',
+        synonyms: ['перианальная железа', 'циркуманальная железа'],
+        domain: 'dermatology',
+        parents: ['кожа'],
     },
     'опухоль': {
         aliases: ['tumor', 'tumour', 'neoplasm', 'neoplasia'],
@@ -1957,6 +1971,24 @@ const DICTIONARY_CATEGORY_CLASS: Record<string, ConceptClass> = {
 
 const VALID_CONCEPT_CLASSES: ReadonlySet<string> = new Set(Object.keys(CLASS_WEIGHTS));
 
+/** Split both old and new glossary entries without rewriting the user's file. */
+function dictionaryAliasRoles(
+    term: string, aliases: readonly string[], synonyms: readonly string[] = [],
+    retrievalAliases: readonly string[] = [],
+): { aliases: string[]; synonyms: string[]; retrievalAliases?: string[] } {
+    const key = (value: string) => value.toLowerCase().trim().replace(/\s+/gu, ' ');
+    // Legacy glossary rows put these broad terms in synonyms or aliases.
+    // Keep the curated discovery terms when a user glossary overrides synonyms.
+    const curated = FALLBACK_MEDICAL_TRANSLATIONS_V2[term]?.retrievalAliases ?? [];
+    const discovery = new Set([...curated, ...retrievalAliases].map(key).filter(Boolean));
+    const exact = term === 'аденома гепатоидной железы' ? [...aliases, 'perianal gland adenoma'] : aliases;
+    return {
+        aliases: [...new Set(exact.filter(alias => !discovery.has(key(alias))))],
+        synonyms: synonyms.filter(alias => !discovery.has(key(alias))),
+        retrievalAliases: discovery.size ? [...discovery] : undefined,
+    };
+}
+
 /**
  * [HOTFIX 8.2 / DICT-FIRST-1] Разрешить класс словарной записи:
  *   1. явное поле `class` (валидное значение ConceptClass — регистронезависимо);
@@ -2048,27 +2080,37 @@ export async function loadTranslationsFile(
                     const cleanAliases = rawValue
                         .map((a: any) => String(a).toLowerCase().trim())
                         .filter((a: string) => a.length > 0);
+                    const role = dictionaryAliasRoles(lower, cleanAliases);
                     if (cleanAliases.length > 0) {
-                        state.aliasCache.set(lower, cleanAliases);
-                        if (!state.aliasMetadata!.has(lower)) {
+                        state.aliasCache.set(lower, role.aliases);
+                        const old = state.aliasMetadata!.get(lower);
+                        if (old && role.retrievalAliases) {
+                            state.aliasMetadata!.set(lower, { ...old, retrievalAliases: role.retrievalAliases });
+                        } else if (!old) {
                             // [HOTFIX 8.2 / DICT-FIRST-1] V1-запись без класса:
                             // подсказка категории вместо 'generic'.
                             state.aliasMetadata!.set(lower, {
                                 class: resolveDictionaryClass(undefined, category),
-                                abbreviations: abbreviationAliases([term, ...rawValue]),
+                                abbreviations: abbreviationAliases([term, ...rawValue.filter(alias => role.aliases.includes(String(alias).toLowerCase().trim()))]),
+                                retrievalAliases: role.retrievalAliases,
                             });
                         }
                     }
                     continue;
                 }
 
-                // V2/v3: rawValue — объект { aliases?, class?, synonyms?, domain?, parents? }
+                // V2/v3: structured dictionary entry.
                 if (typeof rawValue === 'object' && rawValue !== null) {
-                    const aliases = Array.isArray(rawValue.aliases)
-                        ? rawValue.aliases
-                            .map((a: any) => String(a).toLowerCase().trim())
-                            .filter((a: string) => a.length > 0)
-                        : [];
+                    const strings = (value: unknown): string[] => Array.isArray(value)
+                        ? value.filter((a): a is string => typeof a === 'string' && !!a.trim()) : [];
+                    const rawAliases = strings(rawValue.aliases);
+                    const { aliases, synonyms, retrievalAliases } = dictionaryAliasRoles(lower,
+                        rawAliases.map(a => a.toLowerCase().trim()), strings(rawValue.synonyms), strings(rawValue.retrievalAliases));
+                    for (const alias of retrievalAliases ?? []) {
+                        // The fallback entry may have registered an alias before
+                        // the user classified it as discovery-only.
+                        if (state.synonymForwardMap!.get(alias) === lower) state.synonymForwardMap!.delete(alias);
+                    }
 
                     // [HOTFIX 8.2 / DICT-FIRST-2] Записи БЕЗ aliases больше НЕ
                     // выбрасываются целиком. Раньше `if (aliases.length === 0)
@@ -2077,12 +2119,11 @@ export async function loadTranslationsFile(
                     // термин ВООБЩЕ, классификация падала в морфологию/Tier 6.
                     // Теперь термин регистрируется со своим class и synonyms;
                     // aliases=[] — валидное «EN-переводов нет».
-                    if (aliases.length > 0) {
+                    if (rawAliases.length > 0 || aliases.length > 0) {
                         state.aliasCache.set(lower, aliases);
-                    } else if (!state.aliasCache.has(lower)) {
-                        // Присутствие в словаре без EN-aliases: Stage 3 dictSet-
-                        // фильтр и словарные проверки видят термин.
-                        state.aliasCache.set(lower, []);
+                    } else {
+                        const previous = state.aliasCache.get(lower) ?? [];
+                        state.aliasCache.set(lower, dictionaryAliasRoles(lower, previous, [], retrievalAliases).aliases);
                     }
 
                     // [DOMAIN v3] domain can be string or string[] (multi-domain).
@@ -2100,14 +2141,15 @@ export async function loadTranslationsFile(
                         class: resolveDictionaryClass(rawValue.class, category),
                         abbreviations: Array.isArray(rawValue.abbreviations)
                             ? rawValue.abbreviations.filter((a: unknown): a is string => typeof a === 'string').map((a: string) => a.toLowerCase().trim()).filter(Boolean)
-                            : abbreviationAliases([term, ...(Array.isArray(rawValue.aliases) ? rawValue.aliases : []), ...(Array.isArray(rawValue.synonyms) ? rawValue.synonyms : [])]),
-                        synonyms: Array.isArray(rawValue.synonyms) ? rawValue.synonyms : undefined,
+                            : abbreviationAliases([term, ...rawAliases.filter(alias => aliases.includes(alias.toLowerCase().trim())), ...synonyms]),
+                        synonyms: Array.isArray(rawValue.synonyms) ? synonyms : undefined,
+                        retrievalAliases,
                         domain,
                         parents: Array.isArray(rawValue.parents) ? rawValue.parents : undefined,
                     });
 
                     // Построить synonym forward map
-                    for (const syn of rawValue.synonyms ?? []) {
+                    for (const syn of synonyms) {
                         state.synonymForwardMap!.set(
                             String(syn).toLowerCase().trim(),
                             lower
@@ -2141,6 +2183,7 @@ export async function loadTranslationsFile(
                 class: entry.class ?? 'generic',
                 abbreviations: abbreviationAliases([term, ...entry.aliases, ...(entry.synonyms ?? [])]),
                 synonyms: entry.synonyms,
+                retrievalAliases: entry.retrievalAliases,
                 // [DOMAIN v3] domain (string | string[]) + parents (optional override).
                 // domainTags/domainChapterPatterns resolved from domainRegistry.
                 domain: (entry as any).domain,
@@ -2335,7 +2378,7 @@ export async function createDefaultTranslationsFile(
                 // content-hash cyrb53 (dictionaryVersion в BodySearchCache).
                 // Остальные поля _meta — документация для человека, редактирующего
                 // файл; кодом не читаются.
-                format: 'Each entry: { "aliases": [EN...], "class": "nosology|drug|anatomy|procedure|subsubject|species|generic", "synonyms": [RU synonyms...] }',
+                format: 'Each entry: { "aliases": [EN...], "class": "nosology|drug|anatomy|procedure|subsubject|species|generic", "synonyms": [equivalent names], "retrievalAliases": [discovery terms] }',
                 note: 'Плагин создаёт этот файл автоматически. Пользователь может расширять его. class поле используется для weighted scoring.',
                 classes: {
                     nosology: 'Конкретная болезнь (мастоцитома, лимфома) — weight 3.0',

@@ -1,5 +1,6 @@
+import { resultKey } from './ResultIdentity';
 import { SearchDiagnosticsStore } from './SearchDiagnostics';
-import { completeSearchBundle, freshSearchBundle, validateSearchBundle } from './RetrievalQuality';
+import { completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
 import { SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
 import { LibraryQueryIntake } from './LibraryQueryIntake';
 import { LibraryCascadeSearch } from './LibraryCascadeSearch';
@@ -521,7 +522,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     // проходе живёт в qs.deferredCtx (DeferredPassCtx, ссылка на qs исходного
     // запроса) — наконец больше не теряется при завершении gather().
     /** Подписчики готовности фоновой подгрузки (аналог chapterMapReadyCallbacks). */
-    public expansionReadyCallbacks = new Set<(cursor: LibraryCursor, addedCount: number) => void>();
+    public expansionReadyCallbacks = new Set<(cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void>();
     /** Replay-буфер: последняя подгрузка (покрывает событие до подписки). */
     public _lastExpansion: { cursorId: string | number | undefined; addedCount: number; shelf: ShelfEntry[]; at: number } | null = null;
     /** Активная (выполняющаяся) фоновая подгрузка — для UI-индикатора «идёт расширение». */
@@ -532,7 +533,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
      * Возвращает отписку. Событие пассивное (без подписчиков — просто мутация
      * полки); подписчик сам фильтрует stale-курсоры (cursorId).
      */
-    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number) => void): () => void {
+    onExpansionReady(cb: (cursor: LibraryCursor, addedCount: number, shelfChanged?: boolean) => void): () => void {
         this.expansionReadyCallbacks.add(cb);
         return () => { this.expansionReadyCallbacks.delete(cb); };
     }
@@ -918,8 +919,18 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     shelf: bundle?.cursor?.shelf?.slice(0, 30).map(e => ({
                         heading: e.heading, path: e.outlinePath, quality: e.retrievalQuality?.status,
                         reason: e.retrievalQuality?.reason, parent: e.parentCandidate,
+                        score: e.score, rawScore: e.rawScore, scoreOrigin: e.scoreOrigin,
+                        qualityRank: qualityRank(e.retrievalQuality), proximity: e.retrievalQuality?.proximity?.level,
+                        topicAligned: e.retrievalQuality?.topicAligned,
                     })),
                 });
+                for (const entry of bundle?.cursor?.shelf ?? []) {
+                    trace.diagnostics.recordCandidate?.(resultKey(entry.outlinePath, entry.heading, entry.headingRaw), {
+                        stage: 'foreground.shelf', status: entry.retrievalQuality?.status,
+                        reason: entry.retrievalQuality?.reason, score: entry.score,
+                        qualityRank: qualityRank(entry.retrievalQuality),
+                    });
+                }
                 trace.diagnostics.finish(snapshot);
             }
             if (trace.summaryOnly) return;
@@ -1874,6 +1885,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
         qs.execution?.diagnostics?.record('query.plan', {
             concepts: qs.plan.R.map(p => ({
                 source: p.concept.source, class: p.concept.class, terms: p.concept.terms,
+                retrievalAliases: p.concept.retrievalAliases,
                 parents: p.concept.parents, hard: !p.soft, indexed: !p.unindexed, rarity: p.r,
             })),
             driver: qs.plan.driver?.concept.source, coldStart: qs.plan.coldStart, domains: qs.domains,
