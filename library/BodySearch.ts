@@ -1176,7 +1176,7 @@ export class TranslationIndex {
         // [DOMAIN] Если передан scopeFiles — фильтруем candidateFiles.
         let scopedCandidateFiles = opts.exactScopeFiles ? candidateFiles.filter(p => opts.exactScopeFiles!.includes(p)) : candidateFiles;
         if (!opts.exactScopeFiles && opts.scopeFiles && opts.scopeFiles.length > 0) {
-            scopedCandidateFiles = candidateFiles.filter(translationScopePredicate(opts.scopeFiles, opts.execution, opts.exactScopeFiles));
+            scopedCandidateFiles = candidateFiles.filter(translationScopePredicate(opts.scopeFiles));
             // Фолбэка к НЕскоупным кандидатам НЕТ: если домен-скоуп нашёл
             // translation-файлы, но ни в одном нет терминов — возвращаем пусто
             // (не полный поиск по vault). Вызыватель (tryDomainThenBody-

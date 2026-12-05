@@ -69,9 +69,20 @@ export interface LibraryHit {
     tags?: string[];
 }
 
+export interface SearchIncompleteDetail {
+    reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error'
+        | 'translation-error' | 'parent-incomplete' | 'book-unavailable' | 'book-missing-outline'
+        | 'book-missing-pdf' | 'book-ambiguous-pdf' | 'book-no-translation';
+    total: number;
+    remaining: number;
+}
+
+export type SearchIncomplete = SearchIncompleteDetail & { additional?: SearchIncompleteDetail[] };
+
 export interface LibraryBundle {
     /** At least one body-search pass left part of its scope unchecked. */
-    searchIncomplete?: { reason: 'unindexed-files' | 'linear-files' | 'provider-timeout' | 'provider-error' | 'parent-incomplete' | 'book-unavailable' | 'book-missing-outline' | 'book-missing-pdf' | 'book-ambiguous-pdf' | 'book-no-translation'; total: number; remaining: number };
+    searchIncomplete?: SearchIncomplete;
+    additionalNotes?: { path: string; heading: string; text: string }[];
     /** The two original participants; the instruction is added only at formatting time. */
     comparisonParticipants?: [string, string];
     qualityDiagnostics?: {
