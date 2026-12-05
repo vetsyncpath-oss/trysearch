@@ -232,6 +232,31 @@ test('a progress-only event updates visible coverage without repainting shelf ro
   } finally { f.restore(); }
 });
 
+test('an empty shelf distinguishes a filter miss from a running or finished search', () => {
+  const f = setupDropdown();
+  try {
+    f.inputText('Нет такой главы');
+    f.advance(150);
+    const emptyText = () => f.dropdown.querySelector('.ai-lib-shelf-search-empty').text;
+    assert.equal(emptyText(), 'На полке нет записей по этому фильтру.');
+
+    f.live.shelf = [];
+    const coverage = f.live.cursor.searchCoverage = {
+      status: 'running', filesFinished: 1, filesTotal: 2, bodyUnavailable: 0,
+    };
+    f.inputText('');
+    f.advance(150);
+    assert.equal(emptyText(), 'Полка пока пуста.');
+
+    const empty = f.dropdown.querySelector('.ai-lib-shelf-search-empty');
+    coverage.status = 'complete';
+    coverage.filesFinished = 2;
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0, false);
+    assert.equal(f.dropdown.querySelector('.ai-lib-shelf-search-empty'), empty);
+    assert.equal(empty.text, 'Полка пуста.');
+  } finally { f.restore(); }
+});
+
 test('direct open uses the outline as source and observes async rejection', async () => {
   let args, notices = [];
   class TestNotice { constructor(message) { notices.push(message); } }

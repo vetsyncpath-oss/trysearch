@@ -3522,21 +3522,22 @@ export class ChatView extends ItemView {
             return this.buildLibraryContinuationSystemMessage(rawQuestion, false);
         }
 
-        // Not found → Notice + suggest shelf (Q10).
-        // НЕ whole chapter — user wants specific aspect, not full chapter.
-        new Notice('Не найдено в этой главе. Выберите другую книгу на полке (📚).', 5000);
+        const chapterMiss = searchCopy.chapterMiss(rawQuestion);
+        new Notice(`${chapterMiss} ${searchCopy.searchWholeLibrary}`, 5000);
         DebugLogger.chat?.info?.('[in-chapter word search] NOT found, suggesting shelf', {
             term: rawQuestion,
             cursorBookName: cursor.bookName,
             pagesSearched: cursor.availablePages.length,
         });
 
-        // Build empty-tail sysMsg с инструкцией LLM предложить полку.
-        const o = this.makeGroundingOpts(
-            `[В текущей главе «${cursor.heading}» книги «${cursor.bookName}» не найдено информации по запросу «${rawQuestion}». Сообщи пользователю, что термин не найден в этой главе, и предложи выбрать другую книгу на полке (📚) или нажать 📋 «Новая тема» для свежего поиска.]`,
-            `Литература (в «${cursor.bookName}»): не найдено`,
-        );
-        return { role: 'system', content: buildStableHead(o, this.promptTemplates) + '\n\n' + buildEmptyTail(o, this.promptTemplates) };
+        const opts = this.makeGroundingOpts('', '');
+        const chapterMissInstruction = 'Сообщи, что в проверенных фрагментах главы совпадений нет. '
+            + 'Предложи нажать «Новая тема» для поиска по всей библиотеке.';
+        return {
+            role: 'system',
+            content: [buildStableHead(opts, this.promptTemplates), buildEmptyTail(opts, this.promptTemplates),
+                chapterMissInstruction].join('\n\n'),
+        };
     }
 
     /**
@@ -4459,13 +4460,8 @@ export class ChatView extends ItemView {
                                 );
                                 // Fall through to Path 3 (fresh search via ContextAssembler)
                             } else {
-                                // [STICKY-MODE] Notice с 3 вариантами действий,
-                                // курсор НЕ сбрасывается.
                                 new Notice(
-                                    `В текущей главе не найдено: «${subjectWord}».\n\n` +
-                                    `• Нажмите «Новая тема» (📋) для свежего поиска\n` +
-                                    `• Нажмите «Сгенерировать темы» для подсказок\n` +
-                                    `• Выберите другую книгу на полке (📚)`,
+                                    `${searchCopy.chapterMiss(subjectWord)} ${searchCopy.searchWholeLibrary}`,
                                     8000
                                 );
                                 // Build empty continuation message — LLM gets current context
@@ -5553,8 +5549,7 @@ export class ChatView extends ItemView {
             const addTerms = this.libraryCursor?.additionalConcepts
                 ?.flatMap(c => c.terms).slice(0, 3).join(', ') ?? '';
             if (addTerms) new Notice(
-                `В проверенном тексте главы совпадений по теме «${addTerms}» пока нет. ` +
-                `Попробуйте выбрать другую книгу на полке (📚) или загрузить «Вся глава» (📖).`,
+                `${searchCopy.chapterMiss(addTerms)} ${searchCopy.searchWholeLibrary}`,
                 6000
             );
             // Clean up flag from cursor to avoid repeat Notices

@@ -1350,7 +1350,7 @@ export class LibraryUIController {
         const header = dropdown.createDiv({ cls: 'ai-lib-shelf-dropdown-header' });
         header.createSpan({
             cls: 'ai-lib-shelf-dropdown-title',
-            text: `По этой теме найдено — ${shelf.length} глав (${footer.shelfVisitedCount} посещено)`
+            text: `Записей на полке: ${shelf.length} (${footer.shelfVisitedCount} посещено)`
         });
 
         // [PDF-MINI-SEARCH] Мини-итеративный поиск по shelf entries.
@@ -1360,8 +1360,8 @@ export class LibraryUIController {
             cls: 'ai-lib-shelf-search-input',
             attr: {
                 type: 'text',
-                placeholder: '🔍 Фильтр по названию/заголовку...',
-                'aria-label': 'Фильтр по shelf entries',
+                placeholder: 'Фильтр по книге или главе',
+                'aria-label': 'Фильтр записей полки',
             },
         });
 
@@ -1385,6 +1385,14 @@ export class LibraryUIController {
             filteredIndices: [],
             selectedIdx: -1,
             debounceTimer: null,
+        };
+        let emptyState: HTMLElement | undefined;
+        const updateEmptyStateText = () => {
+            if (!emptyState) return;
+            const text = searchState.query ? searchCopy.shelfFilterEmpty
+                : getFooter().cursor?.searchCoverage?.status === 'running' ? searchCopy.shelfPendingEmpty
+                : searchCopy.shelfEmpty;
+            if (emptyState.textContent !== text) emptyState.setText(text);
         };
         let renderedShelf: ShelfEntry[] = [];
         const pageSize = 40;
@@ -1454,6 +1462,7 @@ export class LibraryUIController {
                 : queryLow && searchState.filteredIndices.length ? 0 : -1;
             renderedShelf = shelf.slice();
             listContainer.empty();
+            emptyState = undefined;
 
             // [SHELF-DD-REDESIGN] Заголовок с иконкой темы (lucide) вместо
             // эмодзи: цвет и размер следуют теме Obsidian и единому стилю
@@ -1468,18 +1477,14 @@ export class LibraryUIController {
             const titleEl = header.querySelector('.ai-lib-shelf-dropdown-title');
             if (titleEl) {
                 titleEl.setText(searchState.query
-                    ? `По этой теме найдено — ${searchState.filteredIndices.length} из ${shelf.length} (${footer.shelfVisitedCount} посещено)`
-                    : `По этой теме найдено — ${shelf.length} глав (${footer.shelfVisitedCount} посещено)`);
+                    ? `По фильтру: ${searchState.filteredIndices.length} из ${shelf.length}`
+                    : `Записей на полке: ${shelf.length} (${footer.shelfVisitedCount} посещено)`);
             }
 
             // Если нет результатов — показываем empty state.
             if (searchState.filteredIndices.length === 0) {
-                listContainer.createDiv({
-                    cls: 'ai-lib-shelf-search-empty',
-                    text: searchState.query
-                        ? `Ничего не найдено по запросу «${searchState.query}»`
-                        : 'Полка пуста',
-                });
+                emptyState = listContainer.createDiv({ cls: 'ai-lib-shelf-search-empty' });
+                updateEmptyStateText();
                 updateActionsBar();
                 return;
             }
@@ -1837,6 +1842,7 @@ export class LibraryUIController {
             queueRefresh: (next, shelfChanged) => {
                 latestFooter = next;
                 this.updateShelfCoverageStatus(coverageStatus, next.cursor?.searchCoverage);
+                updateEmptyStateText();
                 if (shelfChanged) {
                     pendingRefresh = true;
                     scheduleRefresh();
