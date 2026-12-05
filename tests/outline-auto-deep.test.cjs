@@ -57,7 +57,7 @@ test('note fallback uses configured limit and applies to multi-source comparison
 function gatherFixture(result){
  const C=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather'],{DebugLogger,TFile,isLowConfidenceMainAnchor:()=>false});
  const p=new C();Object.assign(p,{searchExecutions:new SearchExecutionRegistry(),_activeGathers:0,
-  beginTrace:()=>null,endTrace:()=>{},getSearchEngineSnapshot:()=>({rescueEnabled:false,obsidianTerminalFallbackEnabled:false}),
+  beginTrace:()=>null,endTrace:()=>{},getSearchEngineSnapshot:()=>({rescueEnabled:false,vaultNotesFallbackEnabled:false}),
   gatherInner:async(_query,_opts,qs)=>{qs.resolvedConcepts=[concept('уремия')];qs.scoreTokens=['уремия'];return result;},
   finalizeQueryQuality:async b=>b,extendedPass:{maybeLaunchDeferredExtendedPass:()=>{}}});
  return p;

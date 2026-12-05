@@ -2,15 +2,13 @@ import { assessRetrieval, searchRequirements, splitMarkdownSections, type Retrie
 import { librarySourceFiles } from './LibrarySearchScope';
 // ============================================================================
 //  LibraryObsidianFallback.ts — [Э3.3 / модуль 14 карты §5.1] Аварийный
-//  obsidian-фолбэк: терминальная ветка deep-контура при отсутствии
-//  перевода/PDF (линейный O(n×m) скан .md по словам запроса).
+//  Дополнительный поиск по Markdown после библиотечного каскада.
+//  Терминальный проход включается пользователем в настройках.
 //
 //  КОНТРАКТ (оси режима, кросс-чек §4.1):
-//   in : терминальная ветка deep при отсутствии перевода/PDF; вызывается
-//        из DeepSearch (deepExtractPage/deepResolveChapterAndShelf) и
-//        ShelfAssembly (resolvePdfAndAlternatives → extractNoteContent).
+//   LibraryRetriever запускает проход при отсутствии прямого ответа.
+//   ShelfAssembly отдельно читает текст уже найденного библиотечного источника.
 //   out: бандл obsidian-заметки (AltSource) в единой шкале полки [Э2].
-//   рёбра: DeepSearch → здесь (узкий вход tryObsidianSearchFallback);
 //          ShelfAssembly → extractNoteContent (достать текст заметки).
 //   примечание: runObsidianSearch удалён ранее (UX на Android) — скан прямой.
 // ============================================================================
@@ -270,16 +268,17 @@ export class LibraryObsidianFallback {
         const requirements = searchRequirements(concepts, qs);
         const query = qs?.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
         let rejectedLocalEvidence = 0;
-        const mdFiles = librarySourceFiles(this.host, qs?.domains ?? []).filter(file => !forceBook || file.path === forceBook);
+        const mdFiles = qs?.se?.vaultNotesFallbackEnabled === true && !forceBook
+            ? this.host.app.vault.getMarkdownFiles()
+            : librarySourceFiles(this.host, qs?.domains ?? []).filter(file => !forceBook || file.path === forceBook);
         let filesScanned = 0;
         for (const file of mdFiles) {
             qs?.execution?.check();
             if (qs?.execution?.needsYield()) await qs.execution.yield();
             // [LR-M6 FIX] Exclude .translations.md (covered by TranslationIndex),
             // .obsidian config, Templates folder. Раньше: только .obsidian + Templates.
-            if (file.path.startsWith('.obsidian') || file.path.startsWith('Templates/')) continue;
-            if (file.path.endsWith('.translations.md')) continue;
-            if (file.path.startsWith('translations/')) continue;
+            if (/\.translations\.md$/i.test(file.path)
+                || /(?:^|\/)(?:\.obsidian|templates|шаблоны|translations)(?:\/|$)/i.test(file.path)) continue;
             if (file.stat.size > 500000) continue;
 
             try {
@@ -361,7 +360,8 @@ export class LibraryObsidianFallback {
         qs: QueryState, // [Э3.1] состояние запроса
     ): Promise<LibraryBundle> {
         const debug = DebugLogger.lib;
-        if (concepts.length === 0) return bundle;
+        if (qs.se?.vaultNotesFallbackEnabled !== true || opts.bookSearch || opts.forceBook
+            || qs.forceBook || opts.forceLibraryMode || concepts.length === 0) return bundle;
         // Если уже что-то нашли — не перебиваем
         if (bundle.hits.length > 0) return bundle;
 

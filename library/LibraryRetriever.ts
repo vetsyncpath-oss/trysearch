@@ -1,3 +1,4 @@
+import { isLibraryDocument } from './LibrarySearchScope';
 import { resultKey } from './ResultIdentity';
 import { SearchDiagnosticsStore } from './SearchDiagnostics';
 import { completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
@@ -1746,54 +1747,17 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                     if (rescueQs.resolvedConcepts) qs.resolvedConcepts = rescueQs.resolvedConcepts;
                 }
             }
-            // [ВОЛНА 20 / ZERO-HIT CASCADE — Layer 1→2 ТЕРМИНАЛ] Конвейер
-            // (включая rescue — но rescue требует hits>0, на пустом бандле
-            // no-op) вернул ПУСТОЙ результат → последний слой: obsidian
-            // substring-скан по обычным заметкам vault. Терминальная точка
-            // на выходе gather-обёртки закрывает ВСЕ мёртвые концы конвейера
-            // (аудит §3: forceBodySearch-возврат, gather-step3-zero-results,
-            // deep-entry-no-candidates, filterAndFallback, runQueryFallbackChain
-            // терминал, second-pass forceBodySearch — включая жалобный путь
-            // 🔍 Force Deep Search, для которого «глубокий» поиск раньше был
-            // детерминированно менее полным, чем обычный).
-            //   Условия: бандл пуст ∧ концепты засташены Intake-ом ∧ НЕ
-            // forceLibraryMode (намерение «только аутлайны» — не нарушать,
-            // симметрия tryBodyFallback) ∧ флаг ON (дефолт).
-            //   Гейт ненадёжного якоря — тот же, что в deep-точках
-            // (tryObsidianSearchFallback :689/:1234): полный O(vault)-скан
-            // по шумовому слову не оправдан; явный forceBodySearch обходит
-            // (ручное действие = полная глубина, конвенция Ф4).
-            //   Идемпотентность: guard hits>0 внутри tryObsidianSearchFallback
-            // — повторный вызов после deep-точек no-op; существующие 2 вызова
-            // в deep остаются ранним доступом к тому же слою.
-            // post-терминальная полка видна endTrace (воронка честна — паттерн
-            // волны 6); maybeLaunchDeferredExtendedPass ниже не конфликтует
-            // (guard deferredCtx/source — §5.5 дизайна).
+            // The library cascade can finish without direct evidence. Only a
+            // separate opt-in can widen that query to the vault's ordinary notes.
+            // Keep recording library misses even when the optional route is off.
             if (bundle && Array.isArray(bundle.hits)
-                    && !bundle.hits.some(h => h.retrievalQuality?.status === 'direct')
-                    && qs.resolvedConcepts && qs.resolvedConcepts.length > 0
-                    // [FIX P3-37 / OVERHAUL] forceBodySearch побеждает
-                    // forceLibraryMode (документированная семантика ветки):
-                    // прежде терминал скипался по ИСХОДНОМУ opts.forceLibraryMode,
-                    // хотя forceBodySearch-ветка чистит флаг только в ЛОКАЛЬНОЙ
-                    // копии bodyOpts — при обеих галках и пустом body терминал
-                    // не запускался. Теперь скип — только при ЧИСТОМ
-                    // forceLibraryMode (без forceBodySearch).
-                    && !(opts.forceLibraryMode === true && opts.forceBodySearch !== true)
-                    && qs.se.obsidianTerminalFallbackEnabled !== false) {
-                // [FIX P1-10 + C2.1 / OVERHAUL] Единый предикат (every над
-                // main-концептами) вместо some — и главное: якорный гейт
-                // гейтит ТОЛЬКО obsidian-скан (анти-O(vault)-обход по шумовому
-                // слову), но НЕ miss-запись. Раньше terminalConcepts=[]
-                // отменял и запись: «слепые» low-conf запросы (неспециалистская
-                // лексика, опечатки, жаргон) — ГЛАВНЫЕ клиенты петли обучения,
-                // а автоприём синонимов не пополнял статистику именно там, где
-                // покрытие хуже всего.
-                const anchorLow = isLowConfidenceMainAnchor(qs.resolvedConcepts);
-                const scanConcepts = (anchorLow && opts.forceBodySearch !== true)
-                    ? [] : qs.resolvedConcepts;
+                    && !bundle.hits.some(hit => hit.retrievalQuality?.status === 'direct')
+                    && qs.resolvedConcepts?.length && !opts.forceBook && !qs.forceBook
+                    && !opts.forceLibraryMode) {
                 const tTerminal = Date.now();
-                if (scanConcepts.length > 0) {
+                if (qs.se.vaultNotesFallbackEnabled === true
+                    && (opts.forceBodySearch || !isLowConfidenceMainAnchor(qs.resolvedConcepts))) {
+                    const scanConcepts = qs.resolvedConcepts;
                     DebugLogger.lib?.info?.('[Lib] terminal zero-result → obsidian scan fallback', {
                         concepts: scanConcepts.length,
                         searchPath: bundle.searchPath ?? 'none',
@@ -1810,10 +1774,6 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
                         if (checked.hits.some(h => h.retrievalQuality?.status === 'direct') || !bundle.hits.length)
                             bundle = checked;
                     }
-                } else if (anchorLow) {
-                    DebugLogger.lib?.info?.('[Lib] terminal zero-result: obsidian-скан пропущен (ненадёжный якорь), miss-запись сохраняется', {
-                        concepts: qs.resolvedConcepts.length,
-                    });
                 }
                 // [ВОЛНА 20 / F5] Всё ещё пусто после ВСЕХ слоёв → честный
                 // miss: zero-hit запись в miss-report с тегом причины
@@ -2377,35 +2337,18 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
     // ── резолв темы → заметка ─────────────────────────────────────────────────
 
     public async resolveNote(query: string): Promise<TFile | null> {
-        const mr = (this.plugin as any).mentionsRetriever;
-        if (mr?.resolveNote) {
-            try {
-                const f = await mr.resolveNote(query);
-                if (f instanceof TFile) return f;
-            } catch (e) { DebugLogger.lib?.debug?.('non-fatal error suppressed', { error: e instanceof Error ? e.message : String(e) }); }
-        }
-
         const ql = (query || '').trim().toLowerCase();
         if (!ql) return null;
 
-        const files = this.app.vault.getMarkdownFiles();
-
-        const exact = files.find(f => f.basename.toLowerCase() === ql);
-        if (exact) return exact;
-
-        // [AUDIT P3-5] Используем wbContains из TextUtils вместо локальной копии.
-        // Локальная wbContainsLocal была дубликатом, расходилась с canonical
-        // реализацией (хотя в данном случае логика идентична — лучше один источник).
         let bestMatch: TFile | null = null;
-        let bestLen = 0;
-        for (const f of files) {
-            const bn = f.basename.toLowerCase();
-            if (bn.length < ql.length) continue;
-            if (!wbContains(bn, ql)) continue;
-            if (bestLen === 0 || bn.length < bestLen) {
-                bestMatch = f;
-                bestLen = bn.length;
-            }
+        let bestLen = Number.POSITIVE_INFINITY;
+        for (const file of this.app.vault.getMarkdownFiles()) {
+            const name = file.basename.toLowerCase();
+            if (name.length < ql.length || name.length >= bestLen || !wbContains(name, ql)) continue;
+            if (!isLibraryDocument(file.path, this.app.metadataCache.getFileCache(file))) continue;
+            if (name === ql) return file;
+            bestMatch = file;
+            bestLen = name.length;
         }
         return bestMatch;
     }

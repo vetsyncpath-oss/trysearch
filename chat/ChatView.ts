@@ -401,7 +401,7 @@ export class ChatView extends ItemView {
     // Устанавливается кнопкой «RAG» в строке управления чатом
     // (ChatControlsBuilder → toggleRag). ПОЛИТИКА: RAG-стейдж (ragManager,
     // embeddings) — крайняя мера и запускается ТОЛЬКО по явному запросу:
-    // эта кнопка ИЛИ текстовые маркеры «в библиотеке» (→ forceGlobalRag).
+    // эта кнопка.
     // Авто-фолбэк «library пусто → RAG» отключён в ContextAssembler.
     // Паттерн — как у _forceLibraryModeNext/_forceBodySearchNext.
     private _forceRagNext: boolean = false;
@@ -5491,9 +5491,6 @@ export class ChatView extends ItemView {
             bookScope,
             // [G2] Разделение forceGlobal.
             forceGlobalLibrary: libIntent || isSubject || !!explicitTheme,
-            forceGlobalRag: libIntent,  // только при явном library intent
-            // [PHASE 2-А / Б1] Ручной RAG — «явный спрос» кнопкой. Единственные
-            // два способа запустить RAG-стейдж: этот флаг и forceGlobalRag выше.
             ragManual: this._forceRagThisSend === true,
             retrievalEnabled: (librarySearchEnabled || !!bookScope) && !this.isAgentMode,
             // [DEEP] deepMode для стандартного чата:
