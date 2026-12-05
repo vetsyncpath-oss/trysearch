@@ -38,7 +38,7 @@ class Element {
   get textContent() { return this.text; }
   set textContent(value) { this.text = value; }
   setText(value) { this.text = value; }
-  remove() { this.isConnected = false; }
+  remove() { this.isConnected = false; if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
   contains() { return false; }
   focus() {}
 }
@@ -120,7 +120,7 @@ test('dropdown filters the current shelf and Enter flushes pending input', () =>
     // An async extension while a filter is active must also be filtered.
     f.live.shelf = [f.entry('Beta revised', 3), ...f.live.shelf];
     f.ui.activeShelfDropdown.renderList();
-    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Beta revised', 'Beta']);
+    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Beta', 'Beta revised']);
     f.key('Enter'); assert.equal(f.switched().heading, 'Beta');
     f.inputText('not found'); f.key('Enter');
     assert.match(f.dropdown.querySelector('.ai-lib-shelf-dropdown-title').text, /0 из 3/);
@@ -128,7 +128,7 @@ test('dropdown filters the current shelf and Enter flushes pending input', () =>
   } finally { f.restore(); }
 });
 
-test('body expansions coalesce and Enter still opens the displayed result while a repaint is pending', () => {
+test('body expansions coalesce and Enter keeps the selected row while matches append', () => {
   const f = setupDropdown();
   try {
     f.inputText('Alpha');
@@ -143,19 +143,20 @@ test('body expansions coalesce and Enter still opens the displayed result while 
     f.advance(179);
     assert.equal(f.rendered(), 2);
     f.advance(1);
-    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Alpha replacement', 'Alpha']);
-    assert.equal(f.rendered(), 4);
+    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Alpha', 'Alpha replacement']);
+    assert.equal(f.rendered(), 3);
     f.key('Enter');
     assert.equal(f.switched().page, 1);
   } finally { f.restore(); }
 });
 
-test('scrolling delays the repaint and the same chapter stays at the viewport anchor', () => {
+test('scrolling delays live additions and preserves the existing rows and viewport', () => {
   const f = setupDropdown();
   try {
     f.live.shelf = ['Alpha', 'Beta', 'Gamma'].map((title, i) => f.entry(title, i + 1));
     f.ui.activeShelfDropdown.renderList();
     f.list.scrollTop = 22;
+    const before = f.dropdown.all('rendered');
     f.live.shelf = [f.entry('New chapter', 4), ...f.live.shelf];
     f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 1);
     f.list.listeners.scroll();
@@ -164,8 +165,53 @@ test('scrolling delays the repaint and the same chapter stays at the viewport an
     assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Alpha', 'Beta', 'Gamma']);
     f.advance(80);
     assert.equal(f.ui.isShelfInteracting(), false);
-    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['New chapter', 'Alpha', 'Beta', 'Gamma']);
-    assert.equal(f.list.scrollTop, 42);
+    assert.deepEqual(f.dropdown.all('rendered').map(e => e.text), ['Alpha', 'Beta', 'Gamma', 'New chapter']);
+    assert.deepEqual(f.dropdown.all('rendered').slice(0, 3), before);
+    assert.equal(f.list.scrollTop, 22);
+  } finally { f.restore(); }
+});
+
+test('new matches arrive in groups of up to three and reopening uses the ranked shelf', () => {
+  const f = setupDropdown();
+  try {
+    const first = f.dropdown.all('rendered')[0];
+    const newRows = Array.from({ length: 7 }, (_, i) => f.entry(`Match ${i + 1}`, i + 2));
+    f.live.shelf = [...newRows, ...f.live.shelf];
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 7);
+    f.advance(80);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 3);
+    assert.equal(f.dropdown.all('rendered')[0], first);
+    f.advance(80);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 6);
+    f.advance(80);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 7);
+    assert.equal(f.dropdown.all('rendered').length, 8);
+    f.ui.activeShelfDropdown.renderList();
+    assert.equal(f.dropdown.all('rendered')[0].text, 'Alpha');
+    assert.equal(f.dropdown.all('ai-lib-shelf-live-row').length, 7);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 0);
+
+    f.ui.closeShelfDropdown();
+    f.ui.toggleBooksDropdown(f.root, f.live, 'msg');
+    const reopened = f.root.querySelector('.ai-lib-shelf-dropdown');
+    assert.equal(reopened.all('rendered')[0].text, 'Match 1');
+    assert.equal(reopened.all('ai-lib-shelf-arrival').length, 0);
+  } finally { f.restore(); }
+});
+
+test('a live match clears a filter empty state without a full render', () => {
+  const f = setupDropdown();
+  try {
+    f.inputText('Beta');
+    f.advance(150);
+    assert.ok(f.dropdown.querySelector('.ai-lib-shelf-search-empty'));
+    f.live.shelf = [f.entry('Beta', 2), ...f.live.shelf];
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 1);
+    f.advance(80);
+    assert.equal(f.dropdown.querySelector('.ai-lib-shelf-search-empty'), null);
+    assert.deepEqual(f.dropdown.all('rendered').map(row => row.text), ['Beta']);
+    f.key('Enter');
+    assert.equal(f.switched().page, 2);
   } finally { f.restore(); }
 });
 
@@ -228,7 +274,7 @@ test('a progress-only event updates visible coverage without repainting shelf ro
     assert.equal(f.rendered(), 1);
     f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0);
     f.advance(80);
-    assert.equal(f.rendered(), 2);
+    assert.equal(f.rendered(), 1);
   } finally { f.restore(); }
 });
 

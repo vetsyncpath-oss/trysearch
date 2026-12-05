@@ -2475,14 +2475,15 @@ export class LibraryExtendedPass {
             const domains = qs.se.deferredDomainRound2 !== false
                 ? this.host.intake.detectDomainsFromConcepts(ctx.concepts) : [];
             execution?.diagnostics?.record('coverage.start', { files: paths.length, domains, parentsPending });
-            const firstBatchSize = 6;
+            const earlyBatchSize = 3;
+            const earlyFileCount = 6;
             const batchSize = 20;
             const requirements = searchRequirements(ctx.concepts, qs);
             let offset = 0;
             while (offset < paths.length || parentsPending) {
                 execution?.check();
                 if (bundle.cursor !== cursor) return;
-                if (offset === firstBatchSize && offset < paths.length && domains.length) {
+                if (offset === earlyFileCount && offset < paths.length && domains.length) {
                     // Run the first text batch before resolving domain metadata for the remainder.
                     try {
                         const domain = await awaitSearch(execution, () => this.resolveDomainScope(domains, execution));
@@ -2493,7 +2494,7 @@ export class LibraryExtendedPass {
                         }
                     } catch { execution?.check(); }
                 }
-                const limit = offset === 0 ? firstBatchSize : batchSize;
+                const limit = offset < earlyFileCount ? earlyBatchSize : batchSize;
                 const pathsInBatch = paths.slice(offset, offset + limit);
                 offset += pathsInBatch.length;
                 if (pathsInBatch.length) {
@@ -2525,7 +2526,7 @@ export class LibraryExtendedPass {
                     }, { filesAttempted: pathsInBatch.length });
                 }
 
-                if (parentsPending && bundle.cursor === cursor) {
+                if (parentsPending && bundle.cursor === cursor && (offset >= earlyFileCount || offset >= paths.length)) {
                     try {
                         await this.runDeferredExtendedPass(ctx, bundle);
                         parentsPending = qs.parentBodyContinuation?.hasPending?.() === true || qs.deferredTopicsPending === true;

@@ -1,4 +1,5 @@
 import { searchCopy } from './SearchCopy';
+import { resultKey } from './ResultIdentity';
 import { shelfPreview } from './ShelfPreview';
 import { shelfDisplayText } from './ShelfDisplay';
 import { prepareShelfNavigation } from './ShelfNavigation';
@@ -1347,7 +1348,7 @@ export class LibraryUIController {
         // просто показываем счётчик, без визуального разделения Primary/Additional,
         // без показа score. markTopMatches(5) сохраняется в LibraryRetriever.ts.
         const header = dropdown.createDiv({ cls: 'ai-lib-shelf-dropdown-header' });
-        header.createSpan({
+        const shelfTitle = header.createSpan({
             cls: 'ai-lib-shelf-dropdown-title',
             text: `Записей на полке: ${shelf.length} (${footer.shelfVisitedCount} посещено)`
         });
@@ -1395,10 +1396,54 @@ export class LibraryUIController {
         };
         let renderedShelf: ShelfEntry[] = [];
         const pageSize = 40;
+        const liveBatchSize = 3;
         let visibleCount = pageSize;
-        const entryIdentity = (entry: ShelfEntry): string => JSON.stringify([
-            entry.outlinePath, entry.headingRaw ?? entry.heading, entry.pdfLinktext, entry.page,
-        ]);
+        const entryIdentity = (entry: ShelfEntry): string => resultKey(entry.outlinePath, entry.heading, entry.headingRaw);
+        const filterScore = (entry: ShelfEntry, query: string): number => {
+            if (!query) return 1;
+            if (entry.heading.toLowerCase().includes(query) || shelfDisplayText(entry.heading).toLowerCase().includes(query)) return 2;
+            return entry.bookName.toLowerCase().includes(query) ? 1 : 0;
+        };
+        const updateShelfTitle = (total: number, visited: number) => {
+            shelfTitle.setText(searchState.query
+                ? `По фильтру: ${searchState.filteredIndices.length} из ${total}`
+                : `Записей на полке: ${total} (${visited} посещено)`);
+        };
+        let moreButton: HTMLButtonElement | undefined;
+        let liveRows: HTMLElement | undefined;
+        const liveKeys = new Set<string>();
+        let opened = false;
+        const renderLiveRow = (entry: ShelfEntry, index: number, footer: LibraryFooter, animate: boolean) => {
+            if (!liveRows) {
+                liveRows = listContainer.createDiv({ cls: 'ai-lib-shelf-live-matches' });
+                liveRows.createDiv({ cls: 'ai-lib-shelf-kind-title', text: 'Новые совпадения' });
+            }
+            const group = liveRows.createDiv({
+                cls: animate ? 'ai-lib-shelf-live-row ai-lib-shelf-arrival' : 'ai-lib-shelf-live-row',
+            });
+            group.createDiv({ cls: 'ai-lib-shelf-group-name', text: entry.bookName });
+            this.renderShelfEntry(group, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
+        };
+        const updatePagination = () => {
+            const remaining = searchState.filteredIndices.length - visibleCount;
+            if (remaining <= 0) {
+                moreButton?.remove();
+                moreButton = undefined;
+                return;
+            }
+            if (!moreButton) {
+                moreButton = listContainer.createEl('button', {
+                    cls: 'ai-lib-shelf-show-more',
+                    attr: { type: 'button' },
+                });
+                moreButton.onclick = event => {
+                    event.stopPropagation();
+                    visibleCount += pageSize;
+                    renderList();
+                };
+            }
+            moreButton.setText(`Показать ещё (осталось ${remaining})`);
+        };
         const indexOfEntry = (shelf: ShelfEntry[], entry: ShelfEntry): number => {
             const index = shelf.indexOf(entry);
             if (index >= 0) return index;
@@ -1439,8 +1484,21 @@ export class LibraryUIController {
         const renderList = (preserveScroll = true) => {
             clearRefreshTimer();
             pendingRefresh = false;
-            const footer = getFooter();
-            const shelf = footer.shelf ?? [];
+            const liveFooter = getFooter();
+            const current = liveFooter.shelf ?? [];
+            const byKey = new Map(current.map(entry => [entryIdentity(entry), entry]));
+            const shelf: ShelfEntry[] = [];
+            for (const entry of renderedShelf) {
+                const key = entryIdentity(entry);
+                const latest = byKey.get(key);
+                if (latest) shelf.push(latest);
+                byKey.delete(key);
+            }
+            if (opened) for (const key of byKey.keys()) liveKeys.add(key);
+            opened = true;
+            shelf.push(...byKey.values());
+            const currentEntry = current[liveFooter.shelfCurrentIndex];
+            const footer = { ...liveFooter, shelfCurrentIndex: currentEntry ? shelf.indexOf(currentEntry) : -1 };
             const selected = renderedShelf[searchState.filteredIndices[searchState.selectedIdx]];
             const previousScrollTop = listContainer.scrollTop;
             const anchorRow = preserveScroll ? firstVisibleRow() : undefined;
@@ -1450,18 +1508,17 @@ export class LibraryUIController {
             const queryLow = searchState.query.toLowerCase();
             searchState.filteredIndices = queryLow ? shelf.map((entry, index) => ({
                 index,
-                score: entry.heading.toLowerCase().includes(queryLow)
-                    || shelfDisplayText(entry.heading).toLowerCase().includes(queryLow) ? 2
-                    : entry.bookName.toLowerCase().includes(queryLow) ? 1 : 0,
+                score: filterScore(entry, queryLow),
+                live: Number(liveKeys.has(entryIdentity(entry))),
             })).filter(item => item.score > 0)
-                .sort((a, b) => b.score - a.score)
+                .sort((a, b) => a.live - b.live || b.score - a.score)
                 .map(item => item.index) : shelf.map((_, index) => index);
             searchState.selectedIdx = selected
                 ? searchState.filteredIndices.indexOf(indexOfEntry(shelf, selected))
                 : queryLow && searchState.filteredIndices.length ? 0 : -1;
-            renderedShelf = shelf.slice();
+            renderedShelf = shelf;
             listContainer.empty();
-            emptyState = undefined;
+            emptyState = moreButton = liveRows = undefined;
 
             // [SHELF-DD-REDESIGN] Заголовок с иконкой темы (lucide) вместо
             // эмодзи: цвет и размер следуют теме Obsidian и единому стилю
@@ -1473,12 +1530,7 @@ export class LibraryUIController {
                 return el;
             };
 
-            const titleEl = header.querySelector('.ai-lib-shelf-dropdown-title');
-            if (titleEl) {
-                titleEl.setText(searchState.query
-                    ? `По фильтру: ${searchState.filteredIndices.length} из ${shelf.length}`
-                    : `Записей на полке: ${shelf.length} (${footer.shelfVisitedCount} посещено)`);
-            }
+            updateShelfTitle(shelf.length, footer.shelfVisitedCount);
 
             // Если нет результатов — показываем empty state.
             if (searchState.filteredIndices.length === 0) {
@@ -1493,7 +1545,7 @@ export class LibraryUIController {
             if (!searchState.query) {
                 const topMatches = shelf
                     .map((entry, index) => ({ entry, index }))
-                    .filter(({ entry }) => entry.isTopMatch === true)
+                    .filter(({ entry }) => entry.isTopMatch === true && !liveKeys.has(entryIdentity(entry)))
                     .sort((a, b) => b.entry.score - a.entry.score);
 
                 if (topMatches.length > 0 && shelf.length > 10) {
@@ -1511,7 +1563,8 @@ export class LibraryUIController {
             // записей; «Показать ещё» внизу списка догружает порцию.
             const anchorPosition = anchor ? searchState.filteredIndices.indexOf(indexOfEntry(shelf, anchor)) : -1;
             if (anchorPosition >= visibleCount) visibleCount = Math.ceil((anchorPosition + 1) / pageSize) * pageSize;
-            const visibleIndices = searchState.filteredIndices.slice(0, visibleCount);
+            const visible = searchState.filteredIndices.slice(0, visibleCount);
+            const visibleIndices = visible.filter(index => !liveKeys.has(entryIdentity(shelf[index])));
             const filteredEntries = visibleIndices
                 .map(idx => ({ entry: shelf[idx], index: idx }))
                 .filter(({ entry }) => entry.hasTranslation !== false);
@@ -1636,22 +1689,10 @@ export class LibraryUIController {
                 }
             }
 
-            // [SHELF-DD-REDESIGN] Пагинация: если за порцией visibleCount есть
-            // ещё записи — кнопка-догрузка в конце списка (не акцентная:
-            // это продолжение списка, а не действие).
-            if (visibleCount < searchState.filteredIndices.length) {
-                const remaining = searchState.filteredIndices.length - visibleCount;
-                const more = listContainer.createEl('button', {
-                    cls: 'ai-lib-shelf-show-more',
-                    text: `Показать ещё (осталось ${remaining})`,
-                    attr: { type: 'button' },
-                });
-                more.onclick = (event: MouseEvent) => {
-                    event.stopPropagation();
-                    visibleCount += pageSize;
-                    renderList();
-                };
+            for (const index of visible) {
+                if (liveKeys.has(entryIdentity(shelf[index]))) renderLiveRow(shelf[index], index, footer, false);
             }
+            updatePagination();
             updateActionsBar();
             this.highlightSelectedShelfEntry(listContainer,
                 searchState.filteredIndices[searchState.selectedIdx] ?? -1, false);
@@ -1671,6 +1712,43 @@ export class LibraryUIController {
             }
         };
 
+        const appendLiveMatches = () => {
+            const footer = getFooter();
+            const shelf = footer.shelf ?? [];
+            const liveByKey = new Map(shelf.map(entry => [entryIdentity(entry), entry]));
+            const existingKeys = new Set(renderedShelf.map(entryIdentity));
+            // A replaced or removed result must not remain actionable.
+            if (renderedShelf.some(entry => !liveByKey.has(entryIdentity(entry)))) {
+                renderList();
+                return;
+            }
+            const additions = shelf.filter(entry => !existingKeys.has(entryIdentity(entry)));
+            const query = searchState.query.toLowerCase();
+            const chooseFirstMatch = !!query && searchState.filteredIndices.length === 0;
+            pendingRefresh = additions.length > liveBatchSize;
+            for (const entry of additions.slice(0, liveBatchSize)) {
+                const index = renderedShelf.push(entry) - 1;
+                liveKeys.add(entryIdentity(entry));
+                if (!filterScore(entry, query)) continue;
+                searchState.filteredIndices.push(index);
+                if (searchState.filteredIndices.length > visibleCount) continue;
+
+                emptyState?.remove();
+                emptyState = undefined;
+                const shownFooter = {
+                    ...footer,
+                    shelfCurrentIndex: shelf[footer.shelfCurrentIndex] === entry ? index : -1,
+                };
+                renderLiveRow(entry, index, shownFooter, true);
+            }
+            if (chooseFirstMatch && searchState.filteredIndices.length) {
+                searchState.selectedIdx = 0;
+                this.highlightSelectedShelfEntry(listContainer, searchState.filteredIndices[0], false);
+            }
+            updateShelfTitle(shelf.length, footer.shelfVisitedCount);
+            updatePagination();
+        };
+
         const scheduleRefresh = () => {
             if (!pendingRefresh || pointerDown || refreshTimer !== undefined) return;
             const delay = Math.max(80, interactionDelay - (Date.now() - lastInteraction));
@@ -1679,8 +1757,13 @@ export class LibraryUIController {
                 if (!dropdown.isConnected) { close(); return; }
                 if (pointerDown || searchState.debounceTimer !== null) return;
                 if (Date.now() - lastInteraction < interactionDelay) { scheduleRefresh(); return; }
-                try { renderList(); }
-                catch (e) { console.warn('Could not refresh the library shelf', e); }
+                try {
+                    appendLiveMatches();
+                    scheduleRefresh();
+                } catch (e) {
+                    pendingRefresh = false;
+                    console.warn('Could not refresh the library shelf', e);
+                }
             }, delay);
         };
 
