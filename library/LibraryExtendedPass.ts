@@ -876,6 +876,8 @@ export class LibraryExtendedPass {
             return null;
         }
 
+        qs.execution?.reportProgress?.('related');
+
         // A single dictionary parent can open a route, regardless of class;
         // parent eligibility never replaces original-query body verification.
 
@@ -1265,6 +1267,7 @@ export class LibraryExtendedPass {
         opts: LibraryGatherOptions = {}, scoreTokens: string[] = [],
         parentConcepts?: Concept[], foregroundMaxTurns?: number,
     ): Promise<Candidate[] | null> {
+        if (candidates.length) qs.execution?.reportProgress?.('proof');
         return verifyParentBodyCandidates(this.host, candidates, concepts, qs,
             (background, execution) => background ? this.deferredRoundBoundaryYield({ ...qs, execution })
                 : execution?.yield() ?? Promise.resolve(), opts, scoreTokens, parentConcepts, foregroundMaxTurns);
@@ -1561,6 +1564,7 @@ export class LibraryExtendedPass {
                 const { parentConcepts, parentNames } =
                     buildParentRoundConcepts(concepts, this.host.aliasState, this.host.classifierCache);
                 if (parentConcepts.length) {
+                    qs.execution?.reportProgress?.('related');
                     const early = await this.executeSpecificParentFirst(
                         api, parentConcepts, parentNames, concepts, opts, scoreTokens, qs.trace, qs,
                     );
@@ -1762,6 +1766,8 @@ export class LibraryExtendedPass {
         const cacheData = (bodySearchCache as any).cache as
             { files: Map<string, { pdfPath?: string | null; topicPages?: Map<string, string[]>; pillStems?: Map<string, string[]> }> } | null;
         if (!cacheData?.files || cacheData.files.size === 0) return null;
+
+        qs.execution?.reportProgress?.('related');
 
         // ── Ключи (pure-хелпер TextUtils — единая логика с гейт-скриптом W3) ──
         const keys = buildTopicsPassKeys(concepts as any, qs.uncoveredTokens ?? []);
@@ -2469,14 +2475,15 @@ export class LibraryExtendedPass {
             const domains = qs.se.deferredDomainRound2 !== false
                 ? this.host.intake.detectDomainsFromConcepts(ctx.concepts) : [];
             execution?.diagnostics?.record('coverage.start', { files: paths.length, domains, parentsPending });
-            const firstBatchSize = 6;
+            const earlyBatchSize = 3;
+            const earlyFileCount = 6;
             const batchSize = 20;
             const requirements = searchRequirements(ctx.concepts, qs);
             let offset = 0;
             while (offset < paths.length || parentsPending) {
                 execution?.check();
                 if (bundle.cursor !== cursor) return;
-                if (offset === firstBatchSize && offset < paths.length && domains.length) {
+                if (offset === earlyFileCount && offset < paths.length && domains.length) {
                     // Run the first text batch before resolving domain metadata for the remainder.
                     try {
                         const domain = await awaitSearch(execution, () => this.resolveDomainScope(domains, execution));
@@ -2487,7 +2494,7 @@ export class LibraryExtendedPass {
                         }
                     } catch { execution?.check(); }
                 }
-                const limit = offset === 0 ? firstBatchSize : batchSize;
+                const limit = offset < earlyFileCount ? earlyBatchSize : batchSize;
                 const pathsInBatch = paths.slice(offset, offset + limit);
                 offset += pathsInBatch.length;
                 if (pathsInBatch.length) {
@@ -2519,7 +2526,7 @@ export class LibraryExtendedPass {
                     }, { filesAttempted: pathsInBatch.length });
                 }
 
-                if (parentsPending && bundle.cursor === cursor) {
+                if (parentsPending && bundle.cursor === cursor && (offset >= earlyFileCount || offset >= paths.length)) {
                     try {
                         await this.runDeferredExtendedPass(ctx, bundle);
                         parentsPending = qs.parentBodyContinuation?.hasPending?.() === true || qs.deferredTopicsPending === true;

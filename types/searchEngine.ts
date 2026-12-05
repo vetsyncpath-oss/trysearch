@@ -400,16 +400,10 @@ export interface SearchEngineSettings {
      * дефолт после ≥2 недель наблюдения. */
     deepSearchConcentrationMode: boolean;
 
-    /** [ВОЛНА 20 / ZERO-HIT CASCADE — Layer 1→2 ТЕРМИНАЛ] Конвейер вернул
-     * пустой бандл → obsidian substring-скан по обычным заметкам vault
-     * (obsidianScanMarkdownFiles, полка заметочного уровня). Терминальная
-     * точка на выходе gather() закрывает все мёртвые концы (включая 🔍
-     * Force Deep Search). forceLibraryMode=ON → скип (намерение «только
-     * аутлайны»); forceBodySearch обходит гейт ненадёжного якоря (ручное
-     * действие = полная глубина). Дефолт ON — владелец высоко оценил
-     * обсидиан-полку; OFF — терминал без obsidian-слоя (статус-кво v1.9.8).
-     * Миграция data.json не нужна (контракт normalize). */
-    obsidianTerminalFallbackEnabled: boolean;
+    /** Search ordinary vault notes after a library miss. Explicit opt-in.
+     * The old obsidianTerminalFallbackEnabled was on by default, so a stored
+     * true under that key does not imply consent to search outside the library. */
+    vaultNotesFallbackEnabled: boolean;
 
     /**
      * [S2-E / Р5-3 — Спринт 2] Политика REFERENCES-страниц (списки литературы,
@@ -560,7 +554,7 @@ export const DEFAULT_SEARCH_ENGINE_SETTINGS: SearchEngineSettings = {
     // высоко). Слои срабатывают ТОЛЬКО при нулевом результате — обычные
     // запросы платят 0. OFF каждого — канал отката к v1.9.8 побайтово.
     bodyLinearFallbackEnabled: true,
-    obsidianTerminalFallbackEnabled: true,
+    vaultNotesFallbackEnabled: false,
     // [FIX P2-2 / OVERHAUL] Реализация фантомных флагов (дефолт ON =
     // байт-в-байт прежнее поведение, см. докблоки полей выше).
     mapBoost: true,
@@ -623,7 +617,7 @@ const BOOLEAN_FIELDS: Array<keyof SearchEngineSettings> = [
     'relationComparisonRounds', // [ВОЛНА 18-d] сравнение: два раунда поиска
     'articleRoutine', // [ВОЛНА 19] статья-запрос: рутина статей
     'bodyLinearFallbackEnabled', // [ВОЛНА 20] Layer 0→1: кеш 0 hits → линейный стем
-    'obsidianTerminalFallbackEnabled', // [ВОЛНА 20] Layer 1→2: терминальный obsidian-скан
+    'vaultNotesFallbackEnabled',
     'mapBoost',    // [FIX P2-2 / OVERHAUL] map-буст: ранжирующий тир строк карты
     'topicsPass',  // [FIX P2-2 / OVERHAUL] topics-pass: eager-map-канал подгрузки
     'deepSearchConcentrationMode', // [Ф2b / REWORK] концентрационный скоринг (CD/G/L-главы)

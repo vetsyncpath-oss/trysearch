@@ -45,7 +45,7 @@ test('an early text batch runs before domain resolution and the whole corpus is 
     const f = fixture();
     f.cursor.shelf.push({ outlinePath: 'first.md', heading: 'First', retrievalQuality: { status: 'direct' } });
     await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, true);
-    assert.deepEqual(f.calls.map(([lane]) => lane), ['body', 'parent', 'domain', 'body', 'parent', 'body', 'parent', 'parent']);
+    assert.deepEqual(f.calls.map(([lane]) => lane), ['body', 'body', 'parent', 'domain', 'body', 'parent', 'body', 'parent', 'parent']);
     const files = f.calls.filter(([lane]) => lane === 'body').flatMap(([, batch]) => batch);
     assert.deepEqual(files.slice(0, 6), paths.slice(0, 6));
     assert.deepEqual(files.slice(6, 8), paths.slice(-2));
@@ -54,7 +54,7 @@ test('an early text batch runs before domain resolution and the whole corpus is 
     assert.deepEqual(f.cursor.searchCoverage, {
         status: 'complete', filesFinished: 45, filesTotal: 45, bodyUnavailable: 0, parentRemaining: 0,
     });
-    assert.deepEqual([...new Set(f.progressEvents.map(event => event.filesFinished))], [0, 6, 26, 45]);
+    assert.deepEqual([...new Set(f.progressEvents.map(event => event.filesFinished))], [0, 3, 6, 26, 45]);
     assert.deepEqual(f.progressEvents.at(-1), f.cursor.searchCoverage);
 });
 
@@ -64,10 +64,10 @@ test('a failed batch leaves coverage partial and later files still run', async (
     f.host.bodyContour.searchDomainShelfEntries = (...args) =>
         f.calls.length === 0 ? (f.calls.push(['failed']), Promise.reject(Error('read failed'))) : work(...args);
     await f.pass.runLibraryCoverage(f.ctx, f.bundle, f.cursor, false);
-    assert.deepEqual(f.calls.map(([lane]) => lane), ['failed', 'domain', 'body', 'body']);
-    assert.equal(f.cursor.searchCoverage.bodyUnavailable, 6);
+    assert.deepEqual(f.calls.map(([lane]) => lane), ['failed', 'body', 'domain', 'body', 'body']);
+    assert.equal(f.cursor.searchCoverage.bodyUnavailable, 3);
     assert.equal(f.cursor.searchCoverage.status, 'partial');
-    assert.ok(f.progressEvents.some(event => event.filesFinished === 6 && event.bodyUnavailable === 6));
+    assert.ok(f.progressEvents.some(event => event.filesFinished === 3 && event.bodyUnavailable === 3));
     assert.deepEqual(f.progressEvents.at(-1), f.cursor.searchCoverage);
 });
 
@@ -130,7 +130,7 @@ test('the foreground returns before coverage starts and the first batch can popu
     assert.equal(f.pass.maybeLaunchLibraryCoverage(f.qs, f.bundle, {}), true);
     assert.deepEqual(f.calls, []);
     t.mock.timers.tick(0);
-    assert.equal(await firstAddition, 6);
+    assert.equal(await firstAddition, 3);
     assert.deepEqual(f.calls.map(([lane]) => lane), ['body', 'published']);
     f.qs.execution.cancel();
 });

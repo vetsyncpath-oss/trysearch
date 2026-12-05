@@ -27,6 +27,8 @@
 //    работает по чистому вопросу, чтобы не загрязнять поиск.
 // ============================================================================
 
+import type { SearchProgressListener } from '../library/SearchExecution';
+import { resolveSearchEngineSettings } from '../types/searchEngine';
 import type { App, TFile } from 'obsidian';
 import type NoteAIAssistantPlugin from '../main';
 import type { RagScope, SourceRef } from '../types';
@@ -133,6 +135,7 @@ export interface AssembledContext {
 export interface AssemblerState {
     librarySearchScope?: AbortSignal;
     onLibrarySearchStart?: () => void;
+    onLibraryProgress?: SearchProgressListener;
     isLibraryInteractionActive?: () => boolean;
     /** Сырой вопрос пользователя (НЕ finalUserText — без шаблона команды). */
     rawQuestion: string;
@@ -167,8 +170,7 @@ export interface AssemblerState {
     /**
      * [PHASE 2-А / Б1] Ручной RAG — «явный спрос» пользователя (кнопка «RAG»
      * в строке управления чатом). ПОЛИТИКА: RAG — крайняя мера и запускается
-     * ТОЛЬКО по явному запросу: forceGlobalRag (текстовые маркеры «поищи в
-     * библиотеке» → detectLibraryIntent) ИЛИ этот флаг. Автоматический
+     * по явному запросу: forceGlobalRag или этот флаг. Автоматический
      * RAG-фолбэк «library ничего не нашла → запускать RAG» ОТКЛЮЧЁН.
      * Body search / Force Deep Search — НЕ RAG и этой политикой не затронуты.
      */
@@ -366,6 +368,8 @@ export class ContextAssembler {
             // body search) даже при selectedContext='none', если есть запрос и
             // retrievalEnabled. RAG остаётся под wantRetrieval (он дорогой и шумный).
             const allowLibrary = retrievalEnabled && rawQuestion.length > 0;
+            const allowVaultNotes = !state.bookScope && !state.forceLibraryMode
+                && resolveSearchEngineSettings(this.plugin.settings).vaultNotesFallbackEnabled;
 
             DebugLogger.ctx.debug('config', {
                 selectedContext: state.selectedContext,
@@ -405,7 +409,7 @@ export class ContextAssembler {
                 // [P0-FIX-20] Сохраняем searchPath для Notice в ChatView.
                 if (libResult?.searchPath) librarySearchPath = libResult.searchPath;
                 if (libResult?.additionalNotFound) libraryAdditionalNotFound = true;
-                if (libResult?.additionalNotes?.length && !state.bookScope) {
+                if (allowVaultNotes && libResult?.additionalNotes?.length) {
                     const notes = libResult.additionalNotes;
                     const label = 'Дополнительные заметки';
                     const text = label + '\n' + notes.map(n => `[[${n.path}]] · ${n.heading}\n${n.text}`).join('\n\n');
@@ -428,7 +432,8 @@ export class ContextAssembler {
             }
 
             // ── 3. Mentions ────────────────────────────────────────────────────────
-            if (wantRetrieval && !state.bookScope) {
+            if (wantRetrieval && allowVaultNotes && !parts.some(part => part.kind === 'library')) {
+                state.onLibraryProgress?.({ stage: 'notes' });
                 await this.runMentionsStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
                 if (parts.some(p => p.kind === 'mentions')) coverage = 'grounded';
                 DebugLogger.ctx.debug('mentions stage done', {
@@ -438,14 +443,8 @@ export class ContextAssembler {
             }
 
             // ── 4. RAG (фолбэк по длине, до P4 confidence-based) ──────────────────
-            // [PHASE 2-А / Б1] ПОЛИТИКА ВЛАДЕЛЬЦА: RAG — крайняя мера, не
-            // запускается без «спроса». Раньше: ragWillRun = wantRetrieval &&
-            // мало контекста && library/mentions пусты — тихий авто-RAG, когда
-            // библиотека ничего не нашла. Теперь дополнительно требуется
-            // ragAsked = forceGlobalRag (маркеры «в библиотеке» в тексте) ИЛИ
-            // ragManual (кнопка «RAG»). Остальные условия сохранены как
-            // вторичные: «спрос» не запускает RAG, если контент уже найден.
-            const ragAsked = !!(state.forceGlobalRag || state.ragManual || state.forceGlobal);
+            // A library query does not itself request retrieval from the RAG index.
+            const ragAsked = state.forceGlobalRag === true || state.ragManual === true;
             const haveSoFar = textParts.reduce((n, tp) => n + tp.text.length, 0);
             const threshold = opts.ragFallbackThreshold ?? this.DEFAULT_RAG_FALLBACK_THRESHOLD;
             // [FIX] Не запускать RAG если library или mentions уже дали контент.
@@ -460,6 +459,7 @@ export class ContextAssembler {
                 hasLibraryContent, hasMentionsContent,
             });
             if (ragWillRun) {
+                state.onLibraryProgress?.({ stage: 'rag' });
                 await this.runRagStage(state, opts, rawQuestion, seen, parts, textParts, sources, labels);
                 if (parts.some(p => p.kind === 'rag')) coverage = 'grounded';
                 DebugLogger.ctx.debug('rag stage done', {
@@ -621,6 +621,7 @@ export class ContextAssembler {
             state.onLibrarySearchStart?.();
             const libBundle = await lr.gather(rawQuestion, {
                 isInteractionActive: state.isLibraryInteractionActive,
+                onProgress: state.onLibraryProgress,
                 signal: state.signal,
                 cancellationKey: state.libraryCancellationKey,
                 maxHits: opts.libraryMaxHits ?? this.DEFAULT_LIB_HITS,

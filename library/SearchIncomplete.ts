@@ -42,5 +42,5 @@ export function searchIncompleteNotice(value?: SearchIncomplete): string {
     if (reasons.has('book-unavailable')) messages.push('Не удалось прочитать выбранную книгу или её перевод.');
     if (reasons.has('parent-incomplete')) messages.push('Не все найденные главы удалось проверить.');
     if (reasons.has('linear-files') || reasons.has('unindexed-files')) messages.push('Проверены не все доступные файлы переводов.');
-    return messages.length ? `${messages.join(' ')} Результаты поиска могут быть неполными.` : '';
+    return messages.join(' ');
 }

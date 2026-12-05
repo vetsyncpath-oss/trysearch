@@ -109,7 +109,7 @@ test('the outer gather never invokes global fallback, rescue or deferred work fo
   const C = methodClass('library/LibraryRetriever.ts', 'LibraryRetriever', ['gather'], { DebugLogger, TFile });
   const p = new C(); p.searchExecutions = new SearchExecutionRegistry(); p._activeGathers = 0;
   p.beginTrace = () => null; p.endTrace = () => {}; p.buildQueryModeVector = () => ({});
-  p.getSearchEngineSnapshot = () => ({ rescueEnabled: true, obsidianTerminalFallbackEnabled: true });
+  p.getSearchEngineSnapshot = () => ({ rescueEnabled: true, vaultNotesFallbackEnabled: true });
   p.gatherInner = async (_input, _opts, qs) => {
     qs.resolvedConcepts = [concept('rabbit')]; qs.searchIncomplete = { reason: 'book-no-translation', total: 1, remaining: 1 };
     qs.deferredBodySearch = () => { throw Error('unexpected deferred task'); };

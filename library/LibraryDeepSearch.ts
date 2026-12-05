@@ -22,7 +22,7 @@ import { TFile } from 'obsidian';
 import { DebugLogger } from '../DebugLogger';
 import { wbContainsStem, cleanHeadingForScoring, stripPdfWikilinks, scorePageForTerms, buildMatchContextExcerpt } from '../TextUtils';
 import { TranslationIndex, BodyConfirmer } from './BodySearch';
-import { isMainConcept, isLowConfidenceMainAnchor } from '../concepts/ConceptBuilder';
+import { isMainConcept } from '../concepts/ConceptBuilder';
 import type { Concept } from '../concepts/ConceptBuilder';
 import type { BodySearchCache } from './BodySearchCache';
 import type { LibraryBundle, LibraryCursor, ShelfEntry, LibraryGatherOptions, Candidate } from './LibraryRetrieverTypes';
@@ -847,15 +847,7 @@ export class LibraryDeepSearch {
                 const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepResolve-no-heading-match', qs));
                 if (bodyBundle) return bodyBundle;
             }
-            return await awaitSearch(qs.execution, () => this.host.obsidianFallback.tryObsidianSearchFallback(
-                // [PHASE 2-В] Тот же гейт ненадёжного якоря: полный O(vault)
-                // markdown-скан по шумовому слову не оправдан. Явный
-                // forceBodySearch обходит гейт (см. tryDomainThenBodyFallback).
-                // [FIX P1-10/C2.1 / OVERHAUL] Единый every-предикат (см.
-                // isLowConfidenceMainAnchor в ConceptBuilder).
-                (isLowConfidenceMainAnchor(concepts) && !opts.forceBodySearch)
-                    ? [] : concepts,
-                opts, bundle, qs));
+            return bundle;
         }
 
         // Subheading expansion
@@ -1438,12 +1430,7 @@ export class LibraryDeepSearch {
                     const bodyBundle = await awaitSearch(qs.execution, () => this.host.extendedPass.runBodyFallback(concepts, opts, bundle, state.scoreTokens, 'deepExtractPage-empty-page-text', qs));
                     if (bodyBundle) return bodyBundle;
                 }
-                return await awaitSearch(qs.execution, () => this.host.obsidianFallback.tryObsidianSearchFallback(
-                    // [PHASE 2-В] Гейт ненадёжного якоря (см. выше).
-                    // [FIX P1-10/C2.1 / OVERHAUL] Единый every-предикат.
-                    (isLowConfidenceMainAnchor(concepts) && !opts.forceBodySearch)
-                        ? [] : concepts,
-                    opts, bundle, qs));
+                return bundle;
             }
         }
 

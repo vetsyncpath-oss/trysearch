@@ -48,7 +48,7 @@ function gatherHarness(gatherInner){
  });
  const p=new C();Object.assign(p,{
   searchExecutions:new SearchExecutionRegistry(),_activeGathers:0,
-  beginTrace:()=>null,endTrace:()=>{},getSearchEngineSnapshot:()=>({rescueEnabled:false,obsidianTerminalFallbackEnabled:true}),
+  beginTrace:()=>null,endTrace:()=>{},getSearchEngineSnapshot:()=>({rescueEnabled:false,vaultNotesFallbackEnabled:true}),
   gatherInner,finalizeQueryQuality:async b=>b,
   extendedPass:{maybeLaunchDeferredExtendedPass:()=>{}},
  });
@@ -107,4 +107,67 @@ test('an incomplete search cannot record an authoritative not-in-corpus miss',as
  const result=await p.gather('тема');
  assert.equal(result.hits.length,0);assert.equal(result.searchIncomplete.remaining,1);
  assert.equal(recorded.reason,'unmeasured');
+});
+
+test('a persisted legacy default does not opt into ordinary notes', () => {
+ const { normalizeSearchEngineSettings: normalize } = load('types/searchEngine');
+ assert.equal(normalize(undefined).vaultNotesFallbackEnabled, false);
+ assert.equal(normalize({ obsidianTerminalFallbackEnabled: true }).vaultNotesFallbackEnabled, false);
+ const enabled = normalize({ vaultNotesFallbackEnabled: true });
+ assert.equal(normalize(enabled).vaultNotesFallbackEnabled, true);
+});
+
+test('ordinary and forced deep library misses do not launch a vault scan by default', async () => {
+ const p = gatherHarness(async (_input, _opts, qs) => {
+  qs.resolvedConcepts = [{ source: 'редкий термин', terms: ['редкий термин'], isMain: true }];
+  return { note: null, source: 'none', hits: [] };
+ });
+ const { normalizeSearchEngineSettings: normalize } = load('types/searchEngine');
+ p.getSearchEngineSnapshot = () => normalize({ obsidianTerminalFallbackEnabled: true, rescueEnabled: false });
+ p.obsidianFallback = { tryObsidianSearchFallback: () => assert.fail('unexpected vault scan') };
+ const misses = [];
+ p.recordZeroHitOutcome = miss => misses.push(miss);
+ for (const opts of [{}, { deepMode: true }, { forceBodySearch: true }]) {
+  const result = await p.gather('редкий термин', opts);
+  assert.deepEqual(result.hits, []);
+ }
+ assert.equal(misses.length, 3);
+});
+
+test('the chat does not add ordinary note or RAG retrieval to a default library query', async () => {
+ const logger = { group: () => () => {}, debug() {}, info() {}, warn() {} };
+ const Assembler = methodClass('chat/ContextAssembler.ts', 'ContextAssembler', ['assemble'], {
+  DebugLogger: { ctx: logger },
+ });
+ const assembler = new Assembler();
+ const calls = [];
+ assembler.plugin = { settings: { searchEngine: { obsidianTerminalFallbackEnabled: true } } };
+ assembler.runPreStages = async () => calls.push('selected context');
+ assembler.runLibraryStage = async () => {
+  calls.push('library');
+  return { additionalNotes: [{ path: 'Personal/record.md', heading: 'Тема', text: 'текст' }] };
+ };
+ assembler.runMentionsStage = async () => calls.push('mentions');
+ assembler.runRagStage = async () => calls.push('RAG');
+ assembler.joinAndClip = () => '';
+ const state = { rawQuestion: 'поищи в библиотеке редкий термин', selectedContext: 'content', forceGlobalLibrary: true };
+ const bundle = await assembler.assemble(state);
+ assert.deepEqual(calls, ['selected context', 'library']);
+ assert.deepEqual(bundle.sources, []);
+
+ await assembler.assemble({ ...state, ragManual: true }, { ragFallbackThreshold: 100 });
+ assert.equal(calls.at(-1), 'RAG');
+});
+
+test('query anchors ignore ordinary notes even if a note name matches exactly', async () => {
+ const Retriever = methodClass('library/LibraryRetriever.ts', 'LibraryRetriever', ['resolveNote'], { ...load('TextUtils') });
+ const retriever = new Retriever();
+ const files = ['Personal/Термин.md', 'Library/Термин.md', 'Library/Термин обзор.md'].map(path => new TFile(path));
+ retriever.app = {
+  vault: { getMarkdownFiles: () => files },
+  metadataCache: { getFileCache: file => file === files[1] ? { frontmatter: { type: 'note' } } : {} },
+ };
+ assert.equal(await retriever.resolveNote('Термин'), files[2]);
+ files.pop();
+ assert.equal(await retriever.resolveNote('Термин'), null);
 });

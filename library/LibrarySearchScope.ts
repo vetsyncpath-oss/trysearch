@@ -15,12 +15,16 @@ export function translationScopePredicate(scope?: readonly string[]): (path: str
     return path => exact.has(path) || books.has(bookKey(path));
 }
 
+function declaredDocumentKind(meta?: CachedMetadata | null): string {
+    const rawKind = meta?.frontmatter?.['тип'] ?? meta?.frontmatter?.type;
+    return String((Array.isArray(rawKind) ? rawKind[0] : rawKind) ?? '').trim().toLowerCase();
+}
+
 export function isLibraryDocument(path: string, meta?: CachedMetadata | null, tags: readonly string[] = []): boolean {
     if (!/\.md$/i.test(path) || /\.translations\.md$/i.test(path)
         || /(?:^|\/)(?:\.obsidian|templates|шаблоны|translations)(?:\/|$)/i.test(path)) return false;
-    const rawKind = meta?.frontmatter?.['тип'] ?? meta?.frontmatter?.type;
-    const kind = String((Array.isArray(rawKind) ? rawKind[0] : rawKind) ?? '').trim().toLowerCase();
-    if (/^(?:note|заметка)$/.test(kind)) return false;
+    const kind = declaredDocumentKind(meta);
+    if (kind === 'note' || kind === 'заметка') return false;
     if (normalizeFrontmatterKindValue(kind)) return true;
     const fmTags = meta?.frontmatter?.tags;
     const allTags = [...tags, ...(meta?.tags ?? []).map(tag => tag.tag),
@@ -67,6 +71,8 @@ export function librarySourceFiles(host: LibraryRetriever, domains: readonly str
         const path = file.path.toLowerCase();
         if (path.endsWith('.translations.md') || /(^|\/)(?:\.obsidian|templates|шаблоны|translations)(?:\/|$)/i.test(path)) continue;
         const meta = host.app.metadataCache?.getFileCache(file);
+        const kind = declaredDocumentKind(meta);
+        if (kind === 'note' || kind === 'заметка') continue;
         const tags = (host.readTagsByPath?.(file.path) ?? []).map(t => t.replace(/^#/, '').toLowerCase());
         const inLibrary = /(^|\/)(?:library|библиотека)(?:\/|$)/i.test(path);
         const sourceTag = tags.some(t => /^(?:данные_книги|данные_статьи|книга|статья|book|article)(?:\/|$)/i.test(t));

@@ -3962,3 +3962,19 @@ max-width: none;
         max-height: 85vh;
     }
 }
+
+
+@media (prefers-reduced-motion: no-preference) {
+    .ai-chat-view .ai-lib-shelf-awaiting-reveal {
+        opacity: 0;
+    }
+
+    .ai-chat-view .ai-lib-shelf-arrival {
+        animation: nai-shelf-arrival 140ms ease-out;
+    }
+}
+
+@keyframes nai-shelf-arrival {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}

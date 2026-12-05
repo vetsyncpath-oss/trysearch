@@ -139,3 +139,68 @@ test('Force Deep preserves rare-first plan and aborts its body-only pass without
  const pending=h.gatherInner('кролики ретикулоциты',{forceBodySearch:true,execution},{se:{},execution});await entered.promise;
  const rejected=assert.rejects(pending,SearchCancelledError);execution.cancel();await rejected;gate.resolve();
 });
+
+test('foreground progress is deduplicated and background work cannot update it', () => {
+ const {formatSearchProgress} = load('library/SearchCopy');
+ const seen = [];
+ const execution = new SearchExecution(undefined, 8, undefined, value => seen.push(formatSearchProgress(value)));
+ execution.reportProgress('outlines');
+ execution.reportProgress('outlines');
+ execution.reportProgress('related');
+ execution.reportProgress('translations', 2, 10);
+ execution.reportProgress('translations', 3, 10);
+ execution.forkBackground().reportProgress('notes');
+ execution.finishProgress();
+ execution.reportProgress('proof');
+ assert.deepEqual(seen, ['Ищу по оглавлениям…', 'Ищу связанные главы…', 'Обрабатываю переводы PDF · 2/10']);
+});
+
+test('search yields to PDF reading and interaction in Obsidian popout windows', async t => {
+ const {trackSearchWorkspaceInteraction} = load('library/SearchWorkspaceInteraction');
+ const {mapSearchLimited} = load('library/SearchExecution');
+ const workspaceEvents = new Map();
+ const main = new EventTarget(), existing = new EventTarget(), opened = new EventTarget();
+ const makeLeaf = (win, type) => ({ view: { getViewType: () => type, containerEl: { ownerDocument: { defaultView: win } } } });
+ const workspace = {
+  activeLeaf: makeLeaf(main, 'chat'),
+  iterateAllLeaves: cb => cb(makeLeaf(existing, 'markdown')),
+  on(name, cb) { workspaceEvents.set(name, cb); return name; },
+  offref(name) { workspaceEvents.delete(name); },
+ };
+ t.mock.method(Date, 'now', () => time);
+ let time = 0;
+ const stop = trackSearchWorkspaceInteraction(workspace, main);
+ try {
+  const execution = new SearchExecution();
+  time = 1000;
+  assert.equal(execution.isInteractionBusy(), false);
+  existing.dispatchEvent(new Event('wheel'));
+  assert.equal(execution.isInteractionBusy(), true);
+  time = 2000;
+  workspaceEvents.get('window-open')(null, opened);
+  opened.dispatchEvent(new Event('keydown'));
+  assert.equal(execution.isInteractionBusy(), true);
+  let active = 0, peak = 0;
+  const items = await mapSearchLimited([1, 2, 3, 4], 4, async item => {
+   peak = Math.max(peak, ++active);
+   await new Promise(resolve => setTimeout(resolve, 0));
+   --active;
+   return item;
+  }, execution);
+  assert.equal(peak, 2);
+  assert.deepEqual(items, [1, 2, 3, 4]);
+  assert.ok(execution.stats().yields > 0);
+  time = 3000;
+  workspaceEvents.get('window-close')(null, opened);
+  opened.dispatchEvent(new Event('wheel'));
+  assert.equal(execution.isInteractionBusy(), false);
+  workspace.activeLeaf = makeLeaf(existing, 'pdf');
+  workspaceEvents.get('active-leaf-change')();
+  time = 4000;
+  assert.equal(execution.isInteractionBusy(), true);
+ } finally {
+  stop();
+ }
+ assert.equal(workspaceEvents.size, 0);
+ assert.equal(new SearchExecution().isInteractionBusy(), false);
+});

@@ -315,6 +315,7 @@ export class LibraryBodyContour {
         const before = { ...bundle, hits: [...bundle.hits] };
         qs.deferredBodySearch = undefined;
         qs.bodyLinearDeferred = false;
+        qs.execution?.reportProgress?.('translations');
         let bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
         if (opts.bookSearch) {
             const paths = new Set(opts.bookTranslationPaths ?? []);
@@ -338,6 +339,7 @@ export class LibraryBodyContour {
         // cursor.searchPath === 'domain').
         const cursorSearchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0
             ? 'domain' as const : 'body' as const;
+        qs.execution?.reportProgress?.('proof');
         const result = await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
             bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath));
         if (!qs.bodyLinearDeferred) {

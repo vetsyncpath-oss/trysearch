@@ -1,4 +1,5 @@
-import { searchCopy } from '../library/SearchCopy';
+import { formatSearchProgress, searchCopy } from '../library/SearchCopy';
+import type { SearchProgressListener } from '../library/SearchExecution';
 // ============================================================================
 //  ChatVariableResolver.ts
 //
@@ -34,7 +35,7 @@ export interface ResolverContext {
     resolveLibraryVariable: (
         rawQuestion: string,
         activeFile: any,
-        opts: { deepMode: boolean; forceLibraryMode: boolean },
+        opts: { deepMode: boolean; forceLibraryMode: boolean; onProgress?: SearchProgressListener },
     ) => Promise<{ text: string; cursor?: LibraryCursor; searchPath?: string; navStatus?: string }>;
 
     // ── State mutations ────────────────────────────────────────────────────
@@ -105,7 +106,9 @@ export async function resolveChatVariables(
             result = await ctx.resolveLibraryVariable(
                 rawQuestion,
                 ctx.lastActiveFile,
-                { deepMode: true, forceLibraryMode },
+                { deepMode: true, forceLibraryMode,
+                    onProgress: progress => searchNotice.setMessage(formatSearchProgress(progress)),
+                },
             );
             // Diagnostic logging — critical for "library обрывается на полстраницы".
             console.log(

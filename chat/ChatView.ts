@@ -1,4 +1,4 @@
-import { formatSearchNotice, searchCopy } from '../library/SearchCopy';
+import { formatSearchNotice, formatSearchProgress, searchCopy } from '../library/SearchCopy';
 import {
     ItemView,
     WorkspaceLeaf,
@@ -401,7 +401,7 @@ export class ChatView extends ItemView {
     // Устанавливается кнопкой «RAG» в строке управления чатом
     // (ChatControlsBuilder → toggleRag). ПОЛИТИКА: RAG-стейдж (ragManager,
     // embeddings) — крайняя мера и запускается ТОЛЬКО по явному запросу:
-    // эта кнопка ИЛИ текстовые маркеры «в библиотеке» (→ forceGlobalRag).
+    // эта кнопка.
     // Авто-фолбэк «library пусто → RAG» отключён в ContextAssembler.
     // Паттерн — как у _forceLibraryModeNext/_forceBodySearchNext.
     private _forceRagNext: boolean = false;
@@ -1639,6 +1639,7 @@ export class ChatView extends ItemView {
                 this.librarySearchOwner = owner;
                 const result = await this.plugin.resolveLibraryVariable(q, f, {
                     ...opts, signal, cancellationKey: this.librarySearchChannel,
+                    showShelfFollowup: true,
                     isInteractionActive: () => this.isLibraryInteractionActive(),
                 });
                 if (signal.aborted) throw new Error('Search cancelled');
@@ -3522,21 +3523,22 @@ export class ChatView extends ItemView {
             return this.buildLibraryContinuationSystemMessage(rawQuestion, false);
         }
 
-        // Not found → Notice + suggest shelf (Q10).
-        // НЕ whole chapter — user wants specific aspect, not full chapter.
-        new Notice('Не найдено в этой главе. Выберите другую книгу на полке (📚).', 5000);
+        const chapterMiss = searchCopy.chapterMiss(rawQuestion);
+        new Notice(`${chapterMiss} ${searchCopy.searchWholeLibrary}`, 5000);
         DebugLogger.chat?.info?.('[in-chapter word search] NOT found, suggesting shelf', {
             term: rawQuestion,
             cursorBookName: cursor.bookName,
             pagesSearched: cursor.availablePages.length,
         });
 
-        // Build empty-tail sysMsg с инструкцией LLM предложить полку.
-        const o = this.makeGroundingOpts(
-            `[В текущей главе «${cursor.heading}» книги «${cursor.bookName}» не найдено информации по запросу «${rawQuestion}». Сообщи пользователю, что термин не найден в этой главе, и предложи выбрать другую книгу на полке (📚) или нажать 📋 «Новая тема» для свежего поиска.]`,
-            `Литература (в «${cursor.bookName}»): не найдено`,
-        );
-        return { role: 'system', content: buildStableHead(o, this.promptTemplates) + '\n\n' + buildEmptyTail(o, this.promptTemplates) };
+        const opts = this.makeGroundingOpts('', '');
+        const chapterMissInstruction = 'Сообщи, что в проверенных фрагментах главы совпадений нет. '
+            + 'Предложи нажать «Новая тема» для поиска по всей библиотеке.';
+        return {
+            role: 'system',
+            content: [buildStableHead(opts, this.promptTemplates), buildEmptyTail(opts, this.promptTemplates),
+                chapterMissInstruction].join('\n\n'),
+        };
     }
 
     /**
@@ -4199,6 +4201,7 @@ export class ChatView extends ItemView {
         const wantsContinue = this.detectLibraryContinuation(rawQuestion);
 
         if (wantsContinue) {
+            this.updateSearchLoadingText(this.activeBotMsgId, formatSearchProgress({ stage: 'chapter' }));
             sysMsg = await this.buildLibraryContinuationSystemMessage(rawQuestion, false);
         }
 
@@ -4360,6 +4363,7 @@ export class ChatView extends ItemView {
 
                 if (effectiveIntent.kind === 'in-chapter-word-search') {
                     // [PR-23] In-chapter word search path.
+                    this.updateSearchLoadingText(this.activeBotMsgId, formatSearchProgress({ stage: 'chapter' }));
                     sysMsg = await this.buildInChapterWordSearchSystemMessage(rawQuestion);
                     // [HYBRID-CONTEXT] В sticky режиме — augment с разрешением истории
                     if (sysMsg && this.cursorStickiness === 'sticky') {
@@ -4378,6 +4382,7 @@ export class ChatView extends ItemView {
                             ...this.libraryCursor,
                             availablePages: this.libraryCursor.availablePages.slice(0, 10),
                         };
+                        this.updateSearchLoadingText(this.activeBotMsgId, formatSearchProgress({ stage: 'chapter' }));
                         let searchResult = await lr.searchWithinChapter(limitedCursor, rawQuestion);
                         if (!searchResult.found) {
                             // [Q-3A step 1] LLM sub-query для расширенных aliases
@@ -4459,13 +4464,8 @@ export class ChatView extends ItemView {
                                 );
                                 // Fall through to Path 3 (fresh search via ContextAssembler)
                             } else {
-                                // [STICKY-MODE] Notice с 3 вариантами действий,
-                                // курсор НЕ сбрасывается.
                                 new Notice(
-                                    `В текущей главе не найдено: «${subjectWord}».\n\n` +
-                                    `• Нажмите «Новая тема» (📋) для свежего поиска\n` +
-                                    `• Нажмите «Сгенерировать темы» для подсказок\n` +
-                                    `• Выберите другую книгу на полке (📚)`,
+                                    `${searchCopy.chapterMiss(subjectWord)} ${searchCopy.searchWholeLibrary}`,
                                     8000
                                 );
                                 // Build empty continuation message — LLM gets current context
@@ -5173,7 +5173,7 @@ export class ChatView extends ItemView {
             }
 
             // [v1.2.2] Search phase complete — switch loading text to "Генерирую ответ..."
-            this.updateUIMessage(botMsgId, 'Генерирую ответ...', true);
+            this.updateSearchLoadingText(botMsgId, 'Генерирую ответ…');
 
             // Budget messages
             // [v7/C6] Dynamic budget based on provider's context window.
@@ -5481,6 +5481,9 @@ export class ChatView extends ItemView {
         const owner = this.activeBotMsgId;
         const state: AssemblerState = {
             onLibrarySearchStart: () => { this.librarySearchOwner = owner; },
+            onLibraryProgress: progress => {
+                if (!signal?.aborted) this.updateSearchLoadingText(owner, formatSearchProgress(progress));
+            },
             librarySearchScope: this.librarySearchScope.signal,
             isLibraryInteractionActive: () => this.isLibraryInteractionActive(),
             signal,
@@ -5495,9 +5498,6 @@ export class ChatView extends ItemView {
             bookScope,
             // [G2] Разделение forceGlobal.
             forceGlobalLibrary: libIntent || isSubject || !!explicitTheme,
-            forceGlobalRag: libIntent,  // только при явном library intent
-            // [PHASE 2-А / Б1] Ручной RAG — «явный спрос» кнопкой. Единственные
-            // два способа запустить RAG-стейдж: этот флаг и forceGlobalRag выше.
             ragManual: this._forceRagThisSend === true,
             retrievalEnabled: (librarySearchEnabled || !!bookScope) && !this.isAgentMode,
             // [DEEP] deepMode для стандартного чата:
@@ -5536,7 +5536,10 @@ export class ChatView extends ItemView {
             return { role: 'system', content: '' };
         }
 
-        const searchNotice = formatSearchNotice(assembled.searchPath, assembled.searchIncomplete);
+        const searchNotice = formatSearchNotice(assembled.searchPath, assembled.searchIncomplete, {
+            answeringFromLibrary: !!assembled.libraryFirstHit && !!assembled.libraryText?.trim(),
+            cursor: assembled.libraryCursor,
+        });
         if (searchNotice) new Notice(searchNotice, 6000);
 
         // [FIX CV-1] Заменяем 3 ручных обновления (lastRoutedSources, lastLibraryFooter,
@@ -5553,8 +5556,7 @@ export class ChatView extends ItemView {
             const addTerms = this.libraryCursor?.additionalConcepts
                 ?.flatMap(c => c.terms).slice(0, 3).join(', ') ?? '';
             if (addTerms) new Notice(
-                `В проверенном тексте главы совпадений по теме «${addTerms}» пока нет. ` +
-                `Попробуйте выбрать другую книгу на полке (📚) или загрузить «Вся глава» (📖).`,
+                `${searchCopy.chapterMiss(addTerms)} ${searchCopy.searchWholeLibrary}`,
                 6000
             );
             // Clean up flag from cursor to avoid repeat Notices
@@ -6261,6 +6263,17 @@ export class ChatView extends ItemView {
         }
         // Если есть сообщения, но без libraryContext — не меняем state.
         // Caller (retry/edit) установит его явно.
+    }
+
+    private updateSearchLoadingText(id: string | null, text: string): void {
+        if (!id || this.activeBotMsgId !== id || !this.isProcessing) return;
+        const message = this.messages.find(item => item.id === id);
+        if (!message?.isLoading || message.content === text) return;
+        message.content = text;
+        const content = this.messagesContainer.querySelector(`[data-id="${id}"] .ai-msg-content`);
+        if (!content) return;
+        this.renderTokens.set(id, (this.renderTokens.get(id) ?? 0) + 1);
+        content.textContent = text;
     }
 
     private updateUIMessage(id: string, newContent: string, isLoading: boolean = true) {

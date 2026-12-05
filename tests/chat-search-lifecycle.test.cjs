@@ -193,3 +193,23 @@ test('an empty deep search restores the previous cursor, preserving newly publis
     assert.equal(chat.libraryCursor, shelfOnly);
     assert.equal(chat.libraryAbortSnapshot, null);
 });
+
+test('loading status updates text in place and ignores another or finished message', () => {
+    const Chat = methodClass('chat/ChatView.ts', 'ChatView', ['updateSearchLoadingText']);
+    const content = { textContent: 'Ищу информацию…' };
+    const message = { id: 'current', isLoading: true, content: content.textContent };
+    const chat = Object.assign(new Chat(), {
+        activeBotMsgId: 'current', isProcessing: true, messages: [message],
+        renderTokens: new Map(),
+        messagesContainer: { querySelector: () => content },
+    });
+    chat.updateSearchLoadingText('old', 'Устаревший поиск');
+    assert.equal(content.textContent, 'Ищу информацию…');
+    chat.updateSearchLoadingText('current', 'Ищу по оглавлениям…');
+    assert.equal(content.textContent, 'Ищу по оглавлениям…');
+    assert.equal(message.content, content.textContent);
+    assert.equal(chat.renderTokens.get('current'), 1);
+    message.isLoading = false;
+    chat.updateSearchLoadingText('current', 'Позднее событие');
+    assert.equal(content.textContent, 'Ищу по оглавлениям…');
+});

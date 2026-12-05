@@ -1,4 +1,4 @@
-import { awaitSearch, mapSearchLimited } from './SearchExecution';
+import { awaitSearch, mapSearchLimited, SearchExecution } from './SearchExecution';
 import { chapterCandidatePages, collectChapterMatches, type ChapterSearchOptions, type ChapterEvidence } from './ChapterSearch';
 // ============================================================================
 //  BodySearch.ts — линейный body-поиск + body-подтверждение deep-хитов.
@@ -552,12 +552,16 @@ export class TranslationIndex {
             content = await this.app.vault.cachedRead(file);
         } catch { return null; }
 
+        if (!isCurrent()) return null;
+        const execution = new SearchExecution();
         const contentHash = cyrb53(content);
-        const pages = this.parsePages(content);
+        const pages = await this.parsePages(content, execution);
         const pdfPath = this.extractPdfPath(content);
 
         const allTerms = new Set<string>();
         for (const { ru, en } of pages.values()) {
+            if (!isCurrent()) return null;
+            if (execution.needsYield()) await execution.yield();
             const combined = (ru + ' ' + en).toLowerCase();
             // minLen=3 — синхронизировано с MIN_TERM_LEN (TextUtils):
             // 3-символьные термины («пцр», «алт», «зуб») индексируются И
@@ -590,7 +594,7 @@ export class TranslationIndex {
      * Разбор всех секций `## Page N` из .translations.md.
      * Возвращает Map<номер страницы, PageText{ru, en}>.
      */
-    private parsePages(content: string): Map<number, PageText> {
+    private async parsePages(content: string, execution = new SearchExecution()): Promise<Map<number, PageText>> {
         const pages = new Map<number, PageText>();
         // Толерантный regex — переживает хвостовые пробелы, лишние пробелы и
         // текст после номера ('## Page 12 ' или '##  Page  12 (index)');
@@ -599,6 +603,7 @@ export class TranslationIndex {
         const matches = [...content.matchAll(pageRegex)];
 
         for (let i = 0; i < matches.length; i++) {
+            if (execution.needsYield()) await execution.yield();
             const pageNum = parseInt(matches[i][1], 10);
             if (isNaN(pageNum)) continue;
 
@@ -705,6 +710,7 @@ export class TranslationIndex {
         // (modify/delete/rename) → gen не совпадёт при фиксации → прерываемся,
         // не пишем устаревшее и не ставим fileTermsBuilt = true.
         const myGen = this.fileTermsGen;
+        const execution = new SearchExecution();
 
         const allPaths = this.getAllTransPaths();
 
@@ -741,13 +747,15 @@ export class TranslationIndex {
                 try {
                     const content = await this.app.vault.cachedRead(file);
                     const hash = cyrb53(content);
-                    const pages = this.parsePages(content);
+                    const pages = await this.parsePages(content, execution);
                     const allTerms = new Set<string>();
                     for (const { ru, en } of pages.values()) {
+                    if (execution.needsYield()) await execution.yield();
                         for (const t of tokenize((ru + ' ' + en).toLowerCase(), 3)) {
                             allTerms.add(t);
                         }
                     }
+                    if (myGen !== this.fileTermsGen || this.warmupAborted) return;
                     this.fileTermsCache.set(path, allTerms);
                     this.fileHashes.set(path, hash);
                 } catch { /* skip */ }
@@ -786,13 +794,15 @@ export class TranslationIndex {
                 const hash = cyrb53(content);
                 if (this.fileHashes.get(path) === hash) { builtCount++; continue; }
 
-                const pages = this.parsePages(content);
+                const pages = await this.parsePages(content, execution);
                 const allTerms = new Set<string>();
                 for (const { ru, en } of pages.values()) {
+                    if (execution.needsYield()) await execution.yield();
                     for (const t of tokenize((ru + ' ' + en).toLowerCase(), 3)) {
                         allTerms.add(t);
                     }
                 }
+                if (myGen !== this.fileTermsGen || this.warmupAborted) return;
                 this.fileTermsCache.set(path, allTerms);
                 this.fileHashes.set(path, hash);
                 builtCount++;
@@ -883,7 +893,8 @@ export class TranslationIndex {
             totalFiles: allPaths.length,
         });
 
-        for (const { p } of scored) {
+        for (const [index, { p }] of scored.entries()) {
+            execution?.reportProgress?.('vocabulary', index, scored.length);
             execution?.check();
             if (myGen !== this.fileTermsGen) return; // инвалидировано в процессе
             const file = this.app.vault.getAbstractFileByPath(p);
@@ -895,15 +906,18 @@ export class TranslationIndex {
                 if (myGen !== this.fileTermsGen) return;
                 const hash = cyrb53(content);
                 if (this.fileHashes.get(p) !== hash) {
-                    const pages = this.parsePages(content);
+                    const pages = await this.parsePages(content, execution);
                     const allTerms = new Set<string>();
                     for (const { ru, en } of pages.values()) {
+                        if (execution?.needsYield()) await execution.yield();
                         for (const t of tokenize((ru + ' ' + en).toLowerCase(), 3)) {
                             // [KS-3 / память] интернинг — строки разделяются
                             // между файлами (70–80% пересечения словарей).
                             allTerms.add(internToken(this.tokenVocabulary, t));
                         }
                     }
+                    if (myGen !== this.fileTermsGen) return;
+                    execution?.check();
                     this.fileTermsCache.set(p, allTerms);
                     this.fileHashes.set(p, hash);
                 }
@@ -917,25 +931,28 @@ export class TranslationIndex {
      * ключ ∪ стем-совпадение — прежняя семантика Фазы 1, вынесена в метод
      * для переиспользования L0-доборкой).
      */
-    private scoreFilesFromTermsCache(
+    private async scoreFilesFromTermsCache(
         concepts: ReadonlyArray<{ terms: string[]; abbreviations?: string[] }>,
         fileScores: Map<string, number>,
         scopeFiles?: readonly string[],
         exactScopeFiles?: readonly string[],
-    ): void {
+        execution?: SearchExecution,
+    ): Promise<void> {
         // This cache knows file-level vocabulary, not positions. A synthetic
         // posting page is only a recall-preserving candidate filter; phase 2
         // still verifies phrase adjacency and all required concepts on real text.
         const candidatePage = [1];
         const inScope = translationScopePredicate(scopeFiles);
-        for (const [path, tokens] of this.fileTermsCache) {
+        for (const [path, tokens] of [...this.fileTermsCache]) {
             if (!inScope(path)) continue;
             const postings = new Map<string, number[]>();
             for (const token of tokens) {
+                if (execution?.needsYield()) await execution.yield();
                 const word = foldYo(token.toLowerCase());
                 postings.set(word, candidatePage);
                 postings.set(searchTermKey(word), candidatePage);
             }
+            if (this.fileTermsCache.get(path) !== tokens) continue;
             for (const concept of concepts) {
                 const hasShortAcronym = concept.terms.some(term => term.trim().length === 2
                     && (concept.abbreviations ?? []).some(a => foldYo(a.trim().toLowerCase()) === foldYo(term.trim().toLowerCase())));
@@ -1145,13 +1162,13 @@ export class TranslationIndex {
                 if (remainingBudget > 0) {
                     await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(l0MissingConcepts, remainingBudget, opts.scopeFiles, opts.execution, opts.exactScopeFiles));
                 }
-                this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores, opts.scopeFiles);
+                await this.scoreFilesFromTermsCache(l0MissingConcepts, fileScores, opts.scopeFiles, undefined, opts.execution);
             }
             if (unknown.length) {
                 // L0 missed these paths entirely. Recompute their score from
                 // all concepts, without double-counting l0MissingConcepts.
                 for (const path of unknown) fileScores.delete(path);
-                this.scoreFilesFromTermsCache(concepts, fileScores, unknown, opts.exactScopeFiles);
+                await this.scoreFilesFromTermsCache(concepts, fileScores, unknown, opts.exactScopeFiles, opts.execution);
                 reportIncomplete('unindexed-files', unknown);
             }
             if (l0MissingConcepts.length) reportIncomplete('linear-files', allScopedPaths);
@@ -1164,7 +1181,7 @@ export class TranslationIndex {
             await awaitSearch(opts.execution, () => this.buildFileTermsForCandidates(concepts,
                 opts.fullScan ? Number.MAX_SAFE_INTEGER : opts.maxFilesToScan ?? LINEAR_L1_MAX_FILES_DEFAULT,
                 opts.scopeFiles, opts.execution, opts.exactScopeFiles));
-            this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles, opts.exactScopeFiles);
+            await this.scoreFilesFromTermsCache(concepts, fileScores, opts.scopeFiles, opts.exactScopeFiles, opts.execution);
             reportIncomplete('linear-files', allScopedPaths);
         }
 
@@ -1227,8 +1244,10 @@ export class TranslationIndex {
             // Keep request memory bounded even if multiple rescue variants run.
             while (opts.linearScanMemo!.size > 8) opts.linearScanMemo!.delete(opts.linearScanMemo!.keys().next().value!);
         }
+        const scanTotal = scopedCandidateFiles.length;
         for (const [fileIndex, path] of scopedCandidateFiles.entries()) {
             opts.execution?.check();
+            opts.execution?.reportProgress?.('translations', fileIndex, scanTotal);
             if (opts.execution?.needsYield()) await opts.execution.yield();
 
             if (!opts.bookSearch && !opts.fullScan && !chapterMode && matches.length >= maxResults * 5) {

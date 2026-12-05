@@ -9,7 +9,7 @@ const concepts=[
 function fixture(content){
  const {finalizeShelfScores}=load('library/LibraryShelfFinalizer');
  const C=methodClass('library/LibraryObsidianFallback.ts','LibraryObsidianFallback',
-  ['obsidianScanMarkdownFiles','obsidianBuildResult'],{...u,...load('library/LibrarySearchScope'),DebugLogger,TFile,finalizeShelfScores,newCursorId:()=> 'test',LIBRARY_CURSOR_VERSION:3});
+  ['obsidianScanMarkdownFiles','obsidianBuildResult','tryObsidianSearchFallback'],{...u,...load('library/LibrarySearchScope'),DebugLogger,TFile,finalizeShelfScores,newCursorId:()=> 'test',LIBRARY_CURSOR_VERSION:3});
  const instance=new C(),file=new TFile('Library/note.md');
  instance.host={app:{vault:{getMarkdownFiles:()=>[file],cachedRead:async()=>content}},kindCache:new Map(),readTagsByPath:()=>['данные_книги']};
  return instance;
@@ -51,4 +51,26 @@ test('a verified local section retains a relevant grandparent through the final 
 test('new parent closes the old hierarchy and preamble, frontmatter and fenced headings stay separate',async()=>{
  const content='---\ntags: [диабет]\n---\nВводный текст.\n\n# Диабет\n\nОбщая информация.\n\n# Нефрит\n\n```markdown\n## Диабет\n```\nПротеинурия при нефрите.';
  assert.deepEqual(await fixture(content).obsidianScanMarkdownFiles(concepts),[]);
+});
+
+test('ordinary vault notes are searched only with explicit opt-in and outside a pinned scope', async () => {
+ const instance = fixture('# Диабет\n\nПротеинурия обнаруживается при диагностике.');
+ const files = ['Personal/record.md', 'Personal/Templates/example.md', 'Personal/book.translations.md']
+   .map(path => new TFile(path));
+ const read = [];
+ const originalRead = instance.host.app.vault.cachedRead;
+ instance.host.app.vault.getMarkdownFiles = () => files;
+ instance.host.app.vault.cachedRead = file => { read.push(file.path); return originalRead(file); };
+ const initial = { note: null, hits: [], source: 'none' };
+ const fallback = (se, opts = {}) => instance.tryObsidianSearchFallback(concepts, opts, initial, { se });
+ assert.equal(await fallback({ obsidianTerminalFallbackEnabled: true }, { forceBodySearch: true }), initial);
+ assert.equal(await fallback({ vaultNotesFallbackEnabled: false }), initial);
+ assert.equal(await fallback({ vaultNotesFallbackEnabled: true }, { forceBook: files[0].path }), initial);
+ assert.equal(await fallback({ vaultNotesFallbackEnabled: true }, { forceLibraryMode: true, forceBodySearch: true }), initial);
+ assert.deepEqual(read, []);
+
+ const result = await fallback({ vaultNotesFallbackEnabled: true });
+ assert.equal(result.searchPath, 'obsidian');
+ assert.equal(result.hits[0].filePath, 'Personal/record.md');
+ assert.deepEqual(read, ['Personal/record.md']);
 });
