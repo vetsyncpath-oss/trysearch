@@ -10,6 +10,16 @@ class Element {
   createDiv(opts = {}) {
     const child = new Element(opts.cls, opts.text); child.parent = this; this.children.push(child); return child;
   }
+  get classList() {
+    return {
+      add: cls => { this.cls += ' ' + cls; },
+      remove: cls => { this.cls = this.cls.split(/\s+/).filter(value => value !== cls).join(' '); },
+    };
+  }
+  insertBefore(child, before) {
+    this.children = this.children.filter(node => node !== child);
+    this.children.splice(this.children.indexOf(before), 0, child);
+  }
   createSpan(opts = {}) { return this.createDiv(opts); }
   createEl(_tag, opts = {}) { return this.createDiv(opts); }
   addEventListener(name, cb) { this.listeners[name] = cb; }
@@ -31,15 +41,17 @@ class Element {
   getBoundingClientRect() {
     const list = this.closest('.ai-lib-shelf-list-container');
     if (!list || list === this) return { top: 0, bottom: 100 };
-    const top = list.all('ai-lib-shelf-entry').indexOf(this) * 20 - (list.scrollTop || 0);
-    return { top, bottom: top + 20 };
+    const rows = list.all('ai-lib-shelf-entry');
+    const descendants = this.closest('.ai-lib-shelf-entry') === this ? [this] : this.all('ai-lib-shelf-entry');
+    const top = rows.indexOf(descendants[0]) * 20 - (list.scrollTop || 0);
+    return { top, bottom: top + 20 * descendants.length };
   }
   empty() { this.children = []; }
   get textContent() { return this.text; }
   set textContent(value) { this.text = value; }
   setText(value) { this.text = value; }
   remove() { this.isConnected = false; if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
-  contains() { return false; }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   focus() {}
 }
 const Notice = class { constructor() {} };
@@ -48,14 +60,23 @@ const UI = methodClass('library/LibraryUIController.ts', 'LibraryUIController', 
   'shelfCoverageLabel', 'updateShelfCoverageStatus',
 ], { Notice, shelfDisplayText, HTMLElement: Element });
 
-function setupDropdown() {
+function setupDropdown({ observe = false, reducedMotion = false } = {}) {
   const previous = { window: global.window, document: global.document, now: Date.now };
   const timers = new Map(), documentListeners = new Map();
   let next = 0, now = 10_000;
+  const observed = new Set();
+  let notifyIntersection;
   Date.now = () => now;
   global.window = {
     setTimeout(fn, delay) { timers.set(++next, { fn, at: now + delay }); return next; },
     clearTimeout(id) { timers.delete(id); },
+    matchMedia: () => ({ matches: reducedMotion }),
+    IntersectionObserver: observe ? class {
+      constructor(notify) { notifyIntersection = notify; }
+      observe(node) { observed.add(node); }
+      unobserve(node) { observed.delete(node); }
+      disconnect() { observed.clear(); }
+    } : undefined,
   };
   global.document = {
     addEventListener(name, fn) { documentListeners.set(name, fn); },
@@ -93,6 +114,7 @@ function setupDropdown() {
   const inputText = text => { input.value = text; input.listeners.input(); };
   const list = dropdown.querySelector('.ai-lib-shelf-list-container');
   return { restore, ui, live, root, dropdown, input, key, inputText, entry, list, advance, timers, documentListeners,
+    observed, intersect: (target, isIntersecting) => notifyIntersection?.([{target, isIntersecting}]),
     rendered: () => rendered, switched: () => switched };
 }
 
@@ -188,7 +210,7 @@ test('new matches arrive in groups of up to three and reopening uses the ranked 
     assert.equal(f.dropdown.all('rendered').length, 8);
     f.ui.activeShelfDropdown.renderList();
     assert.equal(f.dropdown.all('rendered')[0].text, 'Alpha');
-    assert.equal(f.dropdown.all('ai-lib-shelf-live-row').length, 7);
+    assert.equal(f.dropdown.all('ai-lib-shelf-book-group').length, 1);
     assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 0);
 
     f.ui.closeShelfDropdown();
@@ -196,6 +218,50 @@ test('new matches arrive in groups of up to three and reopening uses the ranked 
     const reopened = f.root.querySelector('.ai-lib-shelf-dropdown');
     assert.equal(reopened.all('rendered')[0].text, 'Match 1');
     assert.equal(reopened.all('ai-lib-shelf-arrival').length, 0);
+  } finally { f.restore(); }
+});
+
+test('quiet arrivals merge into existing offscreen groups or insert before a lower-ranked offscreen group', () => {
+  const f = setupDropdown({ observe: true });
+  try {
+    const book = (heading, page, path) => ({ ...f.entry(heading, page), outlinePath: path, bookName: path });
+    const visible = Array.from({ length: 5 }, (_, index) => book(`Visible ${index + 1}`, index + 1, 'visible.md'));
+    const offscreen = book('Other chapter', 6, 'offscreen.md');
+    const last = book('Last chapter', 7, 'last.md');
+    f.live.shelf = [...visible, offscreen, last];
+    f.ui.activeShelfDropdown.renderList();
+    const before = f.dropdown.all('rendered');
+    const better = book('New book chapter', 8, 'new.md');
+    const sameBook = book('New chapter in existing book', 9, 'offscreen.md');
+    f.live.shelf = [better, ...visible, offscreen, sameBook, last];
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 2);
+    f.advance(80);
+    const after = f.dropdown.all('rendered');
+    assert.deepEqual(after.slice(0, 5), before.slice(0, 5));
+    assert.deepEqual(after.slice(5).map(row => row.text), [better.heading, offscreen.heading, sameBook.heading, last.heading]);
+    assert.equal(after[6], before[5]);
+    assert.equal(after[7].parent, after[6].parent);
+    assert.equal(f.observed.size, 2);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 0);
+    f.intersect(after[5], false);
+    assert.ok(f.observed.has(after[5]));
+    f.intersect(after[5], true);
+    assert.equal(f.observed.has(after[5]), false);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival')[0], after[5]);
+    f.ui.closeShelfDropdown();
+    assert.equal(f.observed.size, 0);
+  } finally { f.restore(); }
+});
+
+test('reduced motion reveals appended shelf results immediately', () => {
+  const f = setupDropdown({ observe: true, reducedMotion: true });
+  try {
+    f.live.shelf = [...f.live.shelf, f.entry('New chapter', 2)];
+    f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 1);
+    f.advance(80);
+    assert.equal(f.observed.size, 0);
+    assert.equal(f.dropdown.all('ai-lib-shelf-arrival').length, 0);
+    assert.equal(f.dropdown.all('rendered').length, 2);
   } finally { f.restore(); }
 });
 

@@ -3964,11 +3964,11 @@ max-width: none;
 }
 
 
-.ai-chat-view .ai-lib-shelf-live-row {
-    margin-top: var(--nai-space-1, 4px);
-}
-
 @media (prefers-reduced-motion: no-preference) {
+    .ai-chat-view .ai-lib-shelf-awaiting-reveal {
+        opacity: 0;
+    }
+
     .ai-chat-view .ai-lib-shelf-arrival {
         animation: nai-shelf-arrival 140ms ease-out;
     }

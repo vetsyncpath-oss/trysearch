@@ -1410,19 +1410,29 @@ export class LibraryUIController {
                 : `Записей на полке: ${total} (${visited} посещено)`);
         };
         let moreButton: HTMLButtonElement | undefined;
-        let liveRows: HTMLElement | undefined;
-        const liveKeys = new Set<string>();
-        let opened = false;
-        const renderLiveRow = (entry: ShelfEntry, index: number, footer: LibraryFooter, animate: boolean) => {
-            if (!liveRows) {
-                liveRows = listContainer.createDiv({ cls: 'ai-lib-shelf-live-matches' });
-                liveRows.createDiv({ cls: 'ai-lib-shelf-kind-title', text: 'Новые совпадения' });
+        const groups = new Map<string, HTMLElement>();
+        const groupKey = (entry: ShelfEntry) => JSON.stringify([
+            entry.hasTranslation === false ? 'untranslated' : entry.kind === 'article' ? 'article' : 'book',
+            entry.outlinePath || entry.bookName,
+        ]);
+        const Observer = ownerWindow.IntersectionObserver;
+        let arrivalObserver: IntersectionObserver | undefined;
+        const revealWhenVisible = (row: HTMLElement) => {
+            if (ownerWindow.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+            if (!Observer) {
+                row.classList.add('ai-lib-shelf-arrival');
+                return;
             }
-            const group = liveRows.createDiv({
-                cls: animate ? 'ai-lib-shelf-live-row ai-lib-shelf-arrival' : 'ai-lib-shelf-live-row',
-            });
-            group.createDiv({ cls: 'ai-lib-shelf-group-name', text: entry.bookName });
-            this.renderShelfEntry(group, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
+            arrivalObserver ??= new Observer(items => {
+                for (const item of items) {
+                    if (!item.isIntersecting) continue;
+                    item.target.classList.remove('ai-lib-shelf-awaiting-reveal');
+                    item.target.classList.add('ai-lib-shelf-arrival');
+                    arrivalObserver?.unobserve(item.target);
+                }
+            }, { root: listContainer });
+            row.classList.add('ai-lib-shelf-awaiting-reveal');
+            arrivalObserver.observe(row);
         };
         const updatePagination = () => {
             const remaining = searchState.filteredIndices.length - visibleCount;
@@ -1479,6 +1489,25 @@ export class LibraryUIController {
             refreshTimer = undefined;
         };
 
+        const renderBookHeader = (parent: any, outlinePath: string, bookName: string) => {
+            const header = parent.createDiv({ cls: 'ai-lib-shelf-group-header ai-lib-shelf-book-header' });
+            header.createDiv({ cls: 'ai-lib-shelf-group-name ai-lib-shelf-book-name', text: bookName });
+            if (!outlinePath) return;
+            // [ITER-3] Guard сохранён из codex-варианта: view частичного
+            // репо может не иметь prepareBookSearch (тестовый DOM и т.п.).
+            if (typeof (this.view as any).prepareBookSearch !== 'function') return;
+            // Только native title: aria-label в Obsidian даёт вторую, собственную подсказку.
+            const button = header.createEl('button', { cls: 'ai-lib-shelf-book-search clickable-icon',
+                attr: { type: 'button', title: 'Искать в этой книге' } });
+            // Не лупа: лупа уже у фильтра полки и у глубокого поиска.
+            setIcon(button, 'crosshair');
+            button.onclick = (event: MouseEvent) => {
+                event.stopPropagation();
+                (this.view as any).prepareBookSearch(outlinePath, bookName);
+                close();
+            };
+        };
+
         // User-driven filtering renders immediately. A background flush preserves
         // the visible row and never scrolls to the keyboard selection.
         const renderList = (preserveScroll = true) => {
@@ -1494,8 +1523,6 @@ export class LibraryUIController {
                 if (latest) shelf.push(latest);
                 byKey.delete(key);
             }
-            if (opened) for (const key of byKey.keys()) liveKeys.add(key);
-            opened = true;
             shelf.push(...byKey.values());
             const currentEntry = current[liveFooter.shelfCurrentIndex];
             const footer = { ...liveFooter, shelfCurrentIndex: currentEntry ? shelf.indexOf(currentEntry) : -1 };
@@ -1509,16 +1536,17 @@ export class LibraryUIController {
             searchState.filteredIndices = queryLow ? shelf.map((entry, index) => ({
                 index,
                 score: filterScore(entry, queryLow),
-                live: Number(liveKeys.has(entryIdentity(entry))),
             })).filter(item => item.score > 0)
-                .sort((a, b) => a.live - b.live || b.score - a.score)
+                .sort((a, b) => b.score - a.score)
                 .map(item => item.index) : shelf.map((_, index) => index);
             searchState.selectedIdx = selected
                 ? searchState.filteredIndices.indexOf(indexOfEntry(shelf, selected))
                 : queryLow && searchState.filteredIndices.length ? 0 : -1;
             renderedShelf = shelf;
+            arrivalObserver?.disconnect();
+            groups.clear();
             listContainer.empty();
-            emptyState = moreButton = liveRows = undefined;
+            emptyState = moreButton = undefined;
 
             // [SHELF-DD-REDESIGN] Заголовок с иконкой темы (lucide) вместо
             // эмодзи: цвет и размер следуют теме Obsidian и единому стилю
@@ -1545,7 +1573,7 @@ export class LibraryUIController {
             if (!searchState.query) {
                 const topMatches = shelf
                     .map((entry, index) => ({ entry, index }))
-                    .filter(({ entry }) => entry.isTopMatch === true && !liveKeys.has(entryIdentity(entry)))
+                    .filter(({ entry }) => entry.isTopMatch === true)
                     .sort((a, b) => b.entry.score - a.entry.score);
 
                 if (topMatches.length > 0 && shelf.length > 10) {
@@ -1563,8 +1591,7 @@ export class LibraryUIController {
             // записей; «Показать ещё» внизу списка догружает порцию.
             const anchorPosition = anchor ? searchState.filteredIndices.indexOf(indexOfEntry(shelf, anchor)) : -1;
             if (anchorPosition >= visibleCount) visibleCount = Math.ceil((anchorPosition + 1) / pageSize) * pageSize;
-            const visible = searchState.filteredIndices.slice(0, visibleCount);
-            const visibleIndices = visible.filter(index => !liveKeys.has(entryIdentity(shelf[index])));
+            const visibleIndices = searchState.filteredIndices.slice(0, visibleCount);
             const filteredEntries = visibleIndices
                 .map(idx => ({ entry: shelf[idx], index: idx }))
                 .filter(({ entry }) => entry.hasTranslation !== false);
@@ -1606,27 +1633,10 @@ export class LibraryUIController {
             // «Поиск в книге» — ghost-иконка справа, видимая по hover/focus
             // (на touch всегда). Эмодзи 📖 в имени заменены lucide-иконкой
             // секции: цвет и размер следуют теме Obsidian.
-            const renderBookHeader = (parent: any, outlinePath: string, bookName: string) => {
-                const header = parent.createDiv({ cls: 'ai-lib-shelf-group-header ai-lib-shelf-book-header' });
-                header.createDiv({ cls: 'ai-lib-shelf-group-name ai-lib-shelf-book-name', text: bookName });
-                if (!outlinePath) return;
-                // [ITER-3] Guard сохранён из codex-варианта: view частичного
-                // репо может не иметь prepareBookSearch (тестовый DOM и т.п.).
-                if (typeof (this.view as any).prepareBookSearch !== 'function') return;
-                // Только native title: aria-label в Obsidian даёт вторую, собственную подсказку.
-                const button = header.createEl('button', { cls: 'ai-lib-shelf-book-search clickable-icon',
-                    attr: { type: 'button', title: 'Искать в этой книге' } });
-                // Не лупа: лупа уже у фильтра полки и у глубокого поиска.
-                setIcon(button, 'crosshair');
-                button.onclick = (event: MouseEvent) => {
-                    event.stopPropagation();
-                    (this.view as any).prepareBookSearch(outlinePath, bookName);
-                    close();
-                };
-            };
             for (const [outlinePath, group] of byBook) {
                 const bookGroup = listContainer.createDiv({ cls: 'ai-lib-shelf-book-group' });
                 renderBookHeader(bookGroup, outlinePath, group.bookName);
+                groups.set(groupKey(group.entries[0].entry), bookGroup);
                 for (const { entry, index } of group.entries) {
                     this.renderShelfEntry(bookGroup, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
                 }
@@ -1661,6 +1671,7 @@ export class LibraryUIController {
                         cls: 'ai-lib-shelf-group-header ai-lib-shelf-group-name ai-lib-shelf-article-name',
                         text: group.articleName,
                     });
+                    groups.set(groupKey(group.entries[0].entry), articleGroup);
                     for (const { entry, index } of group.entries) {
                         this.renderShelfEntry(articleGroup, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
                     }
@@ -1683,15 +1694,13 @@ export class LibraryUIController {
                 for (const [outlinePath, group] of byBookNoTrans) {
                     const bookGroup = noTransSection.createDiv({ cls: 'ai-lib-shelf-book-group ai-lib-shelf-book-group-no-trans' });
                     renderBookHeader(bookGroup, outlinePath, group.bookName);
+                    groups.set(groupKey(group.entries[0].entry), bookGroup);
                     for (const { entry, index } of group.entries) {
                         this.renderShelfEntry(bookGroup, entry, index, footer, msgId, dropdown, footerEl, searchState.query);
                     }
                 }
             }
 
-            for (const index of visible) {
-                if (liveKeys.has(entryIdentity(shelf[index]))) renderLiveRow(shelf[index], index, footer, false);
-            }
             updatePagination();
             updateActionsBar();
             this.highlightSelectedShelfEntry(listContainer,
@@ -1715,31 +1724,90 @@ export class LibraryUIController {
         const appendLiveMatches = () => {
             const footer = getFooter();
             const shelf = footer.shelf ?? [];
-            const liveByKey = new Map(shelf.map(entry => [entryIdentity(entry), entry]));
+            const rank = new Map(shelf.map((entry, index) => [entryIdentity(entry), index]));
             const existingKeys = new Set(renderedShelf.map(entryIdentity));
             // A replaced or removed result must not remain actionable.
-            if (renderedShelf.some(entry => !liveByKey.has(entryIdentity(entry)))) {
+            if (renderedShelf.some(entry => !rank.has(entryIdentity(entry)))) {
                 renderList();
                 return;
             }
             const additions = shelf.filter(entry => !existingKeys.has(entryIdentity(entry)));
             const query = searchState.query.toLowerCase();
             const chooseFirstMatch = !!query && searchState.filteredIndices.length === 0;
+            const selected = searchState.filteredIndices[searchState.selectedIdx];
             pendingRefresh = additions.length > liveBatchSize;
+            const incoming: Array<{ entry: ShelfEntry; index: number }> = [];
             for (const entry of additions.slice(0, liveBatchSize)) {
                 const index = renderedShelf.push(entry) - 1;
-                liveKeys.add(entryIdentity(entry));
                 if (!filterScore(entry, query)) continue;
                 searchState.filteredIndices.push(index);
-                if (searchState.filteredIndices.length > visibleCount) continue;
+                if (searchState.filteredIndices.length <= visibleCount) incoming.push({ entry, index });
+            }
 
+            // Take a single layout snapshot before inserting up to three rows.
+            const viewportBottom = incoming.length ? listContainer.getBoundingClientRect().bottom : 0;
+            const rows = incoming.length ? listContainer.querySelectorAll<HTMLElement>('.ai-lib-shelf-entry') : [];
+            const lastRow = rows[rows.length - 1];
+            const targets = new Map<string, { group?: HTMLElement; before?: Element }>();
+            for (const { entry } of incoming) {
+                const key = groupKey(entry);
+                if (targets.has(key)) continue;
+                const group = groups.get(key);
+                if (group && ((lastRow && group.contains(lastRow)) || group.getBoundingClientRect().bottom >= viewportBottom)) {
+                    targets.set(key, { group });
+                    continue;
+                }
+                const newRank = rank.get(entryIdentity(entry)) ?? Infinity;
+                const before = Array.from(listContainer.children).find(child => {
+                    const firstRow = child.querySelector<HTMLElement>('.ai-lib-shelf-entry');
+                    const first = firstRow && renderedShelf[Number(firstRow.dataset.shelfIndex)];
+                    return first && (rank.get(entryIdentity(first)) ?? Infinity) > newRank
+                        && child.getBoundingClientRect().top >= viewportBottom;
+                });
+                targets.set(key, { before });
+            }
+
+            for (const { entry, index } of incoming) {
                 emptyState?.remove();
                 emptyState = undefined;
                 const shownFooter = {
                     ...footer,
                     shelfCurrentIndex: shelf[footer.shelfCurrentIndex] === entry ? index : -1,
                 };
-                renderLiveRow(entry, index, shownFooter, true);
+                const key = groupKey(entry);
+                const target = targets.get(key)!;
+                let group = target.group;
+                if (!group) {
+                    const cls = entry.hasTranslation === false
+                        ? 'ai-lib-shelf-book-group ai-lib-shelf-book-group-no-trans'
+                        : entry.kind === 'article' ? 'ai-lib-shelf-article-group' : 'ai-lib-shelf-book-group';
+                    group = listContainer.createDiv({ cls });
+                    if (entry.kind === 'article' && entry.hasTranslation !== false) {
+                        group.createDiv({
+                            cls: 'ai-lib-shelf-group-header ai-lib-shelf-group-name ai-lib-shelf-article-name',
+                            text: entry.bookName || entry.heading,
+                        });
+                    } else {
+                        renderBookHeader(group, entry.outlinePath, entry.bookName);
+                    }
+                    target.group = group;
+                    groups.set(key, group);
+                    if (target.before) listContainer.insertBefore(group, target.before);
+                }
+                const row = this.renderShelfEntry(group, entry, index, shownFooter, msgId, dropdown, footerEl, searchState.query);
+                revealWhenVisible(row);
+            }
+            if (incoming.length) {
+                // Keep keyboard navigation consistent with on-screen order.
+                // Top matches duplicate ordinary rows, so count each index once.
+                const inDomOrder = new Set(Array.from(listContainer.querySelectorAll<HTMLElement>('.ai-lib-shelf-entry'))
+                    .filter(row => !row.closest('.ai-lib-shelf-top-section'))
+                    .map(row => Number(row.dataset.shelfIndex)));
+                searchState.filteredIndices = [
+                    ...inDomOrder,
+                    ...searchState.filteredIndices.filter(index => !inDomOrder.has(index)),
+                ];
+                if (selected !== undefined) searchState.selectedIdx = searchState.filteredIndices.indexOf(selected);
             }
             if (chooseFirstMatch && searchState.filteredIndices.length) {
                 searchState.selectedIdx = 0;
@@ -1908,6 +1976,7 @@ export class LibraryUIController {
             scheduleRefresh();
         };
         const close = () => {
+            arrivalObserver?.disconnect();
             clearRefreshTimer();
             if (searchState.debounceTimer !== null) ownerWindow.clearTimeout(searchState.debounceTimer);
             if (focusTimer !== undefined) ownerWindow.clearTimeout(focusTimer);
@@ -1952,7 +2021,7 @@ export class LibraryUIController {
         dropdown: HTMLElement,
         footerEl: HTMLElement,
         searchQuery?: string,
-    ): void {
+    ): HTMLElement {
         const isCurrent = index === footer.shelfCurrentIndex;
         const isVisited = !!entry.visited;
         const isSelected = !!entry.selected;
@@ -2141,7 +2210,7 @@ export class LibraryUIController {
             this.showShelfEntryContextMenu(e, msgId, index, entry, footerEl, footer, dropdown);
         };
 
-        // [Q16 FIX] Old duplicate title removed — single title set above.
+        return item;
     }
 
     // ════════ [F4] Shelf Entry Context Menu ════════
