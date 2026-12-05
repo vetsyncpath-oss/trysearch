@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { load, methodClass } = require('./runtime.cjs');
 const { formatSearchNotice, searchCopy } = load('library/SearchCopy');
 
-test('search notice reports provider failures and file/chapter counts in their own units', () => {
+test('search notice reports incomplete chapter checks without a chapter count', () => {
     const notice = formatSearchNotice('obsidian', {
         reason: 'provider-timeout', total: 1, remaining: 1,
         additional: [
@@ -14,7 +14,8 @@ test('search notice reports provider failures and file/chapter counts in their o
     });
     assert.match(notice, /найдены в заметках/);
     assert.match(notice, /оглавлениям не ответил вовремя/);
-    assert.match(notice, /42 из 3000 глав по связанным темам/);
+    assert.match(notice, /Проверка глав по связанным темам не завершена/);
+    assert.doesNotMatch(notice, /42|3000/);
     assert.match(notice, /Вне индекса осталось проверить 7 из 323 переводов/);
     assert.match(notice, /в дополнительном проходе не проверено 4 из 18 переводов/i);
     assert.doesNotMatch(notice, /1 из 1|термин не найден/iu);

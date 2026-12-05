@@ -29,8 +29,7 @@ function describeIncomplete({ reason, total, remaining }: SearchIncompleteDetail
         case 'provider-timeout': return 'Поиск по оглавлениям не ответил вовремя.';
         case 'provider-error': return 'Не удалось завершить поиск по оглавлениям.';
         case 'parent-incomplete':
-            return hasCounts ? `Осталось проверить ${remaining} из ${total} глав по связанным темам.`
-                : 'Проверка глав по связанным темам не завершена.';
+            return 'Проверка глав по связанным темам не завершена.';
         case 'unindexed-files':
             return hasCounts ? `Вне индекса осталось проверить ${remaining} из ${total} переводов.`
                 : 'Проверка переводов вне индекса не завершена.';

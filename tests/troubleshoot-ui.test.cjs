@@ -212,11 +212,11 @@ test('a progress-only event updates visible coverage without repainting shelf ro
     const button = f.root.createDiv({ cls: 'ai-lib-pill-btn is-standalone' });
     const label = button.createSpan({ cls: 'pill-label', text: 'Полка' });
     const coverage = f.live.cursor.searchCoverage = {
-      status: 'running', filesFinished: 6, filesTotal: 45, bodyUnavailable: 0,
+      status: 'running', filesFinished: 6, filesTotal: 45, bodyUnavailable: 0, parentRemaining: 12,
     };
     f.ui.refreshShelfInFooter(f.root, f.live, 'msg', 0, false);
     const status = f.dropdown.querySelector('.ai-lib-shelf-coverage');
-    assert.match(status.text, /6\/45/);
+    assert.equal(status.text, 'Идёт обход переводов · обработано 6/45');
     assert.match(label.text, /6\/45/);
     coverage.status = 'partial';
     coverage.filesFinished = 45;

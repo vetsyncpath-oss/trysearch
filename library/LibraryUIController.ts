@@ -1189,15 +1189,14 @@ export class LibraryUIController {
     private updateShelfCoverageStatus(element: HTMLElement, coverage: LibraryCursor['searchCoverage']): void {
         element.hidden = !coverage;
         if (!coverage) return;
-        const { status, filesFinished, filesTotal, bodyUnavailable, parentRemaining } = coverage;
+        const { status, filesFinished, filesTotal, bodyUnavailable } = coverage;
         const phase = status === 'complete' ? 'Обход завершён'
             : status === 'partial' ? 'Обход завершён частично'
             : status === 'cancelled' ? 'Обход остановлен' : 'Идёт обход переводов';
         const files = filesTotal ? ` · обработано ${filesFinished}/${filesTotal}`
             : status === 'running' ? ' · подготовка списка' : ' · нет файлов переводов';
         const unavailable = bodyUnavailable ? ` · не удалось проверить ${bodyUnavailable}` : '';
-        const parents = parentRemaining ? ` · глав по связанным темам осталось ${parentRemaining}` : '';
-        const text = phase + files + unavailable + parents;
+        const text = phase + files + unavailable;
         if (element.textContent !== text) element.textContent = text;
     }
 
