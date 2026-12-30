@@ -1,0 +1,657 @@
+--- a/library/LibraryDeepSearch.ts
++++ b/library/LibraryDeepSearch.ts
+@@ -201,7 +201,7 @@
+ 
+         state.scored = candidates.map(c => {
+             let s = c.score;
+-            const headingLow = c.heading.toLowerCase();
++            const headingLow = stripPdfWikilinks(c.heading).toLowerCase();
+             // [FIX-2.3 / Fix 6] Concept-level alias boost — 1 boost per concept
+             // matched, regardless of how many aliases matched in heading.
+             // Previously: 1.5× per alias → 2 aliases + basename = 4.5×,
+@@ -216,7 +216,7 @@
+                 // to handle English singular/plural (reticulocytes → reticulocyte) and
+                 // Russian inflections. Previously: "reticulocytes" (plural) did NOT match
+                 // heading "Reticulocyte" (singular) via simple includes().
+-                const conceptsMatched = concepts.filter(concept =>
++                const conceptsMatched = concepts.filter(concept => !concept.isPhraseFragment &&
+                     concept.terms.some(t => {
+                         const tl = t.toLowerCase();
+                         return tl.length >= 3 && wbContainsStem(headingLow, tl);
+@@ -248,8 +248,8 @@
+ 
+         // [FIX-2.3] Debug log for concept-level alias boost.
+         if (concepts && concepts.length > 0 && state.scored[0]) {
+-            const topHeading = state.scored[0].c.heading.toLowerCase();
+-            const conceptsMatched = concepts.filter(c =>
++            const topHeading = stripPdfWikilinks(state.scored[0].c.heading).toLowerCase();
++            const conceptsMatched = concepts.filter(c => !c.isPhraseFragment &&
+                 c.terms.some(t => {
+                     const tl = t.toLowerCase();
+                     return tl.length >= 3 && wbContainsStem(topHeading, tl);
+@@ -443,14 +443,14 @@
+     private async deepBodyConfirmation(state: DeepSearchState, qs: QueryState): Promise<void> {
+         qs.execution?.check();
+         const debug = DebugLogger.lib;
+-        const { concepts, scored, candidates } = state;
++        const { concepts, scored } = state;
+ 
+         if (concepts.length === 0 || scored.length < 1) return;
+ 
+         const topN = scored.slice(0, Math.min(3, scored.length));
+         const libHits = topN.map(({ c }) => ({
+             noteName: c.noteName, filePath: c.filePath, heading: c.heading,
+-            text: c.sectionText, source: 'section' as const,
++            headingRaw: c.headingRaw, text: c.sectionText, source: 'section' as const,
+             pdfName: undefined as string | undefined, pdfPage: undefined as number | undefined,
+         }));
+ 
+@@ -493,8 +493,13 @@
+             resolvedWithScore.map(r => r.hit), concepts, { pagesPerHit: 5, windowChars: 800, execution: qs.execution }
+         ));
+ 
++        // BodyConfirmer preserves the original chapter anchor, even if the proof is on another page.
++        const chapterKey = (c: {filePath: string; heading: string; headingRaw?: string}) =>
++            JSON.stringify([c.filePath, c.heading, c.headingRaw ?? '']);
++        const confirmedCandidate = (hit: typeof confirmed[number]) =>
++            topN.find(({ c }) => chapterKey(c) === chapterKey(hit))?.c;
+         confirmed = confirmed.map(hit => {
+-            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
++            const candidate = confirmedCandidate(hit);
+             const proof = candidate?.originalBodyEvidence;
+             if (proof?.status !== 'confirmed' || proof.current?.() === false || !proof.pages.length) return hit;
+             const bestPage = proof.pages.find(p => proof.proximity?.pages.includes(p.page)) ?? proof.pages[0];
+@@ -510,19 +515,19 @@
+             if (qs.execution?.needsYield()) await qs.execution.yield();
+ 
+             if (hit.bodySnippet) {
+-                state.confirmedSnippets.set(`${hit.filePath}::${hit.heading}`, hit.bodySnippet);
++                state.confirmedSnippets.set(chapterKey(hit), hit.bodySnippet);
+             }
+             // [Ф1c / Р5-3] Пометка «якорь на странице литературы» — только
+             // дисплей (бейдж на полке); скор/порядок не меняются.
+             if (hit.isReferences) {
+-                state.confirmedReferences.add(`${hit.filePath}::${hit.heading}`);
++                state.confirmedReferences.add(chapterKey(hit));
+             }
+         }
+ 
+         // Confirmation may reorder hits. Keep scores/evidence attached to source identity.
+         const requirements = searchRequirements(concepts, qs);
+         for (const hit of confirmed) {
+-            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
++            const candidate = confirmedCandidate(hit);
+             if (!candidate || !hit.bodySnippet || !hit.bodyPage) continue;
+             const quality = assessRetrieval(candidate.heading, hit.bodySnippet, requirements,
+                 qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '',
+@@ -531,8 +536,8 @@
+                 candidate.retrievalQuality = quality;
+         }
+         const reranked = confirmed.flatMap(hit => {
+-            const original = resolvedWithScore.find(r => r.hit.filePath === hit.filePath && r.hit.heading === hit.heading);
+-            const candidate = candidates.find(c => c.filePath === hit.filePath && c.heading === hit.heading);
++            const original = resolvedWithScore.find(r => chapterKey(r.hit) === chapterKey(hit));
++            const candidate = confirmedCandidate(hit);
+             if (!original || !candidate) return [];
+             return [{ hit, candidate, originalScore: original.originalScore,
+                 quality: qualityRank(candidate.retrievalQuality),
+@@ -556,7 +561,7 @@
+         // → Introduction остаётся top → chapterPages пуст → body search.
+         // Теперь: если top-1 не имеет translation (bodyBoost=1.0) → swap на первого с bodyBoost > 1.0.
+         const currentBestBoost = reranked.find(r =>
+-            r.hit.filePath === state.best!.filePath && r.hit.heading === state.best!.heading
++            r.candidate === state.best
+         )?.hit.bodyBoost ?? 1.0;
+ 
+         let actualWinner = winner;
+@@ -568,8 +573,7 @@
+             // Раньше: filePath !== state.best.filePath — блокировал swap если
+             // alternative в том же PDF но другая heading.
+             if (withBodyMatch && (
+-                withBodyMatch.hit.filePath !== state.best!.filePath
+-                || withBodyMatch.hit.heading !== state.best!.heading
++                withBodyMatch.candidate !== state.best
+             )) {
+                 debug.info('deep: swapping top candidate — original has no translation, alternative has body match', {
+                     originalHeading: state.best!.heading.slice(0, 50),
+@@ -584,10 +588,8 @@
+ 
+         if (actualWinner && actualWinner.hit.bodyBoost > 1.0) {
+             let bestUpdated = false;
+-            if (actualWinner.hit.filePath !== state.best!.filePath || actualWinner.hit.heading !== state.best!.heading) {
+-                const newBest = candidates.find(c =>
+-                    c.filePath === actualWinner.hit.filePath && c.heading === actualWinner.hit.heading
+-                );
++            if (actualWinner.candidate !== state.best) {
++                const newBest = actualWinner.candidate;
+                 if (newBest) {
+                     const newLink = await awaitSearch(qs.execution, () => this.host.extractPdfLink(
+                         newBest.filePath, newBest.heading, newBest.headingRaw, state.contentCache
+@@ -860,9 +862,10 @@
+                     const cache = this.host.app.metadataCache.getFileCache(file);
+                     const headings = cache?.headings ?? [];
+                     if (headings.length > 0) {
+-                        const targetIdx = headings.findIndex(h =>
+-                            h.heading === best!.heading || h.heading.toLowerCase() === best!.heading.toLowerCase()
+-                        );
++                        const raw = best!.headingRaw.replace(/^#+\s*/, '').trim().toLowerCase();
++                        const exact = headings.filter(h => h.heading.toLowerCase() === raw);
++                        const matches = exact.length ? exact : headings.filter(h => h.heading.toLowerCase() === best!.heading.toLowerCase());
++                        const targetIdx = matches.length === 1 ? headings.indexOf(matches[0]) : -1;
+                         if (targetIdx >= 0) {
+                             let content = state.contentCache.get(best!.filePath);
+                             if (content === undefined) {
+@@ -940,11 +943,13 @@
+                         positions = new Map();
+                         fileHeadings.forEach((h, idx) => {
+                             const key = h.heading.toLowerCase();
+-                            if (!positions!.has(key)) positions!.set(key, idx);
++                            positions!.set(key, positions!.has(key) ? -1 : idx);
+                         });
+                         headingPositions.set(c.filePath, positions);
+                     }
+-                    const headingIdx = positions.get(c.heading.toLowerCase()) ?? -1;
++                    const rawTitle = c.headingRaw?.replace(/^#+\s*/, '').trim().toLowerCase();
++                    const headingIdx = (rawTitle ? positions.get(rawTitle) : undefined)
++                        ?? positions.get(c.heading.toLowerCase()) ?? -1;
+                     if (headingIdx >= 0) {
+                         chain = this.host.chapterMap.buildHeadingChain(fileHeadings, headingIdx);
+                     }
+@@ -963,12 +968,12 @@
+             );
+             // [Волна 8 / SHELF-CONTEXT] Выдержка body-подтверждения (top-3):
+             // ±10 слов вокруг первого вхождения терма — в tooltip записи.
+-            const confirmedSnippet = state.confirmedSnippets.get(`${c.filePath}::${c.heading}`);
++            const confirmedSnippet = state.confirmedSnippets.get(JSON.stringify([c.filePath, c.heading, c.headingRaw ?? '']));
+             return {
+                 outlinePath: c.filePath, bookName: c.noteName, heading: c.heading,
+                 headingRaw: c.headingRaw, score: s, visited: false, matchedTerms,
+                 // [TS-2 FIX] Propagate headingChain for parent-section tooltip in UI.
+-                headingChain: chain.length > 0 ? chain : undefined,
++                headingChain: chain.length > 0 ? chain : c.headingChain,
+                 // [Волна 8 / SHELF-CONTEXT] matchExcerpt — tooltip-блок «где
+                 // найдено»; undefined для неподтверждённых кандидатов (tooltip
+                 // без строки контекста — базовое поведение).
+@@ -992,7 +997,7 @@
+                 anchorNote: c.anchorNote === true ? true : undefined,
+                 // [Ф1c / Р5-3] Якорь записи — на странице литературы:
+                 // дисплей-метка «[литература]», скоринг/порядок не затрагивает.
+-                isReferences: state.confirmedReferences.has(`${c.filePath}::${c.heading}`) ? true : undefined,
++                isReferences: state.confirmedReferences.has(JSON.stringify([c.filePath, c.heading, c.headingRaw ?? ''])) ? true : undefined,
+                 // [REGRESSION-FIX v3.1 / D4 page-focus] Page-hints map-хитов
+                 // (B1/topics-pass вердикты) — фокус-страницы при переключении
+                 // на эту главу через полку (state.best использует их отдельно
+@@ -1003,7 +1008,7 @@
+         });
+         this.host.markTopMatches(state.shelf, 7);
+         state.currentIndex = state.shelf.findIndex(s =>
+-            s.outlinePath === best!.filePath && s.heading === best!.heading
++            s.outlinePath === best!.filePath && s.heading === best!.heading && s.headingRaw === best!.headingRaw
+         );
+         if (state.currentIndex >= 0) {
+             state.shelf[state.currentIndex].visited = true;
+--- a/library/LibraryExtendedPass.ts
++++ b/library/LibraryExtendedPass.ts
+@@ -1,6 +1,6 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { isRelatedNeoplasmHeading } from './RelatedTopic';
+-import { markShelfContext, compareShelfNavigation, assessRetrieval, hasShelfSubject, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
++import { compareBookShelfEntries, markShelfContext, compareShelfNavigation, assessRetrieval, hasShelfSubject, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
+ import { confirmedTopicPages } from './TopicEvidence';
+ import { CANDIDATE_PAGE_READ_LIMIT, verifyCandidatePages } from './CandidatePageProof';
+ import { awaitSearch, awaitSearchWithTimeout, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
+@@ -2487,7 +2487,7 @@
+             for (const row of bodyRows) row.rawScore = (row.bodyRawScore ?? row.rawScore ?? 0) * (row.isLinear ? linearScale : 1);
+             finalizeShelfScores(bodyRows, 'body');
+             // Preserve the selected entry and the already delivered hit.
+-            cursor.shelf.sort((a, b) => (cursor.bookSearch ? 0 : compareShelfNavigation(a, b)) || compareEvidencePriority(a, b)
++            cursor.shelf.sort((a, b) => (cursor.bookSearch ? compareBookShelfEntries(a, b) : compareShelfNavigation(a, b)) || compareEvidencePriority(a, b)
+                 || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
+             if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
+             this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
+--- a/library/LibraryRetrieverTypes.ts
++++ b/library/LibraryRetrieverTypes.ts
+@@ -539,6 +539,7 @@
+      *   - В gatherSwitchBook при первой попытке чтения — если transFile не найден.
+      */
+     hasTranslation?: boolean;
++    translationIndexMiss?: boolean;
+ }
+ 
+ export interface LibraryDeepOptions {
+--- a/library/LibraryScoring.ts
++++ b/library/LibraryScoring.ts
+@@ -1,5 +1,5 @@
+ import { searchAliasCount } from '../TextUtils';
+-import { resultKey } from './ResultIdentity';
++import { resultKey, sourceResultKey } from './ResultIdentity';
+ import { cappedSourceBoost } from './SearchEvidence';
+ // ============================================================================
+ //  LibraryScoring.ts — [STAGE 2.4 OVERHAULED]
+@@ -574,13 +574,14 @@
+         // Recall-каналы (headingScore/coverage/matchedConcepts) видят полный
+         // заголовок — не тронуты (см. комментарий CandidateCollector:735-737).
+         const headingBoostLow = stripPdfWikilinks(cleanHeadingForScoring(heading)).toLowerCase();
+-        const conceptsInHeading = concepts.filter(c =>
++        const titleConcepts = concepts.filter(c => !c.isPhraseFragment);
++        const conceptsInHeading = titleConcepts.filter(c =>
+             c.terms.some(t => {
+                 const tl = t.toLowerCase();
+                 return tl.length >= 3 && wbContainsStem(headingBoostLow, tl);
+             })
+         ).length;
+-        const conceptCoverage = conceptsInHeading / concepts.length;
++        const conceptCoverage = conceptsInHeading / Math.max(1, titleConcepts.length);
+         // [KM-13] Плотность — по тому же каноническому тексту (без слов
+         // викилинка в знаменателе): один источник для всех трёх множителей
+         // заголовочного блока (headingBoost × diversity × concentration).
+@@ -1787,9 +1788,9 @@
+     return out;
+ }
+ 
+-/** [HOTFIX-11] Ключ дедупа полки (outlinePath + lowercase heading). */
+-export function shelfEntryKey(entry: { outlinePath: string; heading: string; headingRaw?: string }): string {
+-    return resultKey(entry.outlinePath, entry.heading, entry.headingRaw);
++/** Prefer a chapter anchor, falling back to a resolved PDF page. */
++export function shelfEntryKey(entry: { outlinePath: string; heading: string; headingRaw?: string; pdfLinktext?: string; page?: number }): string {
++    return sourceResultKey(entry.outlinePath, entry.heading, {linktext: entry.pdfLinktext, page: entry.page}, entry.headingRaw);
+ }
+ 
+ /**
+--- a/library/LibraryShelfAssembly.ts
++++ b/library/LibraryShelfAssembly.ts
+@@ -370,13 +370,13 @@
+ 
+     /**
+      * Быстрый резолв статуса перевода для каждой записи полки: существует ли
+-     * .translations.md для PDF → entry.hasTranslation = true/false.
++     * .translations.md для PDF → entry.hasTranslation = true либо статус неизвестен.
+      *
+      * ТОЛЬКО fast path — прямой O(1)-lookup в pdfToMdMap (~1ms на запись,
+      * ~20ms на полку из 20). Медленный путь (await plugin.isReady +
+      * storage-поиск в findTranslationFile) не используется: на полке из 20
+      * записей с половиной без перевода это 10+ секунд задержки, а isReady
+-     * может зависнуть. Fast path не нашёл → hasTranslation = false (не
++     * может зависнуть. Пропуск в индексе оставляет статус неизвестным (не
+      * идеально, но лучше чем висеть); реальный статус выяснится при клике
+      * (gatherSwitchBook — единственное место со slow path).
+      */
+@@ -386,6 +386,7 @@
+         // Плагин переводов — напрямую для fast path (не через
+         // pdfHelper.findTranslationFile — у него slow path).
+         const plugin = this.getTranslationPluginFast();
++        for (const entry of shelf) entry.translationIndexMiss = undefined;
+         if (!plugin?.pdfToMdMap) {
+             // Missing map means unknown, not a cached negative badge.
+             for (const entry of shelf) entry.hasTranslation = entry.transFilePath
+@@ -440,6 +441,7 @@
+                 }
+ 
+                 const mdPath = plugin.pdfToMdMap.get(pdfF.path);
++                entry.translationIndexMiss = !mdPath;
+                 if (mdPath) {
+                     // Проверяем, что файл реально существует.
+                     const transF = this.host.app.vault.getAbstractFileByPath(mdPath);
+--- a/library/LibraryUIController.ts
++++ b/library/LibraryUIController.ts
+@@ -1,7 +1,7 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { resolveSearchEngineSettings } from '../types/searchEngine';
+ import { searchCopy } from './SearchCopy';
+-import { shelfSourceKey } from './RetrievalQuality';
++import { shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
+ import { shelfPreview } from './ShelfPreview';
+ import { shelfDisplayText } from './ShelfDisplay';
+ import { prepareShelfNavigation } from './ShelfNavigation';
+@@ -1346,7 +1346,8 @@
+         const filterScore = (entry: ShelfEntry, query: string): number => {
+             if (!query) return 1;
+             if (entry.heading.toLowerCase().includes(query) || shelfDisplayText(entry.heading).toLowerCase().includes(query)) return 2;
+-            return entry.bookName.toLowerCase().includes(query) ? 1 : 0;
++            return [entry.bookName, entry.displayParentHeading, entry.chapterTitle, ...(entry.headingChain ?? []),
++                String(entry.page ?? entry.pageFrom ?? '')].some(t => t && shelfDisplayText(t).toLowerCase().includes(query)) ? 1 : 0;
+         };
+         const updateShelfTitle = (total: number, visited: number) => {
+             shelfTitle.setText(searchState.query
+@@ -1410,6 +1411,9 @@
+         let lastSelected: number | undefined;
+         let snapshots: string[] = [];
+         const signature = (e: ShelfEntry) => JSON.stringify([entryIdentity(e), e.selected, e.visited, e.hasTranslation,
++            e.translationIndexMiss, e.kind, e.bookName, e.heading, e.headingChain, e.chapterTitle, e.displayParentHeading,
++            e.page, e.pageFrom, e.pageCount, e.scoreOrigin, e.retrievalQuality?.reason, e.retrievalQuality?.evidence,
++            e.retrievalQuality?.topicAligned, e.retrievalQuality?.headingTotal, e.retrievalQuality?.proximity?.level,
+             e.isReferences, e.navigationContext, e.retrievalQuality?.headingMatches, e.needsSourceCheck, e.retrievalQuality?.status, e.retrievalQuality?.matched?.length, e.retrievalQuality?.missing?.length, e.matchExcerpt, e.isTopMatch, e.score, e.currentPage, e.isWeakAlternative]);
+         const renderList = (preserveScroll = true, liveUpdate = false) => {
+             clearRefreshTimer();
+@@ -1425,7 +1429,7 @@
+             lastSelected = liveFooter.shelfCurrentIndex;
+             const previousKeys = liveUpdate ? new Set(renderedShelf.map(entryIdentity)) : undefined;
+             const currentEntry = current[liveFooter.shelfCurrentIndex];
+-            const footer = { ...liveFooter, shelfCurrentIndex: currentEntry ? shelf.indexOf(currentEntry) : -1 };
++            const footer = { ...liveFooter, shelfCurrentIndex: currentEntry ? indexOfEntry(shelf, currentEntry) : -1 };
+             const selected = renderedShelf[searchState.filteredIndices[searchState.selectedIdx]];
+             const previousScrollTop = listContainer.scrollTop;
+             const anchorRow = preserveScroll ? firstVisibleRow() : undefined;
+@@ -1467,14 +1471,51 @@
+             const sources = new Map<string, number[]>();
+             for (const index of searchState.filteredIndices) {
+                 const e = shelf[index];
+-                const key = e.outlinePath || e.bookName;
++                const key = e.outlinePath || e.pdfLinktext || e.bookName;
+                 const rows = sources.get(key) ?? [];
+                 rows.push(index);
+                 sources.set(key, rows);
+             }
++            // Group once per owner. Keep unknown translation status distinct from confirmed absence.
++            const sections = ['Книги', 'Статьи', 'Дополнительно', 'Без перевода PDF'];
++            const section = new Map<string, number>();
++            const rank = (a: number, b: number) => {
++                const x = shelf[a], y = shelf[b];
++                if (queryLow || footer.cursor?.bookSearch) return 0;
++                return compareShelfNavigation(x, y) || compareEvidencePriority(x, y)
++                    || (y.score || 0) - (x.score || 0);
++            };
++            const eligible = (index: number) => {
++                const row = shelf[index], q = row.retrievalQuality;
++                if (row.isReferences) return false;
++                if (!q) return true;
++                if (row.navigationContext === 'mention' && row.scoreOrigin === 'body') return false;
++                if (row.navigationContext === 'title' || row.navigationContext === 'parent') return true;
++                // A partial body-only mention is available on expansion.
++                if (row.scoreOrigin === 'body' && q.status === 'partial'
++                    && !q.topicAligned && !q.headingMatches) return false;
++                const found = q.matched?.length ?? 0;
++                if (found + (q.missing?.length ?? 0) < 2) return true;
++                return q.status === 'direct' || q.topicAligned ||
++                    (q.status === 'partial' && found >= 2 && !row.isWeakAlternative);
++            };
++            const leader = new Map<string, number>();
++            for (const [key, rows] of sources) {
++                const owner = rows.map(i => shelf[i]).find(e => sourceDocumentKind(e.outlinePath, e.kind));
++                const category = rows.every(i => shelf[i].hasTranslation === false) ? 3
++                    : owner?.kind === 'article' ? 1 : /\.translations\.md$/i.test(key) || !shelf[rows[0]].outlinePath ? 2 : 0;
++                section.set(key, category);
++                if (!queryLow && !footer.cursor?.bookSearch) rows.sort(rank);
++                leader.set(key, rows.find(eligible) ?? rows.find(i => !shelf[i].isReferences) ?? rows[0]);
++            }
++            // Select a page by relevance before grouping, so articles remain reachable.
+             const keys = [...sources.keys()];
+-            const anchorSource = anchor && (anchor.outlinePath || anchor.bookName);
+-            if (anchorSource) sourceLimit = Math.max(sourceLimit, keys.indexOf(anchorSource) + 1);
++            if (!queryLow && !footer.cursor?.bookSearch) keys.sort((a,b) => rank(leader.get(a)!, leader.get(b)!));
++            // Never drop the keyboard target when another source enters the first page.
++            for (const target of [anchor, selected]) if (target) {
++                const source = target.outlinePath || target.pdfLinktext || target.bookName;
++                sourceLimit = Math.max(sourceLimit, keys.indexOf(source) + 1);
++            }
+             const visible: number[] = [];
+             const rerender = (key: string, buttonClass: string) => {
+                 renderList();
+@@ -1482,12 +1523,38 @@
+                 const group = target && Array.from(target).find(el => el.dataset?.source === key);
+                 (group?.querySelector<HTMLElement>(buttonClass) ?? searchInput).focus({ preventScroll: true });
+             };
+-            for (const key of keys.slice(0, sourceLimit)) {
++            const pageKeys = keys.slice(0, sourceLimit);
++            if (!queryLow && shelf.length > 10) {
++                const leaders = pageKeys.map(key => shelf[leader.get(key)!]).filter(e =>
++                    !e.isReferences && e.hasTranslation !== false && !e.isWeakAlternative &&
++                    (e.isTopMatch || (e.retrievalQuality?.status === 'direct' && !e.needsSourceCheck))).slice(0, 3);
++                if (leaders.length) {
++                    const top = listContainer.createDiv({cls: 'ai-lib-shelf-shortcuts'});
++                    titleWithIcon(top, 'ai-lib-shelf-kind-title', 'star', 'Лучшие главы');
++                    for (const entry of leaders) {
++                        const jump = top.createEl('button', {cls: 'ai-lib-shelf-jump',
++                            text: shelfDisplayText(entry.heading) + ' · ' + entry.bookName});
++                        jump.onclick = ev => {
++                            ev.stopPropagation();
++                            this.switchShelfEntry(msgId, entry, getFooter().cursor);
++                        };
++                    }
++                }
++            }
++            let previousSection = -1;
++            const totals = sections.map((_, i) => pageKeys.filter(key => section.get(key) === i).length);
++            for (const key of pageKeys.sort((a,b) => section.get(a)! - section.get(b)!)) {
++                const category = section.get(key)!;
++                if (category !== previousSection) {
++                    titleWithIcon(listContainer, 'ai-lib-shelf-kind-title', ['book-open','newspaper','files','file-minus'][category],
++                        sections[category] + ' (' + totals[category] + ')');
++                    previousSection = category;
++                }
+                 const rows = sources.get(key)!;
+                 const first = shelf[rows[0]];
+                 const group = listContainer.createDiv({ cls: 'ai-lib-shelf-book-group' });
+                 group.setAttribute('data-source', key);
+-                const article = sourceDocumentKind(first.outlinePath, first.kind) === 'article';
++                const article = rows.some(i => sourceDocumentKind(shelf[i].outlinePath, shelf[i].kind) === 'article');
+                 const header = group.createDiv({ cls: article
+                     ? 'ai-lib-shelf-group-header ai-lib-shelf-group-name ai-lib-shelf-article-name'
+                     : 'ai-lib-shelf-group-header ai-lib-shelf-book-header' });
+@@ -1495,6 +1562,10 @@
+                 const name = first.bookName || first.heading;
+                 const label = header.createDiv({ cls: article ? 'ai-lib-shelf-group-name'
+                     : 'ai-lib-shelf-group-name ai-lib-shelf-book-name', text: name });
++                if (category === 3 || rows.every(i => shelf[i].translationIndexMiss && shelf[i].hasTranslation == null)) {
++                    header.createSpan({cls: 'ai-lib-shelf-entry-no-trans-badge',
++                        text: category === 3 ? 'Без перевода PDF' : 'Перевод не найден в индексе'});
++                }
+                 if (!queryLow) {
+                     const action = (open ? 'Свернуть' : 'Развернуть') + ' — ' + name + ' (' + rows.length + ')';
+                     const toggle = header.createEl('button', { cls: 'clickable-icon ai-lib-source-toggle',
+@@ -1506,7 +1577,7 @@
+                         rerender(key, '.ai-lib-source-toggle');
+                     };
+                 }
+-                if (sourceDocumentKind(first.outlinePath, first.kind) !== 'article' && first.outlinePath && typeof (this.view as any).prepareBookSearch === 'function') {
++                if (!article && category !== 2 && first.outlinePath && typeof (this.view as any).prepareBookSearch === 'function') {
+                     const button = header.createEl('button', { cls: 'ai-lib-shelf-book-search clickable-icon',
+                         attr: { type: 'button', title: 'Искать в этой книге' } });
+                     setIcon(button, 'crosshair');
+@@ -1520,23 +1591,17 @@
+                 const all = queryLow || expandedSources.has(key);
+                 // Keep all sources and all navigation indices. In compound searches
+                 // do not fill vacant preview slots with single-word side matches.
+-                const compact = rows.filter(index => {
+-                    const row = shelf[index], q = row.retrievalQuality;
+-                    if (row === currentEntry || row.selected) return true;
+-                    if (row.isReferences) return false;
+-                    if (!q) return true;
+-                    if (row.navigationContext === 'mention' && row.scoreOrigin === 'body') return false;
+-                    if (row.navigationContext === 'title' || row.navigationContext === 'parent') return true;
+-                    // A partial body-only mention is available on expansion.
+-                    if (row.scoreOrigin === 'body' && q.status === 'partial'
+-                        && !q.topicAligned && !q.headingMatches) return false;
+-                    const found = q.matched?.length ?? 0;
+-                    if (found + (q.missing?.length ?? 0) < 2) return true;
+-                    return q.status === 'direct' || q.topicAligned ||
+-                        (q.status === 'partial' && found >= 2 && !row.isWeakAlternative);
+-                });
++                const compact = rows.filter(eligible);
+                 const fallback = rows.find(index => !shelf[index].isReferences);
+-                const preview = (compact.length ? compact : fallback == null ? [] : [fallback]).slice(0, chapterLimit);
++                const preview = (compact.length ? compact : [fallback ?? rows[0]]).slice(0, chapterLimit);
++                // Keep active and checked rows reachable outside the five ranked slots.
++                if (!all) {
++                    const pinned = new Set([currentEntry, selected, anchor].filter(Boolean).map(e => entryIdentity(e!)));
++                    for (const index of rows) {
++                        if ((shelf[index].selected || pinned.has(entryIdentity(shelf[index]))) && !preview.includes(index))
++                            preview.push(index);
++                    }
++                }
+                 const shown = all ? rows : preview;
+                 for (const index of shown) {
+                     visible.push(index);
+@@ -1930,7 +1995,7 @@
+             headingEl.createSpan({ cls: 'ai-lib-shelf-entry-partial', text: 'Частичное совпадение' });
+         }
+         if (hasNoTranslation) {
+-            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-no-trans-badge', text: 'Нет перевода PDF' });
++            headingEl.createSpan({ cls: 'ai-lib-shelf-entry-no-trans-badge', text: 'Без перевода PDF' });
+         }
+ 
+         if (preview && preview.label === 'Фрагмент') {
+@@ -1938,14 +2003,14 @@
+             this.renderHighlightedHeading(previewEl, preview.text, preview.matchedTerms);
+         }
+ 
+-        // Score индикатор (опционально, для отладки релевантности).
+-        // [Q16 FIX] No title on child — parent title covers everything.
+-        if (entry.score > 0) {
+-            item.createSpan({
+-                cls: 'ai-lib-shelf-entry-score',
+-                text: entry.score.toFixed(1),
+-            });
+-        }
++        const location = entry.page ?? entry.pageFrom ?? entry.headingRaw?.match(/#page=(\d+)/i)?.[1];
++        const proofLabel = isReferences || entry.retrievalQuality?.reason === 'related-heading' ? ''
++            : entry.retrievalQuality?.reason === 'heading-only' ? 'По оглавлению'
++            : entry.needsSourceCheck ? 'Требует проверки'
++            : entry.retrievalQuality?.status === 'direct' && preview?.label === 'Фрагмент' ? 'Проверено в тексте' : '';
++        const meta = [cleanParent && cleanParent !== displayHeading ? cleanParent : '',
++            location ? 'с. ' + location : '', proofLabel].filter(Boolean);
++        if (meta.length) headingEl.createSpan({cls: 'ai-lib-shelf-location', text: meta.join(' · ')});
+ 
+         // Количество страниц в главе — показываем если резолвнуто.
+         // [Q16 FIX] No title on child — parent title covers everything.
+--- a/library/RetrievalQuality.ts
++++ b/library/RetrievalQuality.ts
+@@ -442,8 +442,11 @@
+     const neoplasm = subject.terms.some(t => /^(?:neoplasm|tumou?r)$/i.test(t));
+     const onTopic = (t: string) => matches(t, subject).strong ||
+         (neoplasm && /\b(?:neoplasia|tumou?rs?)\b/i.test(t));
++    // A mass can be discussed in a tumour chapter. This is a navigation hint only.
++    const mass = subject.terms.some(t => /^mass(es)?$/i.test(t));
++    const relatedTitle = (t: string) => mass && /\b(?:neoplasia|neoplasms?|tumou?rs?)\b|(?:опухол|новообразован)/iu.test(t);
+     const siteTitle = atSite(heading);
+-    if (siteTitle && onTopic(heading)) { e.navigationContext = 'title'; return; }
++    if (siteTitle && (onTopic(heading) || relatedTitle(heading))) { e.navigationContext = 'title'; return; }
+     const topics = subject.navigationTopics;
+     if (q.status === 'direct' && !e.needsSourceCheck && topics?.site === site.source) {
+         const normalized = foldYo(heading.toLowerCase());
+@@ -457,7 +460,7 @@
+     for (const raw of new Set([e.displayParentHeading, e.chapterTitle, ...(e.headingChain ?? []).slice(0, 3)])) {
+         if (!raw) continue;
+         const ancestor = clean(raw);
+-        if (atSite(ancestor) && onTopic(ancestor)) { e.navigationContext = 'parent'; return; }
++        if (atSite(ancestor) && (onTopic(ancestor) || relatedTitle(ancestor))) { e.navigationContext = 'parent'; return; }
+     }
+     e.navigationContext = siteTitle ? 'site' : 'mention';
+ }
+@@ -475,6 +478,8 @@
+     if ((direct || q.reason === 'heading-only') && e.navigationContext === 'title') return 4.9;
+     if (direct && e.navigationContext === 'subtype') return 4.85;
+     if (direct && e.navigationContext === 'parent') return 4.8;
++    if (e.navigationContext === 'title' && q.reason === 'related-heading') return 4.7;
++    if (q.topicAligned && q.headingTotal === 1 && q.reason === 'heading-only' && !q.missing?.length) return 3.9;
+     if (direct && q.headingMatches) return 4;
+     if (direct) return 3;
+     return 0;
+--- a/styles.css
++++ b/styles.css
+@@ -3978,3 +3978,15 @@
+     from { opacity: 0; }
+     to { opacity: 1; }
+ }
++
++/* Compact library shelf. Use theme colours in both light and dark mode. */
++.ai-chat-view .ai-lib-shelf-kind-title {font-size: .92em; font-weight: 650; padding: 6px 8px; margin: 5px 0 2px; color:var(--text-normal); background:var(--background-secondary);}
++.ai-chat-view .ai-lib-shelf-group-header .ai-lib-shelf-group-name {font-size:.89em; line-height:1.3; font-weight:550;}
++.ai-chat-view .ai-lib-shelf-location {display:block; color:var(--text-muted); font-size:.84em; font-weight:400; line-height:1.35; margin-top:2px;}
++.ai-chat-view .ai-lib-shelf-entry.is-no-translation .ai-lib-shelf-entry-heading {color:var(--text-muted); font-weight:400;}
++.ai-chat-view .ai-lib-shelf-entry-no-trans-badge {color:var(--text-faint); font-weight:400; font-size:.86em; white-space:normal;}
++.ai-chat-view .ai-lib-shelf-entry.is-no-translation:hover .ai-lib-shelf-entry-heading {color:var(--text-normal);}
++.ai-chat-view button.ai-lib-shelf-jump {display:block; width:100%; height:auto; text-align:left; font-size:.9em; padding:4px 10px; color:var(--text-accent); background:transparent; box-shadow:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
++.ai-chat-view button.ai-lib-shelf-jump:hover {background:var(--background-modifier-hover);}
++.ai-chat-view .ai-lib-shelf-entry-heading {font-size:.92em; line-height:1.3;}
++.ai-chat-view .ai-lib-shelf-group-header .ai-lib-shelf-entry-no-trans-badge {max-width:38%; font-size:.78em; line-height:1.25;}
+--- a/tests/shelf-dd-redesign.test.cjs
++++ b/tests/shelf-dd-redesign.test.cjs
+@@ -193,7 +193,7 @@
+   footer.shelf=[row('Близкая тема',1),row('Точная тема',2),{...entry('Статья',3),outlinePath:'real.md',kind:'article'}];
+   ui.closeShelfDropdown();const root=new Element();ui.toggleBooksDropdown(root,footer,'msg');
+   assert.equal(root.all('ai-lib-shelf-article-name').length,1);assert.equal(root.all('ai-lib-shelf-book-name').length,1);
+-  assert.deepEqual(root.all('rendered').map(e=>e.text),['Точная тема','Статья']);
++  assert.deepEqual(root.all('rendered').map(e=>e.text),['Статья','Точная тема']);
+   root.all('ai-lib-more-chapters')[0].onclick({stopPropagation(){}});
+   assert.equal(root.all('rendered').length,3);
+   assert.equal(footer.shelf.length,3)
+--- a/tests/troubleshoot-ui.test.cjs
++++ b/tests/troubleshoot-ui.test.cjs
+@@ -427,7 +427,7 @@
+   assert.equal(root.querySelector('.ai-lib-shelf-entry-heading').text, 'Treatment p.12');
+   assert.equal(root.querySelector('.ai-lib-shelf-entry-preview').text, 'First paragraph.\n\nSecond paragraph with useful detail.');
+   assert.equal(root.querySelector('.ai-lib-shelf-entry-partial').text, 'Частичное совпадение');
+-  assert.equal(root.querySelector('.ai-lib-shelf-entry-no-trans-badge').text, 'Нет перевода PDF');
++  assert.equal(root.querySelector('.ai-lib-shelf-entry-no-trans-badge').text, 'Без перевода PDF');
+   assert.equal(root.querySelector('.ai-lib-shelf-entry-chapter-title'), null);
+   assert.equal(entry.headingRaw, '**Treatment** [[Book.pdf#page=12|p.12]]');
+ });
+@@ -450,3 +450,31 @@
+     assert.equal(f.switched().heading, '**Renal** failure');
+   } finally { f.restore(); }
+ });
++
++test('v22 keeps keyboard target beyond five while a stronger chapter arrives',()=>{
++ const f=setupDropdown();
++ try{
++ const rows=Array.from({length:5},(_,i)=>f.entry('Section '+i,i+1));
++ const publish=items=>{f.live.shelf=items;f.ui.refreshShelfInFooter(f.root,f.live,'msg',1);f.advance(500)};
++ publish(rows);
++ for(let i=0;i<5;i++)f.key('ArrowDown');
++ const newer={...f.entry('Best title',6),score:100};
++ publish([...rows,newer]);
++ assert.equal(f.list.all('rendered')[0].text,'Best title');
++ f.key('Enter');assert.equal(f.switched(),rows[4]);
++ }finally{f.restore()}
++});
++test('v22 sections, explicit missing translation, parent filter and proof refresh',()=>{
++ const f=setupDropdown();
++ try{
++ const rows=['paper','extra','book','missing'].map((heading,i)=>({...f.entry(heading,i+1),outlinePath:heading+(i===1?'.translations.md':'.md'),kind:i===0?'article':'book',hasTranslation:i===3?false:undefined}));
++ rows[2].headingChain=['Oncology'];rows[2].retrievalQuality={status:'direct',matched:['a'],missing:[],evidence:'one'};
++ f.live.shelf=rows;
++ const publish=()=>{f.ui.refreshShelfInFooter(f.root,f.live,'msg',1);f.advance(500)};
++ publish();assert.deepEqual(f.list.all('rendered').map(x=>x.text),['book','paper','extra','missing']);
++ assert.equal(f.list.all('ai-lib-shelf-kind-title').length,4);
++ assert.equal(f.list.all('ai-lib-shelf-entry-no-trans-badge')[0].text,'Без перевода PDF');
++ const n=f.rendered();rows[2].retrievalQuality.evidence='two';publish();assert.ok(f.rendered()>n);
++ f.inputText('oncology');f.advance(500);assert.deepEqual(f.list.all('rendered').map(x=>x.text),['book']);
++ }finally{f.restore()}
++});
+--- /dev/null
++++ b/tests/v22-shelf.test.cjs
+@@ -0,0 +1,33 @@
++const {test}=require('node:test'),assert=require('node:assert/strict'),{load}=require('./runtime.cjs');
++const q=load('library/RetrievalQuality');
++test('deferred wave never overwrites a different page with the same heading',async()=>{
++ const Pass=load('library/LibraryExtendedPass').LibraryExtendedPass;
++ const pass=new Pass({shelfAssembly:{preResolveShelfTranslations:async()=>{}},expansionReadyCallbacks:new Set()});
++ const row=(page,level)=>({heading:'Diagnosis',outlinePath:'a',pdfLinktext:'a.pdf',page,score:1,retrievalQuality:{status:'direct',matched:['a'],missing:[],proximity:{level}}});
++ const first=row(12,1),cursor={shelf:[first],currentIndex:0};first.currentPage=12;
++ await pass.runDeferredBodySearch({},{cursor},cursor,async function*(){yield [row(80,3),row(95,1)];yield [row(80,4)]});
++ assert.deepEqual(cursor.shelf.map(e=>e.page).sort((a,b)=>a-b),[12,80,95]);assert.equal(cursor.shelf[cursor.currentIndex],first);assert.equal(first.page,12);
++});
++test('related title and its supported child outrank an unrelated mention without creating body proof',()=>{
++ const req=[{source:'site',terms:['mammary'],anatomy:true},{source:'образование',terms:['mass','masses'],subject:true}].map(r=>({...r,main:true,provenance:'concept',abbreviations:[]}));
++ const row=(heading,score,headingChain=[])=>({heading,headingChain,outlinePath:'x',score,retrievalQuality:q.assessRetrieval(heading,'A mammary mass was removed.',req)});
++ const t=row('Mammary gland tumors',1);t.retrievalQuality={...q.assessRetrieval(t.heading,'',req),reason:'related-heading'};t.needsSourceCheck=true;t.relatedTopic=true;
++ const child=row('Diagnosis',2,[t.heading]),other=row('Bile duct tumors',100);
++ assert.deepEqual(q.selectShelfEntries([other,t,child],req).map(e=>e.heading),[child.heading,t.heading,other.heading]);
++ assert.notEqual(t.retrievalQuality.status,'direct');assert.equal(t.needsSourceCheck,true);
++});
++test('same heading on different anchors retains its own proof after confirmation reorder',async()=>{
++ const D=load('library/LibraryDeepSearch').LibraryDeepSearch;
++ const make=page=>({filePath:'x',heading:'Diagnosis',headingRaw:'Diagnosis [[x.pdf#page='+page+']]',sectionText:'',noteName:'x'});
++ const a=make(12),b=make(80);
++ const state={concepts:[{class:'nosology',source:'mass',terms:['mass'],isMain:true}],scored:[{c:a,s:100},{c:b,s:1}],candidates:[a,b],best:a,link:{linktext:'x.pdf',page:12},confirmedSnippets:new Map(),confirmedReferences:new Set(),contentCache:new Map()};
++ const d=new D({extractPdfLink:async()=>({linktext:'x.pdf',page:80}),bodyConfirmer:{confirmHits:async hits=>hits.map((h,i)=>({...h,bodyBoost:i?2:1,bodyPage:i?80:12,bodySnippet:i?'mass':'other'})).reverse()}});
++ await d.deepBodyConfirmation(state,{se:{}});
++ assert.equal(state.best,b);assert.equal(state.link.page,80);assert.equal(state.confirmedSnippets.size,2);
++});
++test('phrase fragments cannot independently boost another gland',()=>{
++ const D=load('library/LibraryDeepSearch').LibraryDeepSearch;
++ const state={bundle:{},concepts:[{terms:['mammary']},{terms:['mass']},{terms:['gland'],isPhraseFragment:true}],candidates:['Salivary gland','Mammary mass'].map(heading=>({heading,score:10}))};
++ new D({}).deepScoreCandidates(state,{se:{perConceptEvidence:true}});
++ assert.deepEqual(state.scored.map(x=>x.s),[38,10]);
++});

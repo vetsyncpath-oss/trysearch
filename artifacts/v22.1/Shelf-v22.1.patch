@@ -1,0 +1,169 @@
+--- a/library/LibraryUIController.ts
++++ b/library/LibraryUIController.ts
+@@ -1,7 +1,7 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { resolveSearchEngineSettings } from '../types/searchEngine';
+ import { searchCopy } from './SearchCopy';
+-import { shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
++import { chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
+ import { shelfPreview } from './ShelfPreview';
+ import { shelfDisplayText } from './ShelfDisplay';
+ import { prepareShelfNavigation } from './ShelfNavigation';
+@@ -1409,6 +1409,8 @@
+         };
+ 
+         let lastSelected: number | undefined;
++        let rankedFor: import('./RetrievalQuality').SearchRequirement[] | undefined;
++        let titlePriority: ReturnType<typeof chapterTitlePriority>;
+         let snapshots: string[] = [];
+         const signature = (e: ShelfEntry) => JSON.stringify([entryIdentity(e), e.selected, e.visited, e.hasTranslation,
+             e.translationIndexMiss, e.kind, e.bookName, e.heading, e.headingChain, e.chapterTitle, e.displayParentHeading,
+@@ -1420,9 +1422,15 @@
+             pendingRefresh = false;
+             const liveFooter = getFooter();
+             const current = liveFooter.shelf ?? [];
++            const requirements = liveFooter.cursor?.searchRequirements;
++            const changedQuery = rankedFor !== requirements;
++            if (changedQuery) {
++                rankedFor = requirements;
++                titlePriority = chapterTitlePriority(requirements ?? []);
++            }
+             const shelf = [...new Map(current.map(entry => [entryIdentity(entry), entry])).values()];
+             // A repeated progress notification carries no changed rows.
+-            if (liveUpdate && !searchState.query && shelf.length === renderedShelf.length
++            if (liveUpdate && !changedQuery && !searchState.query && shelf.length === renderedShelf.length
+                 && shelf.every((entry, i) => entry === renderedShelf[i] && signature(entry) === snapshots[i])
+                 && lastSelected === liveFooter.shelfCurrentIndex) return;
+             snapshots = shelf.map(signature);
+@@ -1479,13 +1487,17 @@
+             // Group once per owner. Keep unknown translation status distinct from confirmed absence.
+             const sections = ['Книги', 'Статьи', 'Дополнительно', 'Без перевода PDF'];
+             const section = new Map<string, number>();
++            const classify = queryLow ? undefined : titlePriority;
++            const priority = classify ? shelf.map(classify) : undefined;
+             const rank = (a: number, b: number) => {
+                 const x = shelf[a], y = shelf[b];
++                if (priority && priority[a] !== priority[b]) return priority[b] - priority[a];
+                 if (queryLow || footer.cursor?.bookSearch) return 0;
+                 return compareShelfNavigation(x, y) || compareEvidencePriority(x, y)
+                     || (y.score || 0) - (x.score || 0);
+             };
+             const eligible = (index: number) => {
++                if (priority) return priority[index] > 0;
+                 const row = shelf[index], q = row.retrievalQuality;
+                 if (row.isReferences) return false;
+                 if (!q) return true;
+@@ -1505,7 +1517,7 @@
+                 const category = rows.every(i => shelf[i].hasTranslation === false) ? 3
+                     : owner?.kind === 'article' ? 1 : /\.translations\.md$/i.test(key) || !shelf[rows[0]].outlinePath ? 2 : 0;
+                 section.set(key, category);
+-                if (!queryLow && !footer.cursor?.bookSearch) rows.sort(rank);
++                if (priority || (!queryLow && !footer.cursor?.bookSearch)) rows.sort(rank);
+                 leader.set(key, rows.find(eligible) ?? rows.find(i => !shelf[i].isReferences) ?? rows[0]);
+             }
+             // Select a page by relevance before grouping, so articles remain reachable.
+@@ -1525,7 +1537,7 @@
+             };
+             const pageKeys = keys.slice(0, sourceLimit);
+             if (!queryLow && shelf.length > 10) {
+-                const leaders = pageKeys.map(key => shelf[leader.get(key)!]).filter(e =>
++                const leaders = pageKeys.filter(key => !priority || priority[leader.get(key)!] > 0).map(key => shelf[leader.get(key)!]).filter(e =>
+                     !e.isReferences && e.hasTranslation !== false && !e.isWeakAlternative &&
+                     (e.isTopMatch || (e.retrievalQuality?.status === 'direct' && !e.needsSourceCheck))).slice(0, 3);
+                 if (leaders.length) {
+@@ -1603,14 +1615,20 @@
+                     }
+                 }
+                 const shown = all ? rows : preview;
++                let supplementary = false;
+                 for (const index of shown) {
++                    if (priority && !supplementary && priority[index] <= 0) {
++                        supplementary = true;
++                        group.createDiv({cls: 'ai-lib-shelf-supplement', text: 'Дополнительные совпадения'});
++                    }
+                     visible.push(index);
+                     const row = this.renderShelfEntry(group, shelf[index], index, footer, msgId, dropdown, footerEl, searchState.query);
+                     if (previousKeys && !previousKeys.has(entryIdentity(shelf[index]))) revealWhenVisible(row);
+                 }
+                 if (!queryLow && rows.length > preview.length) {
+                     const more = group.createEl('button', { cls: 'ai-lib-shelf-show-more ai-lib-more-chapters',
+-                        text: all ? 'Свернуть список глав' : 'Показать ещё из этого источника (' + (rows.length - preview.length) + ')',
++                        text: all ? 'Свернуть список глав' : (priority && compact.length <= chapterLimit
++                            ? 'Показать дополнительные совпадения (' : 'Показать ещё из этого источника (') + (rows.length - preview.length) + ')',
+                         attr: { type: 'button', 'aria-expanded': String(!!all) } });
+                     more.onclick = ev => {
+                         ev.stopPropagation();
+--- a/library/RetrievalQuality.ts
++++ b/library/RetrievalQuality.ts
+@@ -921,3 +921,38 @@
+     }
+     return bundle;
+ }
++
++/** Navigation only. Recheck the actual title rather than a combined passage/ancestor.
++ * One classifier per query, one call per shelf row, never inside a sort comparator. */
++export function chapterTitlePriority(requirements: readonly SearchRequirement[]) {
++    const topic = requirements.filter(r => !r.species);
++    const site = topic.find(r => r.anatomy);
++    const subject = topic.find(r => r.subject);
++    if (topic.length !== 2 || !site || !subject || subject === site) return undefined;
++    const mass = subject.terms.some(t => /^mass(es)?$/i.test(t));
++    const tumour = mass || subject.terms.some(t => /^(?:neoplasm|tumou?r)$/i.test(t));
++    const compute = (raw: string) => {
++        const title = stripPdfWikilinks(raw).replace(/^\d+(?:\.\d+)*[.\s-]+/, '').split(/\.\s+(?=[A-ZА-Я])/)[0];
++        if (!matches(title, site).strong) return 0;
++        if (matches(title, subject).strong) return 4;
++        return tumour && /\b(?:neoplasia|neoplasms?|tumou?rs?)\b|(?:^|[^а-яё])(?:опухол|новообразован)/iu.test(title) ? 3 : 0;
++    };
++    const titles = new Map<string, number>();
++    const grade = (raw: string) => {
++        const cached = titles.get(raw);
++        if (cached !== undefined) return cached;
++        const value = compute(raw);
++        titles.set(raw, value);
++        return value;
++    };
++    return (entry: ShelfEntry): number => {
++        const q = entry.retrievalQuality;
++        if (entry.isReferences || q?.status === 'incidental' || q?.reason === 'species-conflict'
++            || q?.reason === 'opposite-direction') return -1;
++        const own = grade(entry.heading);
++        if (own) return own;
++        if (entry.navigationContext === 'subtype' && q?.status === 'direct' && !entry.needsSourceCheck) return 2;
++        const parents = [entry.displayParentHeading, entry.chapterTitle, ...(entry.headingChain ?? []).slice(0, 3)];
++        return parents.some(p => p && grade(p)) ? 1 : 0;
++    };
++}
+--- a/styles.css
++++ b/styles.css
+@@ -3990,3 +3990,4 @@
+ .ai-chat-view button.ai-lib-shelf-jump:hover {background:var(--background-modifier-hover);}
+ .ai-chat-view .ai-lib-shelf-entry-heading {font-size:.92em; line-height:1.3;}
+ .ai-chat-view .ai-lib-shelf-group-header .ai-lib-shelf-entry-no-trans-badge {max-width:38%; font-size:.78em; line-height:1.25;}
++.ai-chat-view .ai-lib-shelf-supplement {font-size:.83em; color:var(--text-muted); border-top:1px solid var(--background-modifier-border); margin:5px 8px 0; padding:5px 0 2px;}
+--- a/tests/troubleshoot-ui.test.cjs
++++ b/tests/troubleshoot-ui.test.cjs
+@@ -478,3 +478,23 @@
+  f.inputText('oncology');f.advance(500);assert.deepEqual(f.list.all('rendered').map(x=>x.text),['book']);
+  }finally{f.restore()}
+ });
++
++for(const bookSearch of [false,true])test('v22.1 topical titles precede high-score mentions through refill, book='+bookSearch,()=>{
++ const f=setupDropdown();
++ try{
++ const q=load('library/RetrievalQuality');
++ const req=[{source:'молочные железы',terms:['молочная железа','молочные железы','mammary'],anatomy:true},
++ {source:'образования',terms:['образования','mass','masses'],subject:true}].map(r=>({...r,abbreviations:[],main:true,provenance:'concept'}));
++ Object.assign(f.live.cursor,{bookSearch,searchRequirements:req});
++ const names=['Образования кожи','Саркомы мягких тканей','Классификация образований молочной железы собак','Классификация образований молочной железы кошек','Mammary gland tumors','Diagnosis','Лечение','Стадии образований молочной железы'];
++ const items=names.map((heading,i)=>({...f.entry(heading,i+1),score:i<2?999:10-i,scoreOrigin:i%2?'body':'heading',headingChain:i===5||i===6?['Mammary gland tumors']:[],retrievalQuality:q.assessRetrieval(heading,i<2?'Дифференциальный диагноз включает образования молочной железы.':'',req)}));
++ const publish=shelf=>{f.live.shelf=shelf;f.ui.refreshShelfInFooter(f.root,f.live,'msg',1);f.advance(600)};
++ const view=()=>f.list.all('rendered').map(x=>x.text);
++ publish(items.slice(0,4));assert.deepEqual(view(),names.slice(2,4));
++ publish(items.slice(0,7));assert.deepEqual(view(),names.slice(2,7));
++ publish(items);assert.deepEqual(view(),[names[2],names[3],names[7],names[4],names[5]]);
++ f.list.all('ai-lib-more-chapters')[0].onclick({stopPropagation(){}});
++ assert.equal(view().length,8);assert.deepEqual(new Set(view().slice(-2)),new Set(names.slice(0,2)));
++ f.inputText('саркомы');f.advance(500);assert.deepEqual(view(),[names[1]]);
++ }finally{f.restore()}
++});

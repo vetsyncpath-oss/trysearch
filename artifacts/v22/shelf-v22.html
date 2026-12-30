@@ -1,0 +1,50 @@
+<!doctype html><html lang=ru><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>Полка · Проверка добора</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eeefed;color:#222e32;font:15px/1.45 system-ui,sans-serif}main{max-width:760px;margin:24px auto;padding:0 14px}article{background:white;border:1px solid #d5dcd9;border-radius:14px;overflow:hidden}header{padding:18px 20px 12px}h1{font:600 23px/1.25 Georgia;margin:6px 0 15px}button,input{font:inherit;color:inherit;border:0;background:none}button{cursor:pointer;text-align:left}button:hover,.row:hover{background:#f0f5f3}button:focus-visible,input:focus-visible{outline:2px solid #057b72;outline-offset:-2px}small,footer,.meta{color:#57666c;font-size:12px}nav,.line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between}nav{margin:0 0 12px;font-size:13px}nav button{background:#145951;color:white;padding:8px 14px;border-radius:8px}nav button:hover{background:#0c453e}input{width:100%;border:1px solid #cbd7d4;border-radius:7px;padding:8px 10px;font-size:14px}#quick{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}#quick button,.more{color:#15645c;font-size:13px;padding:5px 9px;background:#edf6f3;border-radius:6px}h2{font-size:15px;margin:0;padding:9px 20px;background:#f2f4f3;border-block:1px solid #e5eae8}h2 span{font-weight:400;font-size:12px;color:#536660;margin-left:8px}.book{font-weight:600;width:100%;padding:10px 20px;color:#425754;font-size:14px}.group+.group{border-top:1px solid #d9e0dc}.row{width:100%;display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:8px 20px 9px 38px;border-left:3px solid transparent}.row b{font-size:16px;font-weight:600}.row[aria-pressed=true]{background:#e5f4ef;border-color:#147465}.page{font-size:13px;color:#52605c}.meta{grid-column:1/-1}.verified{color:#116859}.more{margin:6px 0 12px 38px}#reading{background:#fff7e6;padding:9px 20px;font-size:13px}#reading button{color:#694809;text-decoration:underline}footer{padding:12px 2px}#list{max-height:65vh;overflow:auto;overflow-anchor:none}#list:empty:after{display:block;content:'Совпадений нет. Попробуйте название книги или раздела.';padding:20px} @media(max-width:500px){main{margin:10px auto;padding:0 7px}.row{padding-left:20px}.row b{font-size:15px}header{padding:14px}.more{margin-left:20px}}
+body{background:#ececef;font-family:system-ui;color:#34343b}main{max-width:670px}article{border-radius:8px;border-color:#d4d4da;box-shadow:0 4px 20px #2424330b}header{padding:13px 16px 8px}h1{font:600 18px system-ui;margin:5px 0 10px}nav button{background:#6151a4}#quick{color:#6151a4;display:grid;gap:1px;font-size:13px;font-weight:600}#quick button{color:#6151a4;background:none;font-weight:400;padding:2px 0}h2{font-size:14px;padding:6px 12px;background:#efeff3}.book{font-size:13px;padding:6px 9px;margin:4px 0;background:#f6f6f8;border-left:3px solid #8373c7;color:#444455}.book small{float:right;color:#81818c;font-weight:400}.row{padding:5px 16px 6px 24px}.row b{font-size:14px}.meta{font-size:12px}.row[aria-pressed=true]{background:#f0eef9;border-color:#7565b4}.untranslated b,.untranslated .meta,.untranslated .page{color:#82828c;font-weight:400}.more{margin:3px 0 8px 24px;background:none;color:#6252a6}.row:hover,#quick button:hover,.more:hover{background:#f2f0fa}
+</style>
+<main><nav><span id=stage aria-live=polite></span><button id=wave>Имитировать добор</button></nav>
+<article><header><div class=line><small>ПОИСК ПО БИБЛИОТЕКЕ</small><small id=count></small></div><h1>Образование молочной железы</h1><input id=filter type=search aria-label="Фильтр полки" placeholder="Книга, глава, родительский раздел или страница"><div id=quick></div></header><div id=reading hidden></div><div id=list></div></article>
+<footer>Эскиз v22 на условных данных. Нажмите на главу, затем запустите добор. Стрелки перемещают фокус, Enter выбирает главу. PDF в макете не открывается.</footer></main>
+<script>
+const $=id=>document.getElementById(id),box=$('list'),filter=$('filter'),wave=$('wave')
+let late=false,current='',fold=new Set(),full=new Set()
+const books=[
+['Книги','Клиническая онкология',[['Mammary masses',374,'Mammary gland',1],['Mammary gland tumors',378,'Oncology',2],['Diagnosis',380,'Mammary gland tumors',1],['Clinical staging',384,'Mammary gland tumors',1],['Treatment',391,'Mammary gland tumors',1],['Follow-up',397,'Mammary gland tumors',1],['Diagnosis',120,'Bile duct tumors',3],['References',400,'Mammary gland tumors',4]]],
+['Книги','Атлас патологии',[['Mammary neoplasia',215,'Reproductive system',2],['Histopathology',219,'Mammary neoplasia',1]]],
+['Статьи','Обзор клинических наблюдений',[['Evaluation of mammary masses',7,'Results',1]]],
+['Без перевода PDF','Атлас цитологии',[['Mammary lesions',89,'Cytology',5]]]]
+const status=['','Проверено в тексте','По оглавлению','Упоминание','Литература','Без перевода PDF']
+function btn(p,txt,fn,cls='',id=''){let b=document.createElement('button');b.textContent=txt;b.onclick=fn;b.className=cls;if(id)b.id=id;p.append(b);return b}
+function view(){return books.map(([k,n,rows],i)=>({k,n,i,rows:rows.filter(r=>late||r[1]!==374).map(([title,page,parent,s])=>({title,page,parent,s,id:'r'+i+'-'+page,i,n}))}))}
+function jump(r){filter.value='';fold.delete(r.i);full.add(r.i);current=r.id;draw();$(current).focus();$(current).scrollIntoView({block:'nearest'})}
+function draw(){
+let all=view(),q=filter.value.trim().toLowerCase(),old=box.scrollTop,focus=document.activeElement.id,anchor=[...box.querySelectorAll('.row')].find(b=>b.getBoundingClientRect().bottom>box.getBoundingClientRect().top),y=anchor?.getBoundingClientRect().top
+let data=all.map(g=>({...g,rows:g.rows.filter(r=>[r.n,r.title,r.parent,r.page].join(' ').toLowerCase().includes(q))})).filter(g=>g.rows.length)
+$('stage').textContent=late?'Добор завершён · добавлена 1 глава':'Первая порция · демонстрация'
+wave.textContent=late?'Вернуть первую порцию':'Имитировать добор'
+$('count').textContent='Источников '+data.length+' · записей '+data.flatMap(g=>g.rows).length
+let quick=$('quick');quick.replaceChildren()
+if(!q&&all.flatMap(g=>g.rows).length>10){quick.textContent='★ Лучшие главы';all.filter(g=>g.k!=='Без перевода PDF').forEach(g=>{let r=g.rows[0];btn(quick,r.title+' · '+r.n,()=>jump(r),'','j'+g.i)})}
+let now=all.flatMap(g=>g.rows).find(r=>r.id===current),read=$('reading');read.hidden=!now;read.replaceChildren()
+if(now){read.append('Открыто · '+now.n+' · ');btn(read,now.title+' · с. '+now.page,()=>jump(now),'','back')}
+box.replaceChildren()
+for(let kind of ['Книги','Статьи','Дополнительно','Без перевода PDF']){
+let groups=data.filter(g=>g.k===kind);if(!groups.length)continue
+let h=document.createElement('h2');h.innerHTML=kind+'<span>'+groups.length+'</span>';box.append(h)
+for(let {n,i,rows} of groups){
+let d=document.createElement('section');d.className=kind==='Без перевода PDF'?'group untranslated':'group';box.append(d)
+let closed=!q&&fold.has(i),head=btn(d,(closed?'▸ ':'▾ ')+n+'  ·  '+rows.length,()=>{if(!q){closed?fold.delete(i):fold.add(i);draw()}},'book','b'+i);if(kind==='Без перевода PDF'){let tag=document.createElement('small');tag.textContent='Без перевода PDF';head.append(tag)}head.disabled=!!q;head.setAttribute('aria-expanded',!closed);if(closed)continue
+let best=rows.filter(r=>![3,4].includes(r.s)).slice(0,5),open=q||full.has(i)
+let shown=open?rows:[...best,...rows.filter(r=>!best.includes(r)&&[current,focus,anchor?.id].includes(r.id))]
+for(let r of shown){let b=btn(d,'',()=>{current=r.id;draw()},'row',r.id);b.setAttribute('aria-pressed',r.id===current);b.innerHTML='<b>'+r.title+'</b><span class=page>с. '+r.page+'</span><span class=meta>'+r.parent+' · <span class="'+(r.s===1?'verified':'')+'">'+status[r.s]+'</span>'+(late&&r.page===374?' · Новая':'')+'</span>'}
+if(!q&&rows.length>best.length&&(open||rows.length>shown.length))btn(d,open?'Свернуть список глав':'Показать ещё '+(rows.length-shown.length),()=>{open?full.delete(i):full.add(i);draw()},'more','m'+i)
+}}
+box.scrollTop=old;if(old>0&&anchor&&$(anchor.id))box.scrollTop+=$(anchor.id).getBoundingClientRect().top-y
+if(focus&&$(focus))$(focus).focus({preventScroll:true})
+}
+wave.onclick=()=>{late=!late;if(!late&&current==='r0-374')current='';draw()}
+filter.oninput=()=>{draw();box.scrollTop=0}
+document.onkeydown=e=>{if(e.key==='Escape'){filter.value='';draw();filter.focus();return}if(!['ArrowDown','ArrowUp'].includes(e.key))return;let a=[...box.querySelectorAll('.row')];if(!a.length)return;e.preventDefault();let i=a.indexOf(document.activeElement);a[Math.max(0,Math.min(a.length-1,i+(e.key==='ArrowDown'?1:-1)))].focus()}
+draw()
+</script></html>
