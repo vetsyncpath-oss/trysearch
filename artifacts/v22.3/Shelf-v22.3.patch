@@ -1,0 +1,392 @@
+diff --git a/SHELF-V22.3-RU.md b/SHELF-V22.3-RU.md
+new file mode 100644
+index 0000000..6fc3a6d
+--- /dev/null
++++ b/SHELF-V22.3-RU.md
+@@ -0,0 +1,42 @@
++# v22.3 · Прямые родители в заголовках глав
++
++Для сборки взять Search-v22.3-source.zip или наложить Shelf-v22.3-overlay.zip на исходники v22.2 из PR #21. Для ревью есть Shelf-v22.3.patch, применяется в корне v22.2. Нужен полный проект для сборки Obsidian. Повторите запрос, чтобы получить новые данные словаря в курсоре.
++
++Вместо распознавания чужих болезней из v22.2 на обычной полке работает ограниченное повышение после определения порядка книг. В уже отсортированном списке каждой книги строка может обойти соседей с меньшим бонусом. Максимальный подъём одной строки за проход указан ниже. Несколько таких строк могут по очереди обойти одного лидера. Равные бонусы сохраняют взаимный порядок. Подтверждённое прямое совпадение с попаданием в заголовок защищено от обгона.
++
++| Заголовок при запросе «панкреатит» | Основание | Максимум мест вверх |
++|---|---|---|
++| Pancreatitis | основное понятие, включая словарные варианты | 3 |
++| Pancreatic inflammation | два или больше разных прямых родителя | 2 |
++| Воспаление желудочно-кишечного тракта | один родитель | 1 |
++| Alopecia | нет совпадения | 0 |
++
++У родительских примеров в тексте есть упоминание панкреатита. Применяются имена, синонимы и алиасы прямых parents активного словаря. Переводы одного родителя не суммируются. Домены, предки второго уровня и расширения для добора не добавляются как самостоятельные родители. Для типовых подглав вроде Treatment проверяется ближайший раздел, прямое совпадение у него даёт до двух мест.
++
++Родительский бонус требует связи с фрагментом. Ищем исходную тему либо при двух родителях в заголовке ещё одного родителя в тексте, например carcinoma в Mammary gland tumors. Явные отрицания в проверяемой фразе отсекаются эвристически. Общий родитель всё ещё способен поднять побочное упоминание на одно место. Это навигация, а не подтверждение цитаты.
++
++Ограничения — одна основная тема, без локального фильтра, режима bookSearch, сравнений и явной дифференциальной диагностики. Составные запросы предмет + анатомия сохраняют v22.1. Не меняются оценка текста, допуск в ответ, исходный курсор, карточки лидеров и порядок источников. У поднятой строки атрибут data-title-bonus содержит бонус и позиции.
++
++## Проверка
++
++Из корня исходников с TypeScript, Node 24 и словарём Dictionary-04
++
++    SEARCH_DICT=/path/to/medical-translations.json node --test tests/shelf-dd-redesign.test.cjs
++    node tests/clinical-title-probe.cjs /path/to/medical-translations.json
++
++В 12 искусственных парах из PR #22 первым изначально стоит конкурент. Сравнивается только последний этап перестановки. В 10 случаях прямой заголовок выходит вперёд. Это проверка main, не оценка качества родителей. Для двух кошачьих диагнозов общие заголовки без указания вида и без конкретного диагноза в тексте не поднялись. Родительские соответствия отдельно проверены на панкреатите и карциноме молочной железы. Живые PDF и реальная частота ложных повышений не измерялись.
++
++~~~text
++панкреатит Pancreatitis 3 ↑
++сахарный диабет Diabetes mellitus 3 ↑
++гипертиреоз кошек Hyperthyroidism 0 =
++хроническая болезнь почек Chronic kidney disease 3 ↑
++атопический дерматит Atopic dermatitis 3 ↑
++эпилепсия Epilepsy 3 ↑
++пиометра Pyometra 3 ↑
++гипоадренокортицизм Hypoadrenocorticism 3 ↑
++астма кошек Asthma 0 =
++гипотиреоз Hypothyroidism 3 ↑
++цистит Cystitis 3 ↑
++пневмония Pneumonia 3 ↑
++~~~
+diff --git a/concepts/ConceptBuilder.ts b/concepts/ConceptBuilder.ts
+index e55da36..15df632 100644
+--- a/concepts/ConceptBuilder.ts
++++ b/concepts/ConceptBuilder.ts
+@@ -124,6 +124,8 @@ export interface Concept {
+     /** Broader names usable for provider candidate discovery only. */
+     retrievalAliases?: string[];
+     navigationTopics?: TopicLabels;
++    /** Distinct direct dictionary parents for shelf navigation only. */
++    shelfParents?: { source: string; terms: string[] }[];
+     abbreviations?: string[];
+     /** Original word/phrase from query (preserves casing). */
+     source: string;
+@@ -1628,6 +1630,27 @@ export async function buildConcepts(
+         echoHits: [...echoClasses.entries()].map(([t, e]) => `${t}:${e.cls}`),
+     });
+ 
++    // Resolve once while the active user dictionary is available. No domain
++    // fallback or recursive expansion, and no changes to provider aliases.
++    const canonical = (value: string) => {
++        const key = value.trim().toLowerCase();
++        return aliasState.synonymForwardMap?.get(key) ?? key;
++    };
++    for (const c of concepts) {
++        if (!c.isMain || c.isPhraseFragment || !c.parents?.length) continue;
++        const parents = new Map<string, string[]>();
++        for (const raw of c.parents) {
++            const source = canonical(raw);
++            if (!source || source === canonical(c.source) || parents.has(source)) continue;
++            const meta = aliasState.aliasMetadata?.get(source);
++            if (meta?.source === 'llm') continue;
++            const terms = [...new Set([source, raw, ...(meta?.synonyms ?? []),
++                ...(aliasState.aliasCache.get(source) ?? [])])].filter(t => t.trim().length > 2);
++            if (terms.length) parents.set(source, terms);
++        }
++        if (parents.size) c.shelfParents = Array.from(parents, ([source, terms]) => ({source, terms}));
++    }
++
+     return concepts;
+ }
+ 
+diff --git a/library/LibraryUIController.ts b/library/LibraryUIController.ts
+index d75f23f..7fb183f 100644
+--- a/library/LibraryUIController.ts
++++ b/library/LibraryUIController.ts
+@@ -1,7 +1,7 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { resolveSearchEngineSettings } from '../types/searchEngine';
+ import { searchCopy } from './SearchCopy';
+-import { chapterDemotion, chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
++import { chapterTitleBonus, chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
+ import { shelfPreview } from './ShelfPreview';
+ import { shelfDisplayText } from './ShelfDisplay';
+ import { prepareShelfNavigation } from './ShelfNavigation';
+@@ -1525,21 +1525,21 @@ export class LibraryUIController {
+             // Select a page by relevance before grouping, so articles remain reachable.
+             const keys = [...sources.keys()];
+             if (!queryLow && !footer.cursor?.bookSearch) keys.sort((a,b) => rank(leader.get(a)!, leader.get(b)!));
+-            // Freeze book order before moving incidental chapters within their owner.
+-            const demote = !queryLow && !footer.cursor?.bookSearch
+-                ? chapterDemotion(requirements ?? [], footer.cursor?.originalQuery ?? '') : undefined;
++            // Apply only inside each source after freezing book order.
++            const boost = !queryLow && !footer.cursor?.bookSearch && !priority
++                ? chapterTitleBonus(requirements ?? [], footer.cursor?.originalQuery ?? '') : undefined;
+             const reasons = new Map<number, string>();
+-            if (demote) for (const [key, rows] of sources) {
+-                const before = rows.slice();
+-                const change = demote(rows, shelf);
+-                if (!change) continue;
+-                change.anchors.forEach(i => anchors.add(i));
+-                for (const i of change.moved) {
+-                    reasons.set(i, 'Побочное упоминание в «' + shelf[i].heading + '», место ' +
+-                        (before.indexOf(i)+1) + ' → ' + (rows.indexOf(i)+1) + '. Профильная глава — «' +
+-                        shelf[change.anchor].heading + '».');
+-                }
+-                leader.set(key, rows.find(eligible) ?? rows[0]);
++            if (boost) for (const rows of sources.values()) {
++                if (rows.length < 2) continue;
++                const before = new Map(rows.map((index,pos) => [index,pos]));
++                const credits = boost(rows, shelf);
++                rows.forEach((index,pos) => {
++                    const from = before.get(index)!;
++                    if (pos < from) {
++                        anchors.add(index);
++                        reasons.set(index, '+' + credits.get(index) + ', ' + (from+1) + ' → ' + (pos+1));
++                    }
++                });
+             }
+             // Never drop the keyboard target when another source enters the first page.
+             for (const target of [anchor, selected]) if (target) {
+@@ -1641,7 +1641,7 @@ export class LibraryUIController {
+                     }
+                     visible.push(index);
+                     const row = this.renderShelfEntry(group, shelf[index], index, footer, msgId, dropdown, footerEl, searchState.query);
+-                    if (reasons.has(index)) row.setAttribute('data-demotion', reasons.get(index)!);
++                    if (reasons.has(index)) row.setAttribute('data-title-bonus', reasons.get(index)!);
+                     if (previousKeys && !previousKeys.has(entryIdentity(shelf[index]))) revealWhenVisible(row);
+                 }
+                 if (!queryLow && rows.length > preview.length) {
+diff --git a/library/RetrievalQuality.ts b/library/RetrievalQuality.ts
+index 55c3847..eb0cfda 100644
+--- a/library/RetrievalQuality.ts
++++ b/library/RetrievalQuality.ts
+@@ -24,8 +24,7 @@ function hitSourceKey(hit: LibraryHit): string {
+ }
+ 
+ export interface SearchRequirement {
+-    diagnosisAliases?: string[];
+-    diagnosisSites?: string[];
++    shelfParents?: Concept['shelfParents'];
+     /** Soft aspects participate in ranking, not mandatory coverage. Stored once on the first requirement. */
+     aspects?: ProximityConcept[];
+     source: string;
+@@ -107,8 +106,7 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
+         return { source: concept.source, terms: [...new Set([concept.source, ...concept.terms, ...(concept.synonyms ?? [])])],
+             ...(concept.navigationTopics ? {navigationTopics: concept.navigationTopics} : {}),
+             anatomy: concept.class === 'anatomy',
+-            ...(concept.class === 'nosology' ? { diagnosisAliases: [...(concept.retrievalAliases ?? [])],
+-                diagnosisSites: concepts.filter(c => c.class === 'anatomy' && !c.isPhraseFragment).flatMap(c => c.terms) } : {}),
++            ...(concept.shelfParents ? {shelfParents: concept.shelfParents} : {}),
+             subject: ['drug', 'nosology', 'entity'].includes(concept.class),
+             main: concept.isMain === true, species: concept.class === 'species',
+             abbreviations: [...(concept.abbreviations ?? [])], provenance: 'concept' };
+@@ -961,57 +959,57 @@ export function chapterTitlePriority(requirements: readonly SearchRequirement[])
+     };
+ }
+ 
+-/** Final presentation pass. Rows belong to one source and are already sorted.
+- * Never write a navigation preference back to passage evidence or the cursor. */
+-export function chapterDemotion(requirements: readonly SearchRequirement[], query: string) {
+-    const topics = requirements.filter(r => !r.species);
+-    const diagnosis = topics[0];
+-    if (topics.length !== 1 || !diagnosis?.diagnosisAliases || !query.trim()
+-        || /дифф|диф[ .-]*диаг|диф[ .-]*дз|сравн|отлич|различ|дифференц|\b(?:vs|versus|ddx|compar\w*|differ\w*|distinguish\w*)\b/iu.test(query)) return;
+-    const incidental = /дифференциал|диф{1,2}[ .-]*(?:диаг|дз)|исключить|отличать от|\b(?:differential\w*|ddx|rule[ds]? out|distinguish\w* from)\b/iu;
+-    const negative = /\b(?:not|no|without|absent|negative|excluded)\b|(?:^|\s)(?:не|нет|без|отсутств\p{L}*|исключ\p{L}*)(?:\s|$)/iu;
+-    const tumor = /\b(?:tumou?rs?|neoplasms?|neoplasia|neoplastic lesions?)\b|(?:опухол|новообразован|неопластическ)/iu;
+-    const otherDisease = /(?:sarcoma|lymphoma|melanoma|carcinoma|adenoma|mastitis)s?\b|(?:сарком|лимфом|меланом|карцином|аденом|мастит)[а-яё]*/iu;
+-    const otherOrgan = /\b(?:skin|cutaneous|lung|pulmonary|hepatic|liver|renal|kidney|bone|soft tissue|intestinal)\b|(?:^|\s)(?:кож|легк|лёгк|печен|почеч|костн|мягких ткан)/iu;
+-    const aliases = diagnosis.diagnosisAliases;
+-    const sites = diagnosis.diagnosisSites ?? [];
+-    const atSite = (s: string) => sites.some(t => searchAliasCount(s,t,[],1))
+-        || (diagnosis.terms.some(t => /\bmammary\b/i.test(t)) && /\bmammary\b|маммарн|молочн[а-яё]* +желез/iu.test(s));
+-    const kinds = [
+-        /\b(?:adeno)?carcinomas?\b|(?:адено)?карцином/iu,
+-        /\badenomas?\b|аденом/iu, /\bsarcomas?\b|(?:^|\s)сарком/iu,
+-        /\blymphomas?\b|лимфом/iu, /\bmelanomas?\b|меланом/iu,
+-    ].filter(re => diagnosis.terms.some(t => re.test(t)));
+-    const subtype = (s: string) => kinds.some(re => re.test(s));
+-    const exact = (s: string) => matches(s, diagnosis).strong;
+-    const alias = (s: string) => aliases.some(t => t.length > 3 && searchAliasCount(s,t,[],1));
++/** Position credits in a single pre-ranked book. Never update passage scores. */
++export function chapterTitleBonus(requirements: readonly SearchRequirement[], query: string) {
++    const topics = requirements.filter(r => !r.species && !r.derivedFrom);
++    const main = topics.find(r => r.main && r.subject);
++    if (!main || topics.length !== 1 || !query.trim()
++        || /дифф|диф[ .-]*(диаг|дз)|сравн|отлич|различ|\b(vs|versus|ddx|compar\w*|differ\w*|distinguish\w*)\b/iu.test(query)) return;
++    const parents = main.shelfParents ?? [];
+     const clean = (s: string) => stripPdfWikilinks(s).replace(/^\d+(?:\.\d+)*[.\s-]+/,'').trim();
+-    function classify(e: ShelfEntry) {
++    const cache = new Map<string, string[]>();
++    function labels(title: string) {
++        const found = cache.get(title);
++        if (found) return found;
++        const names = parents.filter(p => p.terms.some(t => searchAliasCount(title,t,[],1))).map(p => p.source);
++        cache.set(title,names);
++        return names;
++    }
++    function grade(e: ShelfEntry) {
+         const q = e.retrievalQuality;
+         if (e.isReferences || q?.reason === 'species-conflict' || q?.reason === 'opposite-direction'
+-            || q?.status === 'incidental') return;
++            || q?.status === 'incidental') return 0;
+         const own = clean(e.heading);
+-        const neutral = /^(?:diagnosis|treatment|pathology|classification|histology|prognosis|диагностика|лечение|патология|классификация|гистология|прогноз)$/iu;
++        if (matches(own,main!).strong) return 3;
++        const neutral = /^(diagnosis|treatment|pathology|classification|histology|prognosis|диагностика|лечение|патология|классификация|гистология|прогноз)$/iu;
+         const title = neutral.test(own) ? clean(e.headingChain?.[0] || e.displayParentHeading || e.chapterTitle || own) : own;
+-        if (exact(title) && !incidental.test(title)) return 'anchor';
+-        const sentences = [...new Set([e.matchExcerpt, q?.evidence])].flatMap(t => (t || '').split(/[.!?;\n]+/));
+-        const relevant = sentences.filter(s => exact(s) || subtype(s));
+-        if (atSite(title) && tumor.test(title) && relevant.some(s =>
+-            !negative.test(s) && !incidental.test(s) && !otherOrgan.test(s))) return 'anchor';
+-        if (alias(title) || atSite(title) || subtype(title) && !otherOrgan.test(title)) return;
+-        if (!(otherDisease.test(title) || (tumor.test(title) && otherOrgan.test(title)))) return;
+-        if (relevant.some(s => exact(s) || (atSite(s) && subtype(s))) && relevant.every(s => incidental.test(s))) return 'side';
++        const inherited = title !== own && matches(title,main!).strong;
++        const hits = labels(title);
++        if (!hits.length && !inherited) return 0;
++        const supported = [e.matchExcerpt,q?.evidence].some(text => text?.split(/[.!?;\n]+/).some(s => {
++            if (/\b(no|not|without|absent|negative|excluded)\b|(?:^|\s)(не|нет|без|отсутств\p{L}*|исключ\p{L}*)(?:\s|$)/iu.test(s)) return false;
++            return matches(s,main!).strong || (hits.length >= 2 && labels(s).some(p => !hits.includes(p)));
++        }));
++        if (!supported) return 0;
++        return inherited ? 2 : Math.min(2,hits.length);
+     }
+     return (rows: number[], shelf: readonly ShelfEntry[]) => {
+-        if (rows.length < 2) return;
+-        const labels = rows.map(i => classify(shelf[i]));
+-        const end = labels.lastIndexOf('anchor');
+-        if (end < 1 || !labels.slice(0,end).includes('side')) return;
+-        const prefix = rows.slice(0,end + 1);
+-        const moved = prefix.filter((_,i) => labels[i] === 'side');
+-        const kept = prefix.filter((_,i) => labels[i] !== 'side');
+-        const order = [...kept, ...moved];
+-        order.forEach((index,i) => { rows[i] = index; });
+-        return {anchor: kept[kept.length - 1], moved, anchors: prefix.filter((_,i) => labels[i] === 'anchor')};
++        const credits = new Map<number,number>();
++        for (const i of rows) credits.set(i,grade(shelf[i]));
++        // Stable insertion. A row may pass only weaker neighbours,
++        // up to its own maximum shift.
++        for (let pos=1; pos<rows.length; pos++) {
++            const index = rows[pos], bonus = credits.get(index)!;
++            let j = pos;
++            while (j > 0 && pos-j < bonus && bonus > credits.get(rows[j-1])!) {
++                const previous = shelf[rows[j-1]];
++                if (previous.retrievalQuality?.status === 'direct' && !previous.needsSourceCheck
++                    && previous.retrievalQuality.headingMatches) break;
++                rows[j] = rows[j-1];
++                j--;
++            }
++            rows[j] = index;
++        }
++        return credits;
+     };
+ }
+diff --git a/tests/clinical-title-probe.cjs b/tests/clinical-title-probe.cjs
+new file mode 100644
+index 0000000..0124059
+--- /dev/null
++++ b/tests/clinical-title-probe.cjs
+@@ -0,0 +1,33 @@
++const fs=require('node:fs'),{load,TFile,planner}=require(process.cwd()+'/tests/runtime.cjs');
++const q=load('library/RetrievalQuality'),d=load('library/LibraryAliasDictionary'),b=load('concepts/ConceptBuilder'),rt=load('concepts/RoleTelemetry');
++(async()=>{
++const s=d.createEmptyAliasState(),file=new TFile('medical-translations.json');
++await d.loadTranslationsFile({vault:{getAbstractFileByPath:()=>file,read:async()=>fs.readFileSync(process.argv[2],'utf8')}},file.path,s);
++async function parse(query){
++ const sink=rt.createRoleTelemetrySink();
++ const c=(await b.buildConcepts(query,s,undefined,undefined,{roleTelemetry:sink,useVaultContext:false,useIntentResolver:true})).filter(x=>x.terms.length);
++ const plan=planner.buildSearchPlan(c,null),roleTelemetry=rt.finalizeRoleTelemetry(sink,t=>b.isTokenCoveredByConcept(t,c));
++ const qs={plan,roleTelemetry,se:{unifiedExtendedPass:true,extendedPassMinCandidates:8}};
++ return {req:q.searchRequirements(c,qs),input:roleTelemetry.tokens.map(t=>t.token).join(' ')};
++}
++const cases=[
++ ['панкреатит','Pancreatitis','Gastroenteritis'],
++ ['сахарный диабет','Diabetes mellitus','Hyperadrenocorticism'],
++ ['гипертиреоз кошек','Hyperthyroidism','Chronic kidney disease'],
++ ['хроническая болезнь почек','Chronic kidney disease','Pyelonephritis'],
++ ['атопический дерматит','Atopic dermatitis','Scabies'],
++ ['эпилепсия','Epilepsy','Syncope'],
++ ['пиометра','Pyometra','Pregnancy'],
++ ['гипоадренокортицизм','Hypoadrenocorticism','Acute kidney injury'],
++ ['астма кошек','Asthma','Bronchitis'],
++ ['гипотиреоз','Hypothyroidism','Alopecia'],
++ ['цистит','Cystitis','Urolithiasis'],
++ ['пневмония','Pneumonia','Pulmonary edema']
++];
++for(const [query,heading,side] of cases){
++ const {req,input}=await parse(query), rank=q.chapterTitleBonus(req,input);
++ const rows=[0,1];
++ const grades=rank?.(rows,[{heading:side,matchExcerpt:'A differential diagnosis is '+heading+'.'},{heading,matchExcerpt:heading+' is discussed.'}]);
++ console.log(query,heading,grades?.get(1),rows[0]?'↑':'=');
++}
++})();
+diff --git a/tests/shelf-dd-redesign.test.cjs b/tests/shelf-dd-redesign.test.cjs
+index 2aafac7..e749aca 100644
+--- a/tests/shelf-dd-redesign.test.cjs
++++ b/tests/shelf-dd-redesign.test.cjs
+@@ -218,7 +218,10 @@ test('reference pages and partial body mentions remain accessible behind source
+ const quality = load('library/RetrievalQuality');
+ const diagnosis = 'карцинома молочной железы';
+ const req = [{source:diagnosis,terms:[diagnosis,'mammary carcinoma'],subject:true,main:true,
+-  abbreviations:[],diagnosisAliases:['mammary tumors'],aspects:[{terms:['mammary gland','молочная железа']}]}];
++  abbreviations:[],shelfParents:[
++    {source:'опухоль',terms:['tumor','tumors','опухоли']},
++    {source:'молочная железа',terms:['mammary gland','молочной железы']},
++    {source:'карцинома',terms:['carcinoma','карцинома']}],aspects:[{terms:['mammary gland','молочная железа']}]}];
+ const side = {heading:'Osteosarcoma',outlinePath:'one.md',score:99,matchExcerpt:'A differential diagnosis is mammary carcinoma.'};
+ const profile = {heading:'Mammary gland tumors',outlinePath:'one.md',score:1,matchExcerpt:'The most common histologic type is carcinoma.'};
+ test('incidental mention yields all five slots, remains accessible on expansion',()=>{
+@@ -231,28 +234,29 @@ test('incidental mention yields all five slots, remains accessible on expansion'
+     const shown = f.dropdown.all('rendered');
+     assert.equal(shown.length,6);
+     assert.equal(shown[5].text,side.heading);
+-    assert.match(shown[5].attributes['data-demotion'],/1 → 6/);
++    assert.match(shown[0].attributes['data-title-bonus'],/2 → 1/);
+     assert.equal(shelf[0],side);
+   } finally {f.restore()}
+ });
+-test('no penalty for neutral headings, real discussion, comparisons or missing evidence',()=>{
+-  const rank = (a,b,query=diagnosis)=>{
+-    const rows=[0,1];
+-    quality.chapterDemotion(req,query)?.(rows,[a,b]);
+-    return rows.join('');
++test('bounded parent credits and explicit main title, no score changes',()=>{
++  const rank = (entries,query=diagnosis)=>{
++    const rows=entries.map((_,i)=>i);
++    const credits=quality.chapterTitleBonus(req,query)?.(rows,entries);
++    return [rows.join(''),credits?.get(entries.length-1)];
+   };
+-  assert.equal(rank(side,profile),'10');
+-  assert.equal(rank({...side,heading:'Skin tumors'},profile),'10');
+-  assert.equal(rank({...side,heading:'Diagnosis'},profile),'01');
+-  assert.equal(rank({...side,heading:'Diagnosis',headingChain:['Mammary tumors']},profile),'01');
+-  assert.equal(rank({...side,heading:'Mammary tumors'},profile),'01');
+-  assert.equal(rank({...side,matchExcerpt:side.matchExcerpt+' Mammary carcinoma occurs frequently.'},profile),'01');
+-  assert.equal(rank(side,{...profile,matchExcerpt:'No carcinoma detected.'}),'01');
+-  assert.equal(rank(side,{...profile,matchExcerpt:''}),'01');
+-  assert.equal(rank(side,profile,'дифференциальный диагноз '+diagnosis),'01');
+-  assert.equal(rank(side,profile,'compare '+diagnosis),'01');
+-  assert.equal(rank({...side,heading:'Остеосаркома',matchExcerpt:'Дифференциальный диагноз включает карциному молочной железы.'},
+-    {...profile,heading:'Опухоли молочной железы',matchExcerpt:'Описана карцинома.'}),'10');
++  const one={...side,heading:'Skin tumors'};
++  const direct={...side,heading:'Mammary carcinoma'};
++  assert.deepEqual(rank([side,side,one]),['021',1]);
++  assert.deepEqual(rank([side,one,profile,direct]),['3210',3]);
++  assert.deepEqual(rank([side,side,side,side,direct]),['04123',3]);
++  assert.deepEqual(rank([side,{...profile,matchExcerpt:'No carcinoma detected.'}]),['01',0]);
++  assert.deepEqual(rank([side,{...profile,matchExcerpt:''}]),['01',0]);
++  assert.deepEqual(rank([side,{...profile,heading:'Diagnosis',headingChain:[profile.heading]}]),['10',2]);
++  assert.deepEqual(rank([side,{...profile,retrievalQuality:{reason:'species-conflict'}}]),['01',0]);
++  assert.deepEqual(rank([side,{...side,heading:'[[Mammary carcinoma.pdf]]'}]),['01',0]);
++  assert.equal(rank([side,profile],'дифференциальный диагноз '+diagnosis)[0],'01');
++  assert.equal(rank([side,profile],'compare '+diagnosis)[0],'01');
++  assert.equal(side.score,99);
+ });
+ 
+ test('Dictionary-04 through the candidate collector and dropdown', {skip:!process.env.SEARCH_DICT},async()=>{
+@@ -260,6 +264,14 @@ test('Dictionary-04 through the candidate collector and dropdown', {skip:!proces
+   const d=load('library/LibraryAliasDictionary'), b=load('concepts/ConceptBuilder'), rt=load('concepts/RoleTelemetry');
+   const s=d.createEmptyAliasState(), file=new TFile('medical-translations.json');
+   await d.loadTranslationsFile({vault:{getAbstractFileByPath:()=>file,read:async()=>require('node:fs').readFileSync(process.env.SEARCH_DICT,'utf8')}},file.path,s);
++  const pancreas=(await b.buildConcepts('панкреатит',s,undefined,undefined,{useVaultContext:false,useIntentResolver:true})).filter(x=>x.terms.length);
++  const titles=['Alopecia','Воспаление желудочно-кишечного тракта','Pancreatic inflammation','Pancreatitis',
++    'Inflammation and воспаление','Панкреатический процесс'];
++  const rows=titles.map((_,i)=>i);
++  const credits=quality.chapterTitleBonus(quality.searchRequirements(pancreas),'панкреатит')(rows,
++    titles.map(heading=>({heading,matchExcerpt:'Pancreatitis is discussed.'})));
++  assert.deepEqual([...credits.values()],[0,1,2,3,1,1]);
++  assert.deepEqual(rows.slice(0,3),[3,2,1]);
+   const sink=rt.createRoleTelemetrySink();
+   const c=(await b.buildConcepts(diagnosis,s,undefined,undefined,{roleTelemetry:sink,useVaultContext:false,useIntentResolver:true})).filter(x=>x.terms.length);
+   const state={plan:planner.buildSearchPlan(c,null),roleTelemetry:rt.finalizeRoleTelemetry(sink,t=>b.isTokenCoveredByConcept(t,c)),se:{unifiedExtendedPass:true}};
