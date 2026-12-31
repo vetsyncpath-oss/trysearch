@@ -1,0 +1,6 @@
+{"root":"/tmp/base/trysearch-main","deepMode":false,"checkpoint":5000,"timeout":30000,"searchTimedOut":true}
+{"root":"/tmp/base/trysearch-main","deepMode":true,"checkpoint":20000,"timeout":30000,"searchTimedOut":true}
+{"root":"/tmp/aud","deepMode":false,"checkpoint":5000,"timeout":30000,"searchTimedOut":true}
+{"root":"/tmp/aud","deepMode":true,"checkpoint":20000,"timeout":30000,"searchTimedOut":true}
+{"root":"v225","deepMode":false,"checkpoint":5000,"timeout":30000,"searchTimedOut":true}
+{"root":"v225","deepMode":true,"checkpoint":20000,"timeout":30000,"searchTimedOut":true}
