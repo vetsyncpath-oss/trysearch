@@ -1,0 +1,709 @@
+diff --git a/CACHE-V22.4-RU.md b/CACHE-V22.4-RU.md
+new file mode 100644
+index 0000000..41f438d
+--- /dev/null
++++ b/CACHE-V22.4-RU.md
+@@ -0,0 +1,25 @@
++# v22.4 · Параллельные переводы
++
++Наложите Shelf-v22.4-overlay.zip поверх исходников v22.3 из PR #23 или возьмите Search-v22.4-source.zip. Для проверки есть Shelf-v22.4.patch относительно v22.3. Это исходники доступной части проекта. Нужна сборка в полном проекте. Схема BodySearchCache осталась 11, ручная очистка и полная пересборка для обновления не нужны.
++
++## Что происходило
++
++В main.ts изменение перевода сбрасывало весь кэш текстов глав в памяти, тематический индекс и по таймеру классификатор. При этом LibraryDomainIndex пропускает .translations.md. Постоянный индекс BodySearchCache удалял только изменённую запись, но держал один трёхсекундный таймер на все книги. Запись любого перевода могла отложить обработку остальных. Файл .body-search-cache.json сохраняется целиком, поэтому смена его даты и размера не доказывает переиндексацию всех книг.
++
++## Изменения
++
++- У каждого перевода своя пауза 120 секунд для фонового обновления. Инвалидация немедленная. Поиск при необходимости вправе запросить индекс сразу. Если он уже актуален, очередь не повторяет работу. При старте по mtime учитывается оставшееся время ожидания. Ручная полная сборка остаётся отдельной операцией.
++- Сохранение перевода не сбрасывает тематический индекс. У глав сохраняются известные чужие владельцы по pdfToMdMap. При неопределённой привязке запись удаляется во избежание устаревших данных. Общее поколение по-прежнему защищает от записи устаревших результатов начатого чтения.
++- При выгрузке отключаются обработчики хранилища документов, таймеры отменяются. Ожидается незавершённая запись перед сохранением новых изменений. Если все строки прежней сборки временно исключены, её можно продолжить после перезапуска.
++- В проверке старта из PR #24 пустой перевод больше не считается успешным. Повторяемая неудача без изменения индекса не продвигает lastBuilt и не требует перезаписи. Повторная попытка после рестарта возможна.
++- Формат хранения по-прежнему общий. Сохранение реальных изменений может затрагивать весь JSON. Новый словарь может обновить termPages всех книг. Обновление времени модификации у многих переводов сделает их кандидатами на пересчёт.
++
++## Проверка
++
++Node 24 с TypeScript, из корня исходников
++
++    node --test --test-isolation=none tests/*cache*.test.cjs tests/document-store.test.cjs tests/retrieval-alias-evidence.test.cjs tests/*domain*.test.cjs
++
++В v22.3 прошло 31 из 37. В v22.4 прошло 40 из 43. Остались три ранее падавших теста quality-cache.test.cjs для повторной оценки релевантности в одном запросе. В тестах жизненного цикла модель фоновой операции приведена к интерфейсу SharedSearchWork.join. Шесть новых сценариев используют имитацию времени, vault и отдельных операций ввода-вывода. Повторно запущен probe.cjs из PR #24. Полный Obsidian с активным переводчиком не запускался.
++
++Для проверки на устройстве после запуска и через две минуты после последней записи перевода в консоли Obsidian выполнить `__naiSearchLog('lib print')`. Различайте waiting for quiet translations, фактические success в processRebuildQueue, rebuiltFiles в preloadIfStale и общее filesCount в save. Последнее отражает размер снимка.
+diff --git a/library/BodySearchCache.ts b/library/BodySearchCache.ts
+index 8e4509d..050dd99 100644
+--- a/library/BodySearchCache.ts
++++ b/library/BodySearchCache.ts
+@@ -127,17 +127,8 @@ export const CACHE_TMP_FILENAME = '.body-search-cache.json.tmp';
+ /** Debounce delay for save (ms). Coalesces multiple markDirty() calls. */
+ const SAVE_DEBOUNCE_MS = 5000;
+ 
+-/**
+- * [v5] Debounce delay for background lazy rebuild (ms).
+- * Когда .translations.md файл изменён/удалён/переименован/создан, его path
+- * добавляется в rebuildQueue. Timer срабатывает через REBUILD_DEBOUNCE_MS
+- * и запускает rebuild для всех queued paths.
+- *
+- * 3000ms = 3 секунды. Достаточно, чтобы собрать batch изменений (например,
+- * при bulk import или множественных saves от translation плагина) и
+- * обработать их одним проходом.
+- */
+-const REBUILD_DEBOUNCE_MS = 3000;
++/** Quiet period per translation. Explicit reads still rebuild immediately. */
++const REBUILD_DEBOUNCE_MS = 120_000;
+ 
+ /**
+  * [v5] Максимальное количество файлов в одной batch rebuild итерации.
+@@ -424,25 +415,9 @@ export class BodySearchCache {
+ 
+     private inflightRebuilds = new Map<string, SharedSearchWork<FileCacheEntry | null>>();
+ 
+-    /**
+-     * [v5] Background lazy rebuild queue.
+-     * Когда TranslationIndex инвалидировал entry (modify/delete/rename/create),
+-     * path добавляется в эту очередь. Debounced timer (REBUILD_DEBOUNCE_MS)
+-     * запускает background rebuild для всех queued paths.
+-     *
+-     * Queue — это Set (не Map), т.к. нам важны уникальные paths, не порядок.
+-     * Rebuild обрабатывает paths последовательно (не параллельно) — это
+-     * предотвращает I/O contention и CPU spikes при массовых изменениях
+-     * (например, bulk import .translations.md файлов).
+-     *
+-     * Если path уже в-flight (inflightRebuilds.has(path)) — пропускаем
+-     * (rebuildFile сам сделает Promise-dedup).
+-     *
+-     * Если rebuild падает — path НЕ возвращается в queue (логируем error,
+-     * пользователь может нажать "Rebuild" вручную).
+-     */
+-    private rebuildQueue: Set<string> = new Set();
+-    private rebuildTimer: number | null = null;
++    private unloaded = false;
++    private quietTimers = new Map<string, number>();
++    private rebuildQueue = new Set<string>();
+     private rebuildInFlight: boolean = false;
+ 
+     /** Body pages share the raw document and bounded view lifetime with PDF extraction. */
+@@ -1239,6 +1214,7 @@ export class BodySearchCache {
+      * @returns          FileCacheEntry or null if file not found / build failed.
+      */
+     async rebuildFile(transPath: string, execution?: SearchExecution): Promise<FileCacheEntry | null> {
++        if (this.unloaded) return null;
+         execution?.check();
+         if (!this.cache) await awaitSearch(execution, () => this.load());
+ 
+@@ -1301,14 +1277,13 @@ export class BodySearchCache {
+         try {
+             const entry = await this.buildFileIndex(transPath, content, pagesMap, execution);
+             execution?.check();
+-            if (!getTranslationDocumentStore(this.app).isCurrent(document)) return null;
++            if (this.unloaded || !getTranslationDocumentStore(this.app).isCurrent(document)) return null;
+             if (!entry) {
+                 // Build failed (no pages parsed) — remove from cache
+                 // [Ф2a / Р2-1] dfCorpus: вычесть вклад старой записи (если была).
+                 const oldFail = this.cache!.files.get(transPath);
+                 if (oldFail && this.dfCorpus) this.applyDfDelta(oldFail, -1);
+-                this.cache!.files.delete(transPath);
+-                this.markDirty();
++                if (this.cache!.files.delete(transPath)) this.markDirty();
+                 return null;
+             }
+ 
+@@ -1484,6 +1459,7 @@ export class BodySearchCache {
+                 }
+             }
+ 
++            if (this.unloaded) return;
+             // Check dictionary version — if changed, rebuild termPages
+             const currentDictVersion = this.dictionaryVersion ?? '';
+             if (this.cache!.dictionaryVersion !== currentDictVersion) {
+@@ -1492,6 +1468,7 @@ export class BodySearchCache {
+                     current: currentDictVersion,
+                 });
+                 await this.rebuildTermPages();
++                if (this.unloaded) return;
+                 this.cache!.dictionaryVersion = currentDictVersion;
+             }
+ 
+@@ -2459,6 +2436,7 @@ export class BodySearchCache {
+                 // Wildcard — clear entire cache
+                 DebugLogger.cache?.info?.('subscribeToInvalidation: wildcard invalidation, clearing cache', {});
+                 this.cacheGen++;
++                this.cancelPendingRebuild();
+                 // [PHASE 1-Б / Д1] Wildcard is a genuine global reset — prune all
+                 // per-file epochs too (global gen bump already aborts in-flight
+                 // rebuilds; this just prevents Map growth).
+@@ -2619,6 +2597,7 @@ export class BodySearchCache {
+         };
+ 
+         const armListeners = (): void => {
++            if (this.unloaded || !this._vaultEventsBound) return;
+             try {
+                 register(this.app.vault.on('create', (file: TFile) => onUpsert(file, 'create')));
+                 register(this.app.vault.on('modify', (file: TFile) => onUpsert(file, 'modify')));
+@@ -2664,6 +2643,9 @@ export class BodySearchCache {
+      *      dirty (awaited — caller in onUnload already awaits).
+      */
+     async unload(): Promise<void> {
++        this.unloaded = true;
++        this.cacheGen++;
++        this.buildAbortController?.abort();
+         try {
+             this.unsubscribeFromInvalidation();
+         } catch (e) {
+@@ -2671,21 +2653,16 @@ export class BodySearchCache {
+                 error: e instanceof Error ? e.message : String(e),
+             });
+         }
+-        if (this.rebuildTimer !== null) {
+-            window.clearTimeout(this.rebuildTimer);
+-            this.rebuildTimer = null;
+-        }
+-        if (this.rebuildQueue.size > 0) {
+-            DebugLogger.cache?.info?.('unload: dropping pending rebuild queue', {
+-                dropped: this.rebuildQueue.size,
+-            });
+-            this.rebuildQueue.clear();
+-        }
++        this.rebuildQueue.clear();
+         if (this.saveTimer !== null) {
+             window.clearTimeout(this.saveTimer);
+             this.saveTimer = null;
+         }
++        if (this.savePromise) {
++            try { await this.savePromise; } catch { this.dirty = true; }
++        }
+         if (this.dirty) {
++            this.dirty = false;
+             await this.save();
+         }
+         this._vaultEventsBound = false;
+@@ -2708,8 +2685,11 @@ export class BodySearchCache {
+         try {
+             if (!this.cache) await this.load();
+ 
++            const preloadGeneration = this.cacheGen;
+             const status = this.getStatus();
+-            if (!status.ready || status.filesCount === 0) {
++            // A previously built snapshot can temporarily have zero rows when
++            // every translation was edited shortly before shutdown.
++            if (!status.filesCount && !status.lastBuilt) {
+                 DebugLogger.cache?.info?.('preloadIfStale: cache empty (use Rebuild command to populate)', {
+                     filesCount: status.filesCount,
+                 });
+@@ -2719,23 +2699,29 @@ export class BodySearchCache {
+             // Get all translation files
+             const transPaths = await this.getAllTransPaths();
+ 
++            if (this.unloaded || this.cacheGen !== preloadGeneration) return;
+             // Find stale files (mtime mismatch) and missing files (not in cache)
+             const staleFiles: string[] = [];
+-            let missingCount = 0;
+-            for (const path of transPaths) {
++            let missingCount = 0, deferred = 0;
++            for (const path of new Set(transPaths)) {
+                 const file = this.app.vault.getAbstractFileByPath(path);
+                 if (!(file instanceof TFile)) continue;
+                 const cached = this.cache!.files.get(path);
+-                if (!cached) {
+-                    missingCount++;
+-                    staleFiles.push(path);
+-                } else if (cached.mtime !== file.stat.mtime) {
+-                    staleFiles.push(path);
++                if (cached && cached.mtime === file.stat.mtime) continue;
++                const remaining = REBUILD_DEBOUNCE_MS - Math.max(0, Date.now() - file.stat.mtime);
++                if (remaining > 0 && path.endsWith('.translations.md')) {
++                    if (!this.quietTimers.has(path)) this.scheduleRebuild(path, remaining);
++                    deferred++;
++                    continue;
+                 }
++                if (!cached) missingCount++;
++                staleFiles.push(path);
+             }
+ 
++            if (deferred) DebugLogger.cache?.info?.('preloadIfStale: waiting for quiet translations', { deferred });
+             // Check dictionary version
+             const currentDictVersion = await this.getDictionaryVersion();
++            if (this.unloaded || this.cacheGen !== preloadGeneration) return;
+             const dictChanged = this.cache!.dictionaryVersion !== currentDictVersion;
+             // [v8 FIX] Guard от false positives: getDictionaryVersion может вернуть 'unknown'
+             // если medical-translations.json временно недоступен (I/O error, файл перемещается).
+@@ -2774,12 +2760,16 @@ export class BodySearchCache {
+                                 newVersion: currentDictVersion,
+                             });
+                             await this.rebuildTermPages();
++                            if (this.unloaded || this.cacheGen !== preloadGeneration) return;
+                             this.cache!.dictionaryVersion = currentDictVersion;
+                         }
++                        let rebuiltFiles = 0;
+                         for (const path of staleFiles) {
+                             await new Promise(r => setTimeout(r, 0));
+                             try {
+-                                await this.rebuildFile(path);
++                                if (this.unloaded || this.cacheGen !== preloadGeneration) return;
++                                if (!this.quietTimers.has(path) && !this.hasIndexedFile(path)
++                                    && await this.rebuildFile(path)) rebuiltFiles++;
+                             } catch (e) {
+                                 DebugLogger.cache?.warn?.('preloadIfStale: failed to rebuild file', {
+                                     path: path.split('/').pop(),
+@@ -2787,10 +2777,11 @@ export class BodySearchCache {
+                                 });
+                             }
+                         }
+-                        this.cache!.lastBuilt = Date.now();
+-                        await this.save();
++                        if (this.unloaded || this.cacheGen !== preloadGeneration) return;
++                        if (rebuiltFiles) this.cache!.lastBuilt = Date.now();
++                        if (rebuiltFiles || isRealDictChange) this.markDirty();
+                         DebugLogger.cache?.info?.('preloadIfStale: background rebuild complete', {
+-                            rebuiltFiles: staleFiles.length,
++                            rebuiltFiles, candidates: staleFiles.length,
+                             totalFiles: this.cache!.files.size,
+                         });
+                     } catch (e) {
+@@ -2810,8 +2801,9 @@ export class BodySearchCache {
+                     try {
+                         await this.ensureDictionarySet();
+                         await this.rebuildTermPages();
++                        if (this.unloaded || this.cacheGen !== preloadGeneration) return;
+                         this.cache!.dictionaryVersion = currentDictVersion;
+-                        await this.save();
++                        this.markDirty();
+                         DebugLogger.cache?.info?.('preloadIfStale: termPages rebuild complete', {
+                             newDictVersion: currentDictVersion,
+                         });
+@@ -2827,7 +2819,7 @@ export class BodySearchCache {
+                 DebugLogger.cache?.warn?.('preloadIfStale: dictionary version is "unknown" (file unavailable), skipping termPages rebuild', {
+                     cachedDictVersion: this.cache!.dictionaryVersion,
+                 });
+-            } else {
++            } else if (!deferred) {
+                 DebugLogger.cache?.info?.('preloadIfStale: cache fresh', {
+                     filesCount: status.filesCount,
+                     totalTransFiles: transPaths.length,
+@@ -2922,6 +2914,7 @@ export class BodySearchCache {
+         const removed = this.cache.files.get(transPath);
+         if (removed && this.dfCorpus) this.applyDfDelta(removed, -1);
+         const existed = this.cache.files.delete(transPath);
++        this.cancelQuietPeriod(transPath);
+         this.fileEpoch.delete(transPath);
+         if (existed) {
+             this.markDirty();
+@@ -2930,53 +2923,27 @@ export class BodySearchCache {
+         return existed;
+     }
+ 
+-    /**
+-     * [v5] Schedule background lazy rebuild for a file.
+-     *
+-     * Добавляет path в rebuildQueue и запускает debounced timer.
+-     * Timer срабатывает через REBUILD_DEBOUNCE_MS и вызывает processRebuildQueue.
+-     *
+-     * Lazy — rebuild запускается только если плагин активен (chat view открыт
+-     * или библиотечный поиск используется). Если плагин неактивен — paths
+-     * остаются в очереди, rebuild запустится при следующей активности.
+-     *
+-     * @param transPath  Path to .translations.md file.
+-     */
+-    scheduleRebuild(transPath: string): void {
+-        if (!transPath || !transPath.endsWith('.translations.md')) return;
+-
+-        this.rebuildQueue.add(transPath);
++    private cancelQuietPeriod(path: string): void {
++        const timer = this.quietTimers.get(path);
++        if (timer !== undefined) window.clearTimeout(timer);
++        this.quietTimers.delete(path);
++        this.rebuildQueue.delete(path);
++    }
+ 
+-        // Reset timer (debounce) — coalesce multiple invalidations into one rebuild batch
+-        if (this.rebuildTimer !== null) {
+-            window.clearTimeout(this.rebuildTimer);
+-        }
+-        this.rebuildTimer = window.setTimeout(() => {
+-            this.rebuildTimer = null;
++    scheduleRebuild(transPath: string, delay = REBUILD_DEBOUNCE_MS): void {
++        if (this.unloaded || !transPath?.endsWith('.translations.md')) return;
++        this.cancelQuietPeriod(transPath);
++        const timer = window.setTimeout(() => {
++            if (this.unloaded || this.quietTimers.get(transPath) !== timer) return;
++            this.quietTimers.delete(transPath);
++            this.rebuildQueue.add(transPath);
+             void this.processRebuildQueue();
+-        }, REBUILD_DEBOUNCE_MS);
+-
+-        DebugLogger.cache?.trace?.('scheduleRebuild: queued', {
+-            transPath,
+-            queueSize: this.rebuildQueue.size,
+-            debounceMs: REBUILD_DEBOUNCE_MS,
+-        });
++        }, delay);
++        this.quietTimers.set(transPath, timer);
+     }
+ 
+-    /**
+-     * [v5] Process rebuild queue — rebuild all queued files in background.
+-     *
+-     * Algorithm:
+-     *   1. Snapshot queue → array, clear queue.
+-     *   2. Process in batches of REBUILD_BATCH_SIZE.
+-     *   3. Between batches — yield to UI (REBUILD_BATCH_DELAY_MS).
+-     *   4. For each path — call rebuildFile (Promise-dedup via inflightRebuilds).
+-     *   5. Skip paths already in-flight.
+-     *   6. If rebuild fails — log error, continue (path NOT re-queued).
+-     *
+-     * Sequential (not parallel) — prevents I/O contention and CPU spikes.
+-     */
+     private async processRebuildQueue(): Promise<void> {
++        if (this.unloaded) return;
+         // Guard: if rebuild already in-flight, skip (next timer will pick up new paths)
+         if (this.rebuildInFlight) {
+             DebugLogger.cache?.trace?.('processRebuildQueue: already running, skipping', {
+@@ -2986,6 +2953,7 @@ export class BodySearchCache {
+         }
+ 
+         // Snapshot queue and clear it (new paths can be added during processing)
++        const generation = this.cacheGen;
+         const paths = Array.from(this.rebuildQueue);
+         this.rebuildQueue.clear();
+ 
+@@ -3007,14 +2975,19 @@ export class BodySearchCache {
+                 const batch = paths.slice(i, i + REBUILD_BATCH_SIZE);
+ 
+                 for (const path of batch) {
+-                    // Skip if already in-flight (e.g., user triggered manual rebuild)
+-                    if (this.inflightRebuilds.has(path)) {
+-                        skipCount++;
+-                        DebugLogger.cache?.trace?.('processRebuildQueue: skip in-flight', { path });
+-                        continue;
+-                    }
+-
++                    // A foreground read may have finished or become stale while we waited.
+                     try {
++                        if (this.unloaded || generation !== this.cacheGen) return;
++                        const pending = this.inflightRebuilds.get(path);
++                        if (pending) {
++                            try { await pending.join(); } catch { /* recheck freshness below */ }
++                        }
++                        if (this.unloaded || generation !== this.cacheGen) return;
++                        if (this.quietTimers.has(path) || this.hasIndexedFile(path)
++                            || !(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) {
++                            skipCount++;
++                            continue;
++                        }
+                         const entry = await this.rebuildFile(path);
+                         if (entry) {
+                             successCount++;
+@@ -3039,7 +3012,8 @@ export class BodySearchCache {
+             }
+ 
+             // Save cache after batch processing (if any entries were rebuilt)
+-            if (successCount > 0) {
++            if (successCount > 0 && !this.unloaded && generation === this.cacheGen) {
++                this.cache!.lastBuilt = Date.now();
+                 this.markDirty();
+             }
+ 
+@@ -3054,32 +3028,13 @@ export class BodySearchCache {
+             this.rebuildInFlight = false;
+ 
+             // If new paths were added during processing — schedule another run
+-            if (this.rebuildQueue.size > 0) {
+-                DebugLogger.cache?.trace?.('processRebuildQueue: new paths added during processing, scheduling next run', {
+-                    newQueueSize: this.rebuildQueue.size,
+-                });
+-                if (this.rebuildTimer !== null) {
+-                    window.clearTimeout(this.rebuildTimer);
+-                }
+-                this.rebuildTimer = window.setTimeout(() => {
+-                    this.rebuildTimer = null;
+-                    void this.processRebuildQueue();
+-                }, REBUILD_DEBOUNCE_MS);
+-            }
++            if (!this.unloaded && this.rebuildQueue.size) void this.processRebuildQueue();
+         }
+     }
+ 
+-    /**
+-     * [v5] Cancel any pending rebuild timer (called on unload or clear).
+-     */
+     private cancelPendingRebuild(): void {
+-        if (this.rebuildTimer !== null) {
+-            window.clearTimeout(this.rebuildTimer);
+-            this.rebuildTimer = null;
+-        }
+-        // Note: in-flight rebuild is NOT cancelled — let it complete.
+-        // rebuildFile is atomic (reads file, builds index, writes to cache).
+-        // Cancelling mid-flight could leave cache in inconsistent state.
++        for (const timer of this.quietTimers.values()) window.clearTimeout(timer);
++        this.quietTimers.clear();
+         this.rebuildQueue.clear();
+         DebugLogger.cache?.debug?.('cancelPendingRebuild: cleared queue and timer', {});
+     }
+@@ -3204,6 +3159,7 @@ export class BodySearchCache {
+      * запуском нового. Гарантируется max 1 одновременный save().
+      */
+     private markDirty(): void {
++        if (this.unloaded) return;
+         this.dirty = true;
+         if (this.saveTimer !== null) return; // already scheduled
+         this.saveTimer = window.setTimeout(async () => {
+diff --git a/library/LibraryRetriever.ts b/library/LibraryRetriever.ts
+index b8cb40e..5d7a160 100644
+--- a/library/LibraryRetriever.ts
++++ b/library/LibraryRetriever.ts
+@@ -1,3 +1,4 @@
++import { findTranslationPluginFast } from '../PluginDiscovery';
+ import { isLibraryDocument } from './LibrarySearchScope';
+ import { resultKey } from './ResultIdentity';
+ import { SearchDiagnosticsStore } from './SearchDiagnostics';
+@@ -1202,10 +1203,19 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+      */
+     public chapterCacheGeneration = 0;
+ 
+-    public invalidateChapterCache(): void {
++    public invalidateChapterCache(path?: string, oldPath?: string): void {
++        // Keep the generation barrier for reads that started before the edit.
+         this.chapterCacheGeneration++;
+-        this._cachedChapterText.clear();
+-        DebugLogger.lib?.debug?.('invalidateChapterCache: cleared all chapter text cache entries');
++        if (!this._cachedChapterText.size) return;
++        const mapping = path ? findTranslationPluginFast(this.app)?.pdfToMdMap : undefined;
++        for (const key of this._cachedChapterText.keys()) {
++            const pdf = key.split('#', 1)[0];
++            const owner = mapping?.get(pdf);
++            // If the owner is unknown (including a deleted mapping), discard
++            // conservatively. Never serve a snapshot of ambiguous origin.
++            if (!owner || owner === path || owner === oldPath || !/\.pdf$/i.test(pdf))
++                this._cachedChapterText.delete(key);
++        }
+     }
+ 
+     /**
+diff --git a/main.ts b/main.ts
+index e31fd04..8b1f2af 100644
+--- a/main.ts
++++ b/main.ts
+@@ -1,3 +1,4 @@
++import { disposeTranslationDocumentStore } from './pdf/TranslationDocumentStore';
+ import { trackSearchWorkspaceInteraction } from './library/SearchWorkspaceInteraction';
+ import type { SearchProgressListener } from './library/SearchExecution';
+ import { formatSearchNotice } from './library/SearchCopy';
+@@ -1219,6 +1220,7 @@ export default class NoteAIAssistantPlugin extends Plugin {
+             console.warn('[Grammar] dispose failed on unload:', e);
+         }
+ 
++        disposeTranslationDocumentStore(this.app);
+         // [BODY-SEARCH-CACHE v2.0] Cleanup on unload.
+         // V2 uses unload() — single method that:
+         //   1. Cancels pending save/rebuild timers
+@@ -1608,23 +1610,18 @@ export default class NoteAIAssistantPlugin extends Plugin {
+             }, 3000);
+         };
+         const invalidateLibCaches = (file: TFile, event: 'create' | 'delete' | 'rename' | 'modify', oldPath?: string) => {
+-            if (!(file instanceof TFile) || file.extension !== 'md') return;
+-            // [N12 FIX / ВОЛНА 6] ГЕЙТ домен-кеша по релевантности: правка
+-            // посторонней заметки больше не валит domainChaptersCache.
+-            // Инвалидация — только если файл переводческий ИЛИ уже состоит в
+-            // кеше доменов (обратный индекс domainFilesReverse, DomainIndex).
+-            // Осознанный размен (ВП-13): заметка, добавленная в домен ПОСЛЕ
+-            // последней сборки правкой (не create/rename — те безусловны),
+-            // подхватится при следующей легитимной пересборке.
+-            const isTranslations = file.path.endsWith('.translations.md');
+-            if (isTranslations || event !== 'modify'
+-                || this.libraryRetriever?.isDomainCacheRelevant(file.path) === true
+-                || (!!oldPath && this.libraryRetriever?.isDomainCacheRelevant(oldPath) === true)) {
+-                this.libraryRetriever?.invalidateDomainChaptersCache();
++            if (!(file instanceof TFile)) return;
++            const translation = file.path.endsWith('.translations.md');
++            const wasTranslation = oldPath?.endsWith('.translations.md');
++            if (translation || wasTranslation) {
++                this.libraryRetriever?.invalidateChapterCache(translation ? file.path : oldPath, oldPath);
++                // Translations are excluded from LibraryDomainIndex. A rename
++                // across the translation/outline boundary still affects membership.
++                if (event !== 'rename' || (translation && wasTranslation)) return;
+             }
+-            // Chapter text cache: only for .translations.md files
+-            if (isTranslations) {
+-                this.libraryRetriever?.invalidateChapterCache();
++            if (file.extension !== 'md' && !oldPath?.endsWith('.md')) return;
++            if (event !== 'modify' || this.libraryRetriever?.isDomainCacheRelevant(file.path) === true) {
++                this.libraryRetriever?.invalidateDomainChaptersCache();
+             }
+             // classifierCache — для любого .md, но дебаунсом (см. выше).
+             scheduleClassifierInvalidation();
+diff --git a/pdf/TranslationDocumentStore.ts b/pdf/TranslationDocumentStore.ts
+index dad51c6..a821983 100644
+--- a/pdf/TranslationDocumentStore.ts
++++ b/pdf/TranslationDocumentStore.ts
+@@ -51,17 +51,23 @@ export class TranslationDocumentStore {
+     private evidenceVersions = new Map<string, { valid: boolean }>();
+     private counters = { reads: 0, hits: 0, joins: 0, viewBuilds: 0, evictions: 0, stale: 0 };
+ 
++    private readonly refs: unknown[] = [];
++
+     constructor(private app: DocumentApp, private maxBytes = 96 * 1024 * 1024,
+         private maxDocuments = 64) {
+-        // Lifetime is the vault lifetime: a WeakMap singleton installs these once.
+         const vault = app.vault;
+-        vault.on('modify', file => this.invalidate(file.path));
+-        vault.on('delete', file => this.invalidate(file.path));
+-        vault.on('create', file => this.invalidate(file.path));
+-        vault.on('rename', (file, oldPath) => {
++        for (const event of ['modify', 'delete', 'create'])
++            this.refs.push(vault.on(event, file => this.invalidate(file.path)));
++        this.refs.push(vault.on('rename', (file, oldPath) => {
+             if (oldPath) this.invalidate(oldPath);
+             this.invalidate(file.path);
+-        });
++        }));
++    }
++
++    dispose(): void {
++        this.clear();
++        const vault = this.app.vault as {offref?: (ref: unknown) => void};
++        for (const ref of this.refs.splice(0)) if (ref != null) vault.offref?.(ref);
+     }
+ 
+     isCurrent(doc: TranslationDocument): boolean {
+@@ -232,3 +238,9 @@ export function getTranslationDocumentStore(app: DocumentApp): TranslationDocume
+     if (!store) stores.set(app.vault, store = new TranslationDocumentStore(app));
+     return store;
+ }
++
++export function disposeTranslationDocumentStore(app: DocumentApp): void {
++    const store = stores.get(app.vault);
++    stores.delete(app.vault);
++    store?.dispose();
++}
+diff --git a/tests/translation-quiet-cache.test.cjs b/tests/translation-quiet-cache.test.cjs
+new file mode 100644
+index 0000000..5bdf87c
+--- /dev/null
++++ b/tests/translation-quiet-cache.test.cjs
+@@ -0,0 +1,77 @@
++const {test}=require('node:test');
++const assert=require('node:assert/strict');
++const {TFile,load,methodClass,DebugLogger}=require('./runtime.cjs');
++const {BodySearchCache}=load('library/BodySearchCache');
++function fixture(t){
++ const previous=global.window;
++ let time=0,seq=0;
++ const timers=new Map(), listeners=new Map(),calls=[];
++ global.window={setTimeout(fn,delay){timers.set(++seq,{fn,at:time+delay});return seq},clearTimeout(id){timers.delete(id)}};
++ t.after(()=>{global.window=previous});
++ const files=['a','b','c'].map(n=>new TFile(n+'.translations.md'));
++ const vault={getAbstractFileByPath:p=>files.find(f=>f.path===p),on(name,fn){
++  const group=listeners.get(name)||[];group.push(fn);listeners.set(name,group);
++ }};
++ const b=new BodySearchCache({vault,workspace:{onLayoutReady:fn=>fn()}},{});
++ b.cache={files:new Map(files.map(f=>[f.path,{mtime:1}])),lastBuilt:123,dictionaryVersion:'same'};
++ b.rebuildFile=async path=>{calls.push(path);const entry={mtime:vault.getAbstractFileByPath(path).stat.mtime};b.cache.files.set(path,entry);return entry};
++ b.save=async()=>{};
++ b.subscribeToVaultEvents();
++ const change=f=>{f.stat.mtime++;for(const fn of [...listeners.get('modify')])fn(f)};
++ async function tick(delta){
++  const to=time+delta;
++  for(;;){
++   const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
++   if(!next||next[1].at>to)break;
++   time=next[1].at;timers.delete(next[0]);await next[1].fn();await new Promise(r=>setImmediate(r));
++  }
++  time=to;
++ }
++ return {b,calls,files,tick,change};
++}
++test('parallel edits have independent 120s windows and leave the third book intact',async t=>{
++ const {b,calls,files:[a,d,c],tick,change}=fixture(t);
++ const untouched=b.peek(c.path);
++ change(a);change(d);assert.equal(b.peek(a.path),null);
++ await tick(90000);change(a);await tick(29999);assert.deepEqual(calls,[]);
++ await tick(1);assert.deepEqual(calls,[d.path]);
++ await tick(90000);assert.deepEqual(calls,[d.path,a.path]);assert.equal(b.peek(c.path),untouched);
++});
++test('foreground search gets fresh data immediately, queued task skips it, unload cancels others',async t=>{
++ const {b,calls,files:[a,d],tick,change}=fixture(t);
++ change(a);assert.equal((await b.get(a.path)).mtime,2);await tick(120000);
++ change(d);await b.unload();await tick(120000);assert.deepEqual(calls,[a.path]);
++});
++test('startup waits only the remaining interval for a recent edit',async t=>{
++ const {b,calls,files:[a],tick}=fixture(t);
++ b.getAllTransPaths=async()=>[a.path];b.getDictionaryVersion=async()=>'same';
++ a.stat.mtime=Date.now()-60000;
++ await b.preloadIfStale();await tick(55000);assert.deepEqual(calls,[]);
++ await tick(6000);assert.deepEqual(calls,[a.path]);
++});
++test('on a known PDF owner only affected and unresolved chapter snapshots expire',()=>{
++ const mapping=new Map([['a.pdf','a.translations.md'],['b.pdf','b.translations.md']]);
++ const C=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['invalidateChapterCache'],{findTranslationPluginFast:()=>({pdfToMdMap:mapping})});
++ const p=new C();p.chapterCacheGeneration=0;p._cachedChapterText=new Map(['a','b','c'].map(x=>[x+'.pdf#1#Title',new Map()]));
++ p.invalidateChapterCache('a.translations.md');
++ assert.deepEqual([...p._cachedChapterText.keys()],['b.pdf#1#Title']);
++ p.invalidateChapterCache();assert.equal(p._cachedChapterText.size,0);
++});
++test('previously built but fully invalidated snapshot resumes, virgin cache stays cold',async t=>{
++ const {b,calls,files:[a],tick}=fixture(t);
++ b.cache.files.clear();b.cache.lastBuilt=0;
++ b.getAllTransPaths=async()=>[a.path];b.getDictionaryVersion=async()=>'same';
++ a.stat.mtime=Date.now();
++ await b.preloadIfStale();assert.equal(b.quietTimers.size,0);
++ b.cache.lastBuilt=123;
++ await b.preloadIfStale();await tick(120000);assert.deepEqual(calls,[a.path]);
++});
++test('failed startup indexing does not advance lastBuilt or save a non-change',async t=>{
++ const {b,files:[a]}=fixture(t);
++ b.cache.files.delete(a.path);
++ b.getAllTransPaths=async()=>[a.path];b.getDictionaryVersion=async()=>'same';
++ b.ensureDictionarySet=async()=>{};
++ const done=new Promise(resolve=>{b.rebuildFile=async()=>{resolve();return null}});
++ await b.preloadIfStale();await done;await new Promise(r=>setImmediate(r));
++ assert.equal(b.cache.lastBuilt,123);assert.equal(b.dirty,false);
++});
+diff --git a/tests/troubleshoot-cache-lifecycle.test.cjs b/tests/troubleshoot-cache-lifecycle.test.cjs
+index 4375e07..14855cb 100644
+--- a/tests/troubleshoot-cache-lifecycle.test.cjs
++++ b/tests/troubleshoot-cache-lifecycle.test.cjs
+@@ -1,19 +1,19 @@
+ const {test} = require('node:test');
+ const assert = require('node:assert/strict');
+-const {load, methodClass, DebugLogger} = require('./runtime.cjs');
++const {load, methodClass, TFile, DebugLogger} = require('./runtime.cjs');
+ const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {promise, resolve}; };
+ const windowMock = {setTimeout, clearTimeout};
+ 
+ function queueProbe() {
+  const C = methodClass('library/BodySearchCache.ts', 'BodySearchCache', ['processRebuildQueue'],
+-   {DebugLogger, window: windowMock, REBUILD_BATCH_SIZE: 2, REBUILD_BATCH_DELAY_MS: 1, REBUILD_DEBOUNCE_MS: 2});
+- const p = new C(); Object.assign(p, {unloaded:false, rebuildInFlight:false, rebuildTimer:null,
++   {DebugLogger, TFile, window: windowMock, REBUILD_BATCH_SIZE: 2, REBUILD_BATCH_DELAY_MS: 1, REBUILD_DEBOUNCE_MS: 2});
++ const p = new C(); Object.assign(p, {unloaded:false, rebuildInFlight:false, quietTimers:new Map(), cache:{}, app:{vault:{getAbstractFileByPath:p=>new TFile(p)}},
+    rebuildQueue:new Set(['a.translations.md']), inflightRebuilds:new Map(), markDirty() {}}); return p;
+ }
+ 
+ test('invalidation during an active rebuild is retried instead of dropped', async () => {
+  const p = queueProbe(), previous = deferred(); let calls = 0;
+- p.inflightRebuilds.set('a.translations.md', previous.promise);
++ p.inflightRebuilds.set('a.translations.md', {join:()=>previous.promise});
+  p.hasIndexedFile = () => false; p.rebuildFile = async () => { calls++; return {}; };
+  const task = p.processRebuildQueue(); assert.equal(calls, 0); previous.resolve(null); await task;
+  assert.equal(calls, 1); assert.equal(p.rebuildQueue.size, 0);
+@@ -21,7 +21,7 @@ test('invalidation during an active rebuild is retried instead of dropped', asyn
+ 
+ test('an already fresh result after waiting does not trigger a duplicate rebuild', async () => {
+  const p = queueProbe(), previous = deferred(); let calls = 0;
+- p.inflightRebuilds.set('a.translations.md', previous.promise);
++ p.inflightRebuilds.set('a.translations.md', {join:()=>previous.promise});
+  p.hasIndexedFile = () => true; p.rebuildFile = async () => { calls++; return {}; };
+  const task = p.processRebuildQueue(); previous.resolve({}); await task; assert.equal(calls, 0);
+ });
+@@ -39,10 +39,10 @@ test('unload waits for an existing save and then flushes a newer dirty snapshot'
+ 
+ test('queue does not launch a rebuild after unloading while it waits for an older one', async () => {
+  const p = queueProbe(), previous = deferred(); let calls = 0;
+- p.inflightRebuilds.set('a.translations.md', previous.promise);
++ p.inflightRebuilds.set('a.translations.md', {join:()=>previous.promise});
+  p.hasIndexedFile = () => false; p.rebuildFile = async () => { calls++; return {}; };
+  const task = p.processRebuildQueue(); p.unloaded = true; previous.resolve(); await task;
+- assert.equal(calls,0); assert.equal(p.rebuildTimer,null);
++ assert.equal(calls,0); assert.equal(p.quietTimers.size,0);
+ });
+ 
+ test('store disposal unregisters all vault listeners and invalidates pending reads', async () => {

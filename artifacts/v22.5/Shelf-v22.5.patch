@@ -1,0 +1,507 @@
+diff --git a/CACHE-TIMING-V22.5-RU.md b/CACHE-TIMING-V22.5-RU.md
+new file mode 100644
+index 0000000..5840634
+--- /dev/null
++++ b/CACHE-TIMING-V22.5-RU.md
+@@ -0,0 +1,37 @@
++# v22.5 · Кэш и время поиска
++
++Архив Search-v22.5-source.zip содержит весь доступный исходный код. Shelf-v22.5-overlay.zip накладывается с сохранением путей на v22.3 или v22.4. Отдельный патч Shelf-v22.5.patch рассчитан строго на v22.4. Нужна сборка в полном проекте. Ручное удаление индекса не требуется.
++
++## Дата индекса
++
++В v22.4 одиночное чтение могло заполнить индекс, минуя запись lastBuilt фоновой очередью и ручной сборкой. Теперь дата обновляется при успешной фиксации нового индекса файла и после успешного обновления таблицы терминов. Обычное чтение из кэша дату не меняет. Частичное обновление не подтверждает полноту всей библиотеки.
++
++В карточке «Кэш body search» нажмите «Обновить статус». У старого заполненного снимка без даты выводится «дата не сохранена в прежнем индексе». Время чтения или записи JSON не подставляется вместо времени индексации. Для пустого индекса без даты указано, что он ещё не заполнен. Последняя успешная дата может сохраняться при временном отсутствии записей во время перевода.
++
++Отдельно восстановлен кэш повторной оценки фрагментов при проверке выдачи. Он ограничен одним запросом и 64 результатами. Ключ учитывает формулировку, заголовок, текст, требования, страницы и подтверждение раздела. Крупные фрагменты обходят этот кэш.
++
++## Как читать настройки
++
++Изменения действуют со следующего запроса. В разделе «Поисковый движок» откройте «Последний поиск» и нажмите «Обновить сводку» после фоновых операций. «Выдача поиска» измеряется от входа в gather до подготовки выдачи движком. Отрисовка и генерация ответа модели в неё не входят.
++
++| Настройка | По умолчанию | Реальная область действия |
++|---|---:|---|
++| Целевое время порции | 0 мс | Полный фоновый обход. При 0 адаптация выключена. После медленной порции уменьшается следующая, минимум один файл. После быстрой возможен рост на один файл. |
++| Бюджет времени | 0 с | При 0 полный обход без лимита. Иначе проверка между порциями и перед родительской волной. Продолжение получает новый интервал. |
++| Ожидание заметок при готовом ответе | 0 мс | Только при постоянном поиске заметок и подтверждённом ответе библиотеки с курсором. Счёт от начала запроса. При 0 заметки добавляются позже на полку. Если ответа нет, резервный поиск заметок может длиться дольше. |
++| Бюджет ограниченной доборки | 15 000 мс | Проверяется между волнами отдельного режима, ожидание взаимодействия с интерфейсом исключается. Первая волна может содержать до 12 шагов со своей проверкой 15 секунд. При 0 общий бюджет отключён. |
++| Интервал уступки интерфейсу | 8 мс | Кооперативные точки передачи управления, без прерывания синхронного кода. |
++
++Полный обход запрашивается для принудительного поиска по тексту или глубокого поиска с отложенным добором. Для запуска нужен подходящий курсор и понятия. Ограничение книгой, принудительный режим библиотеки, сравнение и повторный спасательный проход исключают этот маршрут. Без полного обхода настройка порции не управляет первой выдачей.
++
++## Что исправлено и проверено
++
++- Время порции включает синхронную публикацию прогресса. При 400 мс поиска и 600 мс публикации цель 500 мс уменьшает порции с 3 до 1 файла. Сводка показывает 3 превышения из 3 и среднее 1000 мс. Время отложенной отрисовки браузера отдельно не измерялось.
++- При цели ожидания заметок 500 мс, поиске библиотеки 400 мс и синхронном завершении заметок за 150 мс таймер мог опоздать. Теперь заметки остаются на полке. Синхронную работу это не прерывает. Фактическая задержка может превысить цель.
++- После исчерпания бюджета добора следующая межволновая пауза не запускается. Сводка показывает время и бюджет. Запущенная волна завершается.
++- Новый тест читает файл по запросу, сохраняет JSON, создаёт новый экземпляр, загружает снимок и проверяет неизменность даты после повторного чтения. Проба перезапуска из PR #24 также выполнена.
++- Из 119 проверок прошли 113. Все шесть сбоев воспроизведены также в v22.4. В deferred-search-budget.test.cjs:15 старый стенд вызывает отсутствующий bodyContinuations.get и останавливается до проверок. Тесты действующих механизмов в progressive-waves, pilot-coverage и pilot-notes проходят. Реальный Obsidian и пользовательское хранилище не измерялись.
++
++Команда из корня исходников, Node 24 и TypeScript
++
++    node --test --test-isolation=none tests/*cache*.test.cjs tests/document-store.test.cjs tests/retrieval-alias-evidence.test.cjs tests/*domain*.test.cjs tests/{pilot-coverage,pilot-notes,library-coverage-queue,pilot-latency-v16,search-latency-shelf,search-diagnostics,pilot-settings,progressive-waves,deferred-search-budget}.test.cjs
+diff --git a/library/BodySearchCache.ts b/library/BodySearchCache.ts
+index 050dd99..6bf898b 100644
+--- a/library/BodySearchCache.ts
++++ b/library/BodySearchCache.ts
+@@ -231,7 +231,7 @@ export interface FileCacheEntry {
+  * - version: schema version (current = 1).
+  * - dictionaryVersion: cyrb53 of medical-translations.json content.
+  *   If mismatch on load → rebuildTermPages (fast, ~5ms per file).
+- * - lastBuilt: timestamp of last rebuildAll() completion.
++ * - lastBuilt: last successful file or term-index update, including on-demand reads.
+  * - files: Map<transPath, FileCacheEntry>.
+  */
+ export interface CacheData {
+@@ -747,7 +747,7 @@ export class BodySearchCache {
+                 // whose new topicKeywords projection is absent.
+                 version: BODY_SEARCH_CACHE_VERSION,
+                 dictionaryVersion: parsed.dictionaryVersion ?? '',
+-                lastBuilt: parsed.lastBuilt ?? 0,
++                lastBuilt: Number.isFinite(parsed.lastBuilt) && parsed.lastBuilt > 0 && parsed.lastBuilt <= 8.64e15 ? parsed.lastBuilt : 0,
+                 files: filesMap,
+             };
+             // [Ф2a / Р2-1] Новый набор записей — dfCorpus перестраивается
+@@ -1318,6 +1318,8 @@ export class BodySearchCache {
+             }
+ 
+             this.cache!.files.set(transPath, entry);
++            // The on-demand path never enters the queue or rebuildAll.
++            this.cache!.lastBuilt = Date.now();
+             // [Ф2a / Р2-1] dfCorpus-инкремент: −старый вклад файла, +новый
+             // (перестановка entry уже произошла выше — prev мог существовать).
+             if (this.dfCorpus) {
+@@ -1472,7 +1474,8 @@ export class BodySearchCache {
+                 this.cache!.dictionaryVersion = currentDictVersion;
+             }
+ 
+-            this.cache!.lastBuilt = Date.now();
++            // Successful entries already recorded the update. An empty or
++            // cancelled pass must not advance the timestamp.
+ 
+             // Final save
+             // [FIX C3.1 / OVERHAUL — вторая точка] Тот же порядок, что в
+@@ -1651,7 +1654,8 @@ export class BodySearchCache {
+         }
+ 
+         // [FIX-P1-6] Only markDirty if we actually rebuilt something (not if aborted early).
+-        if (rebuiltCount > 0) {
++        if (rebuiltCount > 0 && startGen === this.cacheGen && !this.unloaded) {
++            this.cache!.lastBuilt = Date.now();
+             this.markDirty();
+             // [Ф2a / Р2-1] termPages всех записей перестроены — dfCorpus
+             // недействителен, ленивая перестройка при следующем getDfCorpus.
+diff --git a/library/LibraryExtendedPass.ts b/library/LibraryExtendedPass.ts
+index 4d9ff41..7289034 100644
+--- a/library/LibraryExtendedPass.ts
++++ b/library/LibraryExtendedPass.ts
+@@ -2679,6 +2679,7 @@ export class LibraryExtendedPass {
+                     const progress = verified.length
+                         ? await this.runDeferredBodySearch(bodyQs, bundle, cursor, async function* () { yield verified; })
+                         : undefined;
++                    publishProgress(!!(progress?.added || progress?.updated));
+                     const elapsed = Math.max(0, Date.now() - batchStarted);
+                     coverage.lastBatchMs = elapsed;
+                     coverage.lastBatchFiles = pathsInBatch.length;
+@@ -2690,7 +2691,6 @@ export class LibraryExtendedPass {
+                             ? Math.max(1, Math.floor(count * target / elapsed))
+                             : count + Number(elapsed < target * 0.8));
+                     }
+-                    publishProgress(!!(progress?.added || progress?.updated));
+                     const after = execution?.stats?.();
+                     execution?.diagnostics?.record('coverage.batch', {
+                         batch: batches, files: pathsInBatch.length, searchMs: searched - batchStarted,
+@@ -2699,9 +2699,10 @@ export class LibraryExtendedPass {
+                         yieldWaitMs: Math.round((after?.yieldWaitMs ?? 0) - (before?.yieldWaitMs ?? 0)),
+                         interactionWaitMs: Math.round((after?.interactionWaitMs ?? 0) - (before?.interactionWaitMs ?? 0)),
+                         added: progress?.added ?? 0, updated: progress?.updated ?? 0,
+-                        elapsed, target, filesFinished: coverage.filesFinished, total: paths.length, unavailable: coverage.bodyUnavailable,
++                        elapsed, target, nextFiles: Number.isFinite(nextSize) ? nextSize : undefined, filesFinished: coverage.filesFinished, total: paths.length, unavailable: coverage.bodyUnavailable,
+                         shelf: cursor.shelf.length,
+-                    }, { filesAttempted: pathsInBatch.length });
++                    }, { filesAttempted: pathsInBatch.length, batchMs: elapsed,
++                        aboveTarget: Number(target > 0 && elapsed > target) });
+                 }
+ 
+                 if (parentsPending && bundle.cursor === cursor && (batches >= (qs.exhaustiveCoverage ? 1 : 2) || offset >= paths.length)) {
+@@ -3007,6 +3008,7 @@ export class LibraryExtendedPass {
+             // Anti-staleness: только волна 1 обязана стартовать по свежему
+             // курсору; каждая следующая перепроверяет ссылку после паузы.
+             if (waves > 0) {
++                if (stopForBudget(cursor0.shelf)) return;
+                 await awaitSearch(qs.execution, () => new Promise<void>(resolve => { setTimeout(resolve, DEFERRED_WAVE_GAP_MS); }));
+                 qs.execution?.check();
+                 if (bundle.cursor !== cursor0) {
+@@ -3079,6 +3081,7 @@ export class LibraryExtendedPass {
+             const supported = supportedResultCount(cursor.shelf);
+             qs.execution?.diagnostics?.record('expansion.wave', {
+                 wave: waveIndex, added, supported, target: ctx.minHits, wavesLeft: maxWaves - waves,
++                budgetMs, elapsedMs: Date.now() - chainStart - ((qs.execution?.getInteractionWaitMs() ?? 0) - interactionWaitAtStart),
+             });
+             debug?.info?.('[ITER-2] волна завершена', {
+                 wave: waveIndex, wavesLeft: maxWaves - waves, added,
+diff --git a/library/LibraryQueryState.ts b/library/LibraryQueryState.ts
+index 49b4f32..c05338a 100644
+--- a/library/LibraryQueryState.ts
++++ b/library/LibraryQueryState.ts
+@@ -36,6 +36,7 @@ import type { Candidate, LibraryGatherOptions } from './LibraryRetrieverTypes';
+ import type { SearchExecution } from './SearchExecution';
+ 
+ export interface QueryState {
++    qualityAssessCache?: Map<string, import('./RetrievalQuality').RetrievalQuality>;
+     /** Per-request linear page results. Shared with rescue, never shared across requests. */
+     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
+     /** Supplemental linear search, continued after a verified foreground hit. */
+diff --git a/library/LibraryRetriever.ts b/library/LibraryRetriever.ts
+index 5d7a160..977f338 100644
+--- a/library/LibraryRetriever.ts
++++ b/library/LibraryRetriever.ts
+@@ -1789,6 +1789,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+                     const scan = () => work ??= this.obsidianFallback.tryObsidianSearchFallback(
+                         scanConcepts, { ...opts, execution: scanExecution, signal: scanExecution.signal }, empty, notesQs);
+                     let fallback: LibraryBundle | undefined;
++                    const notesStarted = Date.now();
+                     if (!supplement || remaining > 0) {
+                         execution.reportProgress('notes');
+                         qs.trace?.pass('obsidianTerminalFallback');
+@@ -1797,7 +1798,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+                             let timer: ReturnType<typeof setTimeout> | undefined;
+                             try {
+                                 fallback = await awaitSearch(execution, () => Promise.race([
+-                                    scan(), new Promise<undefined>(resolve => { timer = setTimeout(resolve, remaining); }),
++                                    new Promise<undefined>(resolve => {
++                                        timer = setTimeout(resolve, Math.max(0, target - (Date.now() - requestedAt)));
++                                    }), scan(),
+                                 ]));
+                             } catch (err) {
+                                 execution.check();
+@@ -1806,6 +1809,14 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+                             } finally { if (timer !== undefined) clearTimeout(timer); }
+                         }
+                     }
++                    // A synchronous scan can finish after the deadline before
++                    // the timer callback gets a turn. Reuse its result on the shelf.
++                    const notesFinished = Date.now();
++                    if (supplement && notesFinished - requestedAt > target) fallback = undefined;
++                    execution.diagnostics?.record('notes.wait', {
++                        supplement, target, remaining, elapsedMs: notesFinished - notesStarted,
++                        background: supplement && !fallback,
++                    });
+                     if (supplement && !fallback) {
+                         // Publish only shelf rows. Never change the text already sent to the model.
+                         startLateNotes = result => {
+@@ -1921,6 +1932,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+             execution.diagnostics?.record('delivery', {
+                 articleIntent: !!qs.articleIntent, preferArticle: qs.preferKind === 'article',
+                 priorityEnabled: !!qs.se.priorityTags, kindWeightEnabled: !!qs.se.kindDispatchOrder,
++                notesTargetMs: qs.se.firstResultTargetMs ?? 0,
++                batchTargetMs: qs.se.coverageTargetMs ?? 0,
++                coverageBudgetSec: qs.se.coverageBudgetSec ?? 0,
+                 deliveryMs: Date.now() - requestedAt, direct: bundle.hits.filter(h => h.retrievalQuality?.status === 'direct').length,
+                 hits: bundle.hits.length, shelf: bundle.cursor?.shelf.length ?? 0,
+                 sources: new Set(bundle.cursor?.shelf.map(row => row.outlinePath)).size,
+diff --git a/library/RetrievalQuality.ts b/library/RetrievalQuality.ts
+index eb0cfda..72d2587 100644
+--- a/library/RetrievalQuality.ts
++++ b/library/RetrievalQuality.ts
+@@ -211,6 +211,27 @@ function speciesMentioned(text: string): Set<string> {
+ export function assessRetrieval(
+     heading: string, text: string, requirements: readonly SearchRequirement[],
+     query = '', context?: ProximityContext, verifiedSection = false,
++    cache?: Map<string, RetrievalQuality>,
++): RetrievalQuality {
++    // Only reuse exact inputs within one query. Bound key size and entry count
++    // so that long PDF chapters cannot accumulate in a background cursor.
++    const verified = verifiedSection === true;
++    if (!cache || text?.length > 8192 || (context?.pages.length ?? 0) > 8
++        || context?.pages.some(p => p.text?.length > 8192))
++        return evaluateRetrieval(heading,text,requirements,query,context,verified);
++    const key = JSON.stringify([heading,text,requirements,query,context,verified]);
++    if (key.length > 16384) return evaluateRetrieval(heading,text,requirements,query,context,verified);
++    const prior = cache.get(key);
++    if (prior) return prior;
++    const quality = evaluateRetrieval(heading,text,requirements,query,context,verified);
++    if (cache.size >= 64) cache.delete(cache.keys().next().value!);
++    cache.set(key,quality);
++    return quality;
++}
++
++function evaluateRetrieval(
++    heading: string, text: string, requirements: readonly SearchRequirement[],
++    query: string, context: ProximityContext | undefined, verifiedSection: boolean,
+ ): RetrievalQuality {
+     // Marked-up multi-page text must never be tested as a single paragraph.
+     // Do this even when the caller did not supply a page context.
+@@ -643,6 +664,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
+         return bundle;
+     }
+     const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? bundle.cursor?.originalQuery ?? '';
++    const cache = qs.qualityAssessCache ??= new Map<string, RetrievalQuality>();
+     const rejected = bundle.qualityDiagnostics?.rejected ?? [];
+     const pair = bundle.comparisonParticipants ?? bundle.cursor?.comparisonParticipants;
+     if (pair && !bundle.comparisonParticipants) bundle.comparisonParticipants = pair;
+@@ -663,10 +685,10 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
+                 ? normalizeProximityContext({ pages: [{ page: hit.pdfPage, text: hit.text }] }) : undefined;
+             if (!own?.pages.length) {
+                 hit.retrievalQuality = assessRetrieval(localHeading, hit.text, scoped, query, undefined,
+-                    hit.source === 'section' && hit.markdownSectionVerified === true);
++                    hit.source === 'section' && hit.markdownSectionVerified === true, cache);
+             } else {
+                 const local = own.pages.map(page => ({
+-                    ...assessRetrieval(localHeading, page.text, scoped, query, { pages: [page] }),
++                    ...assessRetrieval(localHeading, page.text, scoped, query, { pages: [page] }, false, cache),
+                     evidencePages: [page.page],
+                 })).sort((a, b) => qualityRank(b) - qualityRank(a) || b.matched.length - a.matched.length)[0];
+                 hit.retrievalQuality = local;
+@@ -676,7 +698,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
+                     const ctx = deliveredProximityContext(hit, bundle.hits);
+                     if (ctx?.chapter?.verified && ctx.pages.length > 1) {
+                         const text = ctx.pages.map(p => p.text).join('\n\n');
+-                        const joint = assessRetrieval(localHeading, '', scoped, query, ctx);
++                        const joint = assessRetrieval(localHeading, '', scoped, query, ctx, false, cache);
+                         if (joint.status === 'direct' && joint.evidence === text) {
+                             hit.retrievalQuality = { ...joint, evidencePages: [...new Set(ctx.pages.map(p => p.page))] };
+                         }
+@@ -727,7 +749,7 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
+             if (participants) entry.comparisonParticipants = [...participants];
+             const scoped = comparisonRequirements(requirements, pair, participants);
+             const sectionHeading = evidenceHeading(entry.heading, entry.headingChain, entry.markdownSectionVerified === true);
+-            entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval(sectionHeading, support, scoped, query, shelfProximityContext(entry));
++            entry.retrievalQuality = delivered?.retrievalQuality ?? assessRetrieval(sectionHeading, support, scoped, query, shelfProximityContext(entry), false, cache);
+             if (entry.relatedTopic && entry.retrievalQuality.status !== 'direct'
+                 && entry.retrievalQuality.reason !== 'species-conflict'
+                 && entry.retrievalQuality.reason !== 'opposite-direction'
+diff --git a/library/SearchDiagnostics.ts b/library/SearchDiagnostics.ts
+index de90c07..bc704ab 100644
+--- a/library/SearchDiagnostics.ts
++++ b/library/SearchDiagnostics.ts
+@@ -203,6 +203,11 @@ export function searchSummary(history?: ReturnType<SearchDiagnosticsStore['snaps
+     if (outlines) lines.push('Главы · всего ' + outlines.elapsedMs + ' мс, поиск по библиотеке '
+         + outlines.providerMs + ' мс, построение индекса ' + outlines.indexBuildMs
+         + ' мс, прочитано файлов ' + outlines.indexReads);
++    const wait = point('notes.wait')?.data;
++    if (wait?.supplement) lines.push('Ожидание заметок · ' + wait.elapsedMs + ' мс, оставалось ' + wait.remaining
++        + ' мс из ' + wait.target + ' мс от начала запроса' + (wait.background ? ' · продолжение на полке' : ''));
++    else if (wait) lines.push('Заметки без готовой выдачи · ' + wait.elapsedMs + ' мс, лимит ожидания не применяется');
++    else if (Number(ready?.notesTargetMs) > 0) lines.push('Ожидание заметок в этом запросе не применялось');
+     const notes = point('notes.scan')?.data;
+     if (notes) lines.push('Markdown · прочитано ' + notes.filesScanned + ', превышен размер ' + notes.oversized
+         + ', ошибок чтения ' + notes.unreadable + ', отобрано ' + notes.candidatesFound + ' за ' + notes.durationMs + ' мс');
+@@ -211,6 +216,13 @@ export function searchSummary(history?: ReturnType<SearchDiagnosticsStore['snaps
+     else if (late?.status === 'failed' || point('notes.failure')) lines.push('Ошибка поиска заметок');
+     else if (late) lines.push(point('request.cancelled') || late.status === 'cancelled'
+         ? 'Поиск заметок отменён' : 'Проверяются заметки');
++    const wave = point('expansion.wave')?.data;
++    if (wave && Number(wave.budgetMs) > 0) {
++        const stop = point('expansion.stop')?.data;
++        const paused = stop?.reason === 'between-wave-budget';
++        lines.push('Ограниченный добор · ' + (paused ? stop?.elapsedMs : wave.elapsedMs)
++            + ' мс при бюджете ' + wave.budgetMs + ' мс' + (paused ? ' · остановлен по лимиту' : ''));
++    }
+     const start = point('coverage.start'), end = point('coverage.terminal'), batch = point('coverage.batch');
+     const last = run.checkpoints.filter(c => c.stage === 'coverage.terminal' || c.stage === 'coverage.start');
+     const terminal = end && (!start || end.ms > start.ms || (end.ms === start.ms &&
+@@ -222,12 +234,19 @@ export function searchSummary(history?: ReturnType<SearchDiagnosticsStore['snaps
+             : status === 'running' ? 'идёт' : end?.data.budgetExpired ? 'пауза по лимиту' : 'неполный';
+         lines.push('Обход ' + label + ' · ' + (terminal ? end?.data.filesFinished : batch?.data.filesFinished ?? 0)
+             + '/' + (start?.data.files ?? end?.data.filesTotal ?? 0) + ' файлов');
+-        const first = run.checkpoints.find(c => c.stage === 'coverage.batch')?.first.data;
++        const batches = run.checkpoints.find(c => c.stage === 'coverage.batch');
++        const first = batches?.first.data;
++        if (batches && Number(start?.data.target) > 0 && batches.totals.aboveTarget !== undefined)
++            lines.push('Цель порции · ' + start?.data.target + ' мс, превышений ' + batches.totals.aboveTarget
++                + ' из ' + batches.occurrences + ', среднее ' + Math.round(batches.totals.batchMs / batches.occurrences) + ' мс');
++        if (Number(start?.data.budgetMs) > 0) lines.push('Бюджет обхода на один запуск · ' + start?.data.budgetMs + ' мс');
+         if (first) lines.push('Первая порция · ' + first.elapsed + ' мс'
+             + (first.searchMs === undefined ? '' : ' (поиск ' + first.searchMs + ', проверка ' + first.verifyMs
+                 + ', публикация ' + first.publishMs + ' мс)'));
+         if (batch && first !== batch.data) lines.push('Последняя порция · ' + batch.data.elapsed + ' мс');
+     }
++    if (!start && ready && (Number(ready.batchTargetMs) > 0 || Number(ready.coverageBudgetSec) > 0))
++        lines.push('Полный обход ещё не запускался, его настройки не ограничивают первую выдачу');
+     return lines;
+ }
+ 
+diff --git a/settings/LibrarianSection.ts b/settings/LibrarianSection.ts
+index d618b1e..984bdf1 100644
+--- a/settings/LibrarianSection.ts
++++ b/settings/LibrarianSection.ts
+@@ -549,7 +549,7 @@ export class LibrarianSection {
+                     const s = cache.getStatus();
+                     const lastBuilt = s.lastBuilt
+                         ? new Date(s.lastBuilt).toLocaleString()
+-                        : 'никогда';
++                        : s.filesCount ? 'дата не сохранена в прежнем индексе' : 'индекс ещё не заполнен';
+                     const sizeMB = (s.sizeBytes / 1024 / 1024).toFixed(2);
+                     statusEl.empty();
+                     statusEl.createEl('p', {
+@@ -559,7 +559,7 @@ export class LibrarianSection {
+                         text: `Файлов в кеше: ${s.filesCount}`,
+                     });
+                     statusEl.createEl('p', {
+-                        text: `Последняя сборка: ${lastBuilt}`,
++                        text: `Последнее обновление индекса · ${lastBuilt}`,
+                     });
+                     statusEl.createEl('p', {
+                         text: `Размер: ${sizeMB} MB`,
+@@ -580,7 +580,8 @@ export class LibrarianSection {
+                 // Buttons
+                 new Setting(body)
+                     .setName('Управление кешем')
+-                    .setDesc('Перестроить или очистить кеш body search.')
++                    .setDesc('Дата учитывает индексацию отдельных файлов при поиске и в фоне.')
++                    .addButton(btn => btn.setButtonText('Обновить статус').onClick(updateStatus))
+                     .addButton(btn => {
+                         btn.setButtonText('🔄 Перестроить')
+                             .onClick(async () => {
+diff --git a/settings/SearchEngineSection.ts b/settings/SearchEngineSection.ts
+index f352373..c7f1893 100644
+--- a/settings/SearchEngineSection.ts
++++ b/settings/SearchEngineSection.ts
+@@ -369,6 +369,7 @@ export class SearchEngineSection {
+                     for (const key of groupKeys) {
+                         const [base, min, max, step, , name, help] = SEARCH_CONTROLS[key];
+                         const disabled = (title === 'Заметки' && !current.vaultNotesFallbackEnabled)
++                            || (key === 'firstResultTargetMs' && !current.vaultNotesAlways)
+                             || (title === 'Темы страниц' && !current.topicsPass)
+                             || (key === 'kindBookWeight' && !current.kindDispatchOrder);
+                         const row = new Setting(body).setName(name).setDesc(help + ' По умолчанию ' + base + '.');
+diff --git a/tests/document-store.test.cjs b/tests/document-store.test.cjs
+index 10c9b2f..74d5333 100644
+--- a/tests/document-store.test.cjs
++++ b/tests/document-store.test.cjs
+@@ -217,3 +217,21 @@ test('cold batch limits concurrent reads and searches the last scoped file',asyn
+  assert.deepEqual(started,files.map(file=>file.path));
+  assert.deepEqual(result.matches.map(match=>match.transFilePath),[files.at(-1).path]);
+ });
++
++test('cold on-demand indexing persists the date and warm reads leave it unchanged',async t=>{
++ const f=fixture(),body=emptyBodyCache(f),disk=new Map();
++ let now=123456789;
++ t.mock.method(Date,'now',()=>now);
++ body.plugin={manifest:{dir:'plugin'}};
++ f.app.vault.adapter={list:async()=>({files:[]}),exists:async p=>disk.has(p),
++  read:async p=>disk.get(p),write:async(p,v)=>disk.set(p,v),remove:async p=>disk.delete(p),
++  rename:async(p,d)=>{disk.set(d,disk.get(p));disk.delete(p)}};
++ body.cache.version=load('library/BodySearchCache').BODY_SEARCH_CACHE_VERSION;
++ body.cache.lastBuilt=0;
++ await body.get(f.file.path);
++ assert.equal(body.getStatus().lastBuilt,now);
++ await body.save();now+=10000;
++ const fresh=emptyBodyCache(f);fresh.plugin=body.plugin;await fresh.load();
++ assert.equal(fresh.getStatus().filesCount,1);
++ await fresh.get(f.file.path);assert.equal(fresh.getStatus().lastBuilt,123456789);
++});
+diff --git a/tests/pilot-coverage.test.cjs b/tests/pilot-coverage.test.cjs
+index e3f9169..3a1bd4e 100644
+--- a/tests/pilot-coverage.test.cjs
++++ b/tests/pilot-coverage.test.cjs
+@@ -132,3 +132,19 @@ test('first batch timing excludes the following parent wave',async t=>{
+  assert.equal(first.elapsed,first.searchMs+first.verifyMs+first.publishMs);
+  assert.equal(log.find(e=>e.stage==='coverage.parents-end').data.elapsedMs,1000);
+ });
++
++test('target includes the synchronous progress subscriber and reports overruns',async t=>{
++ let now=0;t.mock.method(Date,'now',()=>now);
++ const store=new (load('library/SearchDiagnostics').SearchDiagnosticsStore)();
++ const execution=new SearchExecution();execution.diagnostics=store.start(1,term,{},execution.signal);
++ const calls=[];
++ const pass=new LibraryExtendedPass({translationIndex:{getAllTransPathsSync:()=>['a','b','c','d','e']},
++  expansionReadyCallbacks:new Set([()=>{now+=600}]),
++  bodyContour:{searchDomainShelfEntries:async(c,o,t,s,files)=>{calls.push(files.length);now+=400;return []}}});
++ const qs={execution,exhaustiveCoverage:true,se:{coverageTargetMs:500,deferredDomainRound2:false}};
++ const cursor={shelf:[],searchCoverage:{status:'running',filesFinished:0,bodyUnavailable:0}};
++ await pass.runLibraryCoverage({qs,concepts,opts:{},scoreTokens:[]},{cursor},cursor,false);
++ assert.deepEqual(calls,[3,1,1]);
++ const lines=load('library/SearchDiagnostics').searchSummary(store.snapshot()).join(' ');
++ assert.match(lines,/превышений 3 из 3, среднее 1000 мс/);
++});
+diff --git a/tests/pilot-notes.test.cjs b/tests/pilot-notes.test.cjs
+index 1825de9..bca20ad 100644
+--- a/tests/pilot-notes.test.cjs
++++ b/tests/pilot-notes.test.cjs
+@@ -100,3 +100,25 @@ test('cancellation prevents queued notes from opening files',{timeout:5000},asyn
+  assert.equal(f.scans(),0);assert.equal(f.out.cursor.notesProgress.status,'cancelled');
+  assert.deepEqual(f.changes,[]);
+ });
++
++test('synchronous notes that exceed the remaining window stay on the shelf only',async t=>{
++ let now=0,scans=0;
++ t.mock.method(Date,'now',()=>now);
++ const Retriever=methodClass('library/LibraryRetriever.ts','LibraryRetriever',['gather','finalizeQueryQuality'],{TFile,DebugLogger,isLowConfidenceMainAnchor:()=>false});
++ const r=new Retriever();
++ const hit=filePath=>({filePath,noteName:filePath,heading:'Diabetes',source:'pdf',pdfName:'book.pdf',pdfPage:8,text:'Diabetes in cats is a metabolic disorder.'});
++ Object.assign(r,{searchExecutions:new SearchExecutionRegistry(),_activeGathers:0,beginTrace:()=>null,endTrace(){},
++  getSearchEngineSnapshot:()=>({vaultNotesFallbackEnabled:true,vaultNotesAlways:true,firstResultTargetMs:500}),
++  getChapterRange:async()=>null,buildChapterMapInBackground(){},extendedPass:{maybeLaunchDeferredExtendedPass(){}},
++  gatherInner:async(_,opts,qs)=>{now+=400;qs.resolvedConcepts=concepts;return {source:'library',hits:[hit('book.md')]}},
++  obsidianFallback:{tryObsidianSearchFallback:async()=>{scans++;now+=150;
++    return {source:'library',hits:[hit('late.md')],cursor:{shelf:[{outlinePath:'late.md',heading:'Diabetes',retrievalQuality:{status:'direct'}}]}}}}
++ });
++ const out=await r.gather('diabetes',{maxHits:2});
++ assert.deepEqual(out.hits.map(x=>x.filePath),['book.md']);
++ assert.equal(out.cursor.notesProgress.status,'running');
++ await new Promise(resolve=>setTimeout(resolve,25));
++ assert.equal(out.cursor.notesProgress.status,'complete');
++ assert.ok(out.cursor.shelf.some(x=>x.outlinePath==='late.md'));
++ assert.equal(scans,1);
++});
+diff --git a/tests/progressive-waves.test.cjs b/tests/progressive-waves.test.cjs
+index 9f2c752..d013284 100644
+--- a/tests/progressive-waves.test.cjs
++++ b/tests/progressive-waves.test.cjs
+@@ -277,3 +277,11 @@ test('waiting for user interaction does not consume the next wave budget', async
+     assert.equal(probe.calls.domain, 1);
+     assert.equal(supportedResultCount(probe.bundle.cursor.shelf), 2);
+ });
++test('an exhausted first wave starts no additional pause or domain work',async()=>{
++ let now=0,waits=0;
++ const clock={Date:{now:()=>now},setTimeout:cb=>{waits++;cb()}};
++ const f=waveProbe({clock,minHits:8,chainBudgetMs:1000,maxWaves:3,shelfEntries:[],domainAdds:[1]});
++ f.p.runDeferredExtendedPass=async()=>{now+=1200;return 0};
++ await f.p.runDeferredPassWithRounds(f.ctx,f.bundle);
++ assert.equal(waits,0);assert.equal(f.calls.domain,0);
++});
+diff --git a/tests/quality-cache.test.cjs b/tests/quality-cache.test.cjs
+index c5a82b6..a18d55e 100644
+--- a/tests/quality-cache.test.cjs
++++ b/tests/quality-cache.test.cjs
+@@ -53,3 +53,15 @@ test('cache stays correct across differing evidence contexts',()=>{
+  assert.notStrictEqual(a,c,'different contexts must not collide');
+  assert.equal(cache.size,2);
+ });
++test('assessment cache is bounded and separates verified sections, query and changed requirements',()=>{
++ const c=new Map(), req=q.searchRequirements([concept('анемия',['анемия'])]);
++ const grade=(query,verified=false)=>q.assessRetrieval('Анемия','Текст',req,query,undefined,verified,c);
++ const a=grade('q');
++ assert.notEqual(a,grade('q',true));assert.notEqual(a,grade('q2'));
++ req[0].terms.push('anemia');assert.notEqual(a,grade('q'));
++ for(let i=0;i<100;i++)grade(String(i));
++ assert.equal(c.size,64);
++ const before=[...c.keys()];
++ q.assessRetrieval('Анемия','x'.repeat(9000),req,'',undefined,false,c);
++ assert.deepEqual([...c.keys()],before);
++});
+diff --git a/types/searchEngine.ts b/types/searchEngine.ts
+index d1d3429..ba40ce1 100644
+--- a/types/searchEngine.ts
++++ b/types/searchEngine.ts
+@@ -47,7 +47,7 @@ export const SEARCH_CONTROLS = {
+     sourcesPerPage: [30, 1, 100, 1, 'Выдача', 'Источников в одной порции', 'При открытии списка все показанные источники развёрнуты.'],
+     shelfIdleMs: [180, 0, 1500, 1, 'Выдача', 'Пауза после прокрутки, мс', 'Перед обновлением списка подождать, пока пользователь закончит взаимодействие.'],
+     coverageBudgetSec: [0, 0, 600, 1, 'Полный фоновый обход', 'Бюджет времени, с', '0 — без лимита. После текущей порции можно продолжить с полки в той же сессии, получив ещё один такой интервал. Не ограничивает первую выдачу и отдельную цепочку коротких волн.'],
+-    coverageTargetMs: [0, 0, 5000, 50, 'Полный фоновый обход', 'Целевое время порции, мс', '0 — фиксированное число файлов. После медленной порции следующая уменьшается, после быстрой постепенно растёт до заданного числа файлов. Текущий файл дочитывается.'],
++    coverageTargetMs: [0, 0, 5000, 50, 'Полный фоновый обход', 'Целевое время порции, мс', 'Ориентир для следующей фоновой порции, без ограничения времени первой выдачи. 0 — фиксированное число файлов. После медленной порции следующая уменьшается, после быстрой постепенно растёт до заданного числа файлов. Текущий файл дочитывается.'],
+     coverageBatchMB: [0, 0, 256, 1, 'Полный фоновый обход', 'Объём порции, МБ', '0 — без ограничения объёма. Файл крупнее порции обрабатывается отдельно. Учитывается размер на диске, а не расход памяти.'],
+     coverageFirstBatch: [3, 1, 15, 1, 'Полный фоновый обход', 'Файлов в каждой из первых двух порций', 'После первой порции можно проверить родительские главы.'],
+     coverageBatch: [4, 1, 40, 1, 'Полный фоновый обход', 'Файлов в последующих порциях', 'Меньше файлов — чаще обновляется выдача. Общее число проверяемых файлов не меняется.'],
+@@ -56,7 +56,7 @@ export const SEARCH_CONTROLS = {
+     queryCacheSize: [50, 0, 500, 1, 'Кэш текстового поиска', 'Сохранённых запросов', '0 отключает повторное использование результатов текстового поиска. Индекс и словарь не удаляются.'],
+     topicsHitLimit: [48, 1, 300, 1, 'Темы страниц', 'Совпадений для поиска глав', 'Сколько совпадений карты сопоставить с оглавлениями. Малое значение может скрыть поздние главы.'],
+     topicsCandidateLimit: [12, 1, 100, 1, 'Темы страниц', 'Кандидатов из карты', 'Предел отбора глав на этапе Topics. Не расширяет бюджет проверки страниц.'],
+-    firstResultTargetMs: [0, 0, 15000, 100, 'Заметки', 'Ожидание заметок при готовом ответе, мс', '0 — сразу показать подтверждённый ответ библиотеки. Иначе заметки могут войти в ответ до указанного времени от начала запроса. Поздние совпадения появятся на полке. Не ограничивает сам поиск по библиотеке.'],
++    firstResultTargetMs: [0, 0, 15000, 100, 'Заметки', 'Ожидание заметок при готовом ответе, мс', 'Только при постоянном поиске заметок вместе с библиотекой. 0 — сразу показать подтверждённый ответ библиотеки. Иначе заметки могут войти в ответ до указанного времени от начала запроса. Поздние совпадения появятся на полке. Не ограничивает сам поиск по библиотеке.'],
+     notesCandidateLimit: [20, 1, 100, 1, 'Заметки', 'Сохранять лучших совпадений', 'Ограничивает число отобранных разделов Markdown.'],
+     notesMaxKB: [500, 1, 50000, 1, 'Заметки', 'Максимальный размер заметки, КБ', '1 КБ = 1000 байт. Более крупные заметки пропускаются. Увеличение может замедлить поиск.'],
+     kindBookWeight: [1, 0.5, 1.5, 0.05, 'Приоритет источников', 'Вес книги при обычном запросе', 'При явном предпочтении статей используется отдельный вес книги. Требуется учёт типа источника.'],
