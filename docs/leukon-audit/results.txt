@@ -1,0 +1,23 @@
+laboratory species concentration false
+REFERENCES p.157 0.483 { tier: 'phrase', level: 4, matched: 1, total: 1, span: 2, pages: [] } 500.00333333333333
+LEUKON p.1062 100 {
+  tier: 'paragraph',
+  level: 3,
+  matched: 1,
+  total: 1,
+  span: undefined,
+  pages: []
+} 400.00000999000997
+REFERENCES p.157 > Other B > Other C > Other D > Other E > Other F > LEUKON p.1062
+entity species concentration true
+REFERENCES p.157 0.483 { tier: 'phrase', level: 4, matched: 1, total: 1, span: 2, pages: [] } 500.00333333333333
+LEUKON p.1062 100 {
+  tier: 'paragraph',
+  level: 3,
+  matched: 1,
+  total: 1,
+  span: undefined,
+  pages: []
+} 400.00000999000997
+LEUKON p.1062 > Other B > Other C > Other D > Other E > Other F > REFERENCES p.157
+mock resolver returns pdf-Book.pdf.md
