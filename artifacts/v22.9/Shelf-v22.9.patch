@@ -1,0 +1,735 @@
+diff --git a/DEEP-V22.9-RU.md b/DEEP-V22.9-RU.md
+new file mode 100644
+index 0000000..7cc6adf
+--- /dev/null
++++ b/DEEP-V22.9-RU.md
+@@ -0,0 +1,32 @@
++# v22.9 · Выбор фрагмента, клинические запросы и REFERENCES
++
++Обновление исходников v22.8 из PR #31 по результатам аудита #32. Наложите Shelf-v22.9-overlay.zip на проект с v22.8 или примените Shelf-v22.9.patch. Search-v22.9-source.zip содержит весь доступный комплект исходников поиска. Для сборки нужен полный проект VETriever. Архивы не предназначены для установки через каталог плагинов Obsidian.
++
++## Матрица сочетаний
++
++Тест clinical-groups.test.cjs перебирает 9 × 9 упорядоченных пар синтетических понятий с двумя обязательными требованиями при холодном плане. Проверяется число участников расчёта близости и выбор алгоритма концентрации. Это проверка правил после определения классов, не 81 клинический случай.
++
++| Обязательные понятия | Решение |
++|---|---|
++| Вид + laboratory, procedure | Теперь учитываем концентрацию подтверждённой главы. Примеры — кролики и ретикулоциты, кошки и УЗИ |
++| Вид + nosology, drug, entity | Сохраняем концентрацию. Учитываем вид и при определении близости |
++| Вид + anatomy, subsubject, generic или второй вид | Обычное ранжирование. Частота широкого признака не даёт специального преимущества |
++| Без видового требования, например заболевание + орган | Сохраняем учитывающие тему правила заголовков и родителей |
++| Три и более обязательных понятия | Обычное ранжирование по полноте и близости. Мягкие аспекты не увеличивают число обязательных требований |
++
++Специальная ветка работает для 10 из 81 направленных сочетаний. Она сравнивает только доступные сопоставимые chapterScore для direct, исключая неподтверждённые записи, библиографические страницы и линейные оценки. Классы в словаре не изменены. Если планировщик отнёс частый аспект к мягким, решение зависит от оставшихся обязательных требований.
++
++## Что изменилось
++
++- При сравнении баллов заголовок REFERENCES получает коэффициент 0,95. Распознаются регистр, разметка и суффиксы вида p.157. Сохраняются исходные значения для диагностики. Штраф не меняет статус доказательства. Ранее существовавшие флаги страниц библиографии обрабатываются отдельно.
++- Близость теперь учитывает вид. В синтетическом примере из #32 «Rabbits. Reticulocyte count.» получает paragraph, «Rabbit reticulocytes.» получает phrase. В наборе из шести книг LEUKON выходит на первое место вместо седьмого. Это не проверка реального текста Schalm’s.
++- Для повторной проверки используется отдельная копия очереди без раундов по книгам. Полка сохраняет распределение источников и порядок внутри книги. При провале первой проверки текста Deep пробует до двух дополнительных direct-кандидатов из индексной полки. Окно 1,5 с ограничивает запуск новых чтений, начатое чтение может длиться дольше. Сравнение участников исключено. При подтверждении добор продолжается в фоне, иначе полный проход сохраняется.
++- Предпросмотр и ссылки чата, футер и прямое открытие книги в меню проверяют PDF до перехода. При отсутствии точного имени pdf-Book.pdf допускается уникальный Book.pdf. Дубликаты без определённого пути и отсутствующий файл приводят к уведомлению. Существующие .pdf.md не удаляются. Открытие статьи остаётся отдельной операцией.
++- body.firstProof и body.retryProof.N показывают индекс кандидата с нуля, страницу, результат и число фрагментов. model.dispatch и model.fragment.N регистрируются при вызове requestUrl в AgentManager для связанных с поиском запросов. rank — место на полке с единицы при подготовке, 0 при отсутствии сопоставления. full — точное присутствие текста в сериализованном теле, prefix — наличие первых 96 символов, navigation — передано переопределение системного сообщения. Повторный текст в истории также может совпасть. Изменение форматирования может скрыть совпадение. Нет события без связи с живым курсором. Это проверка отправляемых данных, не подтверждение использования провайдером. Тексты и пути в отчёт времени не добавляются.
++
++## Проверка
++
++- Node 24, SEARCH_DICT указывает на examples/medical-translations.json. Полный запуск node --test --test-isolation=none tests/*.test.cjs в обоих каталогах. В v22.8 908 успешных и 106 неуспешных проверок, в v22.9 913 и 106. Списки падений после удаления времени совпали. Подсчёт по строкам, так как yield-hidden.test.cjs завершает процесс.
++- Тематическая выборка прошла 388 из 389. В обеих версиях Dictionary-04 ожидает Osteosarcoma первой во внутреннем массиве, фактически первой идёт Mammary gland tumors. В дополнительном прогоне непосредственно в свёрнутом списке видна только профильная глава. Исходное ожидание теста сохранено.
++- Production-сборка через esbuild в полном проекте прошла. TypeScript по-прежнему возвращает 553 ошибки в полном проекте, новых диагностик относительно v22.8 не обнаружено при нормализации путей, номеров строк и порядка членов union.
++- На реальном хранилище следует сопоставить обе пунктуации в обычном и принудительном Deep, проверить model.fragment.N для страницы 1062, контрольные главы других видов и клик PDF при наличии одноимённой заметки. Время на реальном корпусе и достижение 20 секунд не подтверждены.
+diff --git a/agent/AgentManager.ts b/agent/AgentManager.ts
+index f89fff0..f8ad1d3 100644
+--- a/agent/AgentManager.ts
++++ b/agent/AgentManager.ts
+@@ -1,3 +1,4 @@
++import { forwardEvidence, recordDispatch } from '../library/ModelEvidence';
+ import { App, TFile, requestUrl, Notice } from 'obsidian';
+ import { AgentToolRegistry } from './AgentTools';
+ import { NoteAIAssistantSettings, AIChatMessage, resolveAllowModifications } from '../types';
+@@ -206,6 +207,7 @@ export class AgentManager {
+             // per-request ctx.controller. When external signal aborts →
+             // ctx.controller aborts → dispatchRequest rejects.
+             if (opts?.signal) {
++                forwardEvidence(opts.signal, ctx.controller.signal);
+                 if (opts.signal.aborted) {
+                     ctx.controller.abort();
+                     throw new Error('Request was cancelled.');
+@@ -1218,7 +1220,9 @@ Retrieval: For GENERAL/descriptive questions prefer "search_library" (consolidat
+         });
+ 
+         try {
+-            return await Promise.race([requestUrl(req), timeoutPromise, abortPromise]);
++            const sent = requestUrl(req);
++            recordDispatch(controller.signal, req.body);
++            return await Promise.race([sent, timeoutPromise, abortPromise]);
+         } finally {
+             if (timer) {
+                 clearTimeout(timer);
+diff --git a/chat/ChatView.ts b/chat/ChatView.ts
+index 342cbd6..842a7e0 100644
+--- a/chat/ChatView.ts
++++ b/chat/ChatView.ts
+@@ -1,3 +1,5 @@
++import { bindEvidence } from '../library/ModelEvidence';
++import { safePdfLink } from '../library/LibraryPdfResolution';
+ import { formatSearchNotice, formatSearchProgress, searchCopy } from '../library/SearchCopy';
+ import {
+     ItemView,
+@@ -1075,8 +1077,10 @@ export class ChatView extends ItemView {
+             const dataHref = anchor.getAttribute('data-href') || '';
+ 
+             if (dataHref || (href && !href.startsWith('http') && !href.startsWith('mailto:'))) {
+-                const linkText = dataHref || href;
+-                const sourcePath = this.lastActiveFile?.path || '';
++                const rawLink = dataHref || href;
++                const sourcePath = anchor.getAttribute('data-source-path') || this.lastActiveFile?.path || '';
++                const linkText = /\.pdf(?:#|\||$)|#page=/i.test(rawLink) ? safePdfLink(this.app, rawLink, sourcePath) : rawLink;
++                if (!linkText) { new Notice('PDF не найден или имя неоднозначно'); return; }
+ 
+                 if (evt.ctrlKey || evt.metaKey) {
+                     const leaf = this.app.workspace.getLeaf('tab');
+@@ -5241,6 +5245,7 @@ export class ChatView extends ItemView {
+             // маркер '[Image Attached]').
+             if (this.activeRequestController !== requestController) this.activeRequestController = requestController;
+ 
++            bindEvidence(this.libraryCursor, requestController.signal, !!overrideSysMsg);
+             const aiT0 = Date.now();
+             const responseContent = await this.plugin.agentManager.processUserRequest(
+                 this.isAgentMode ? 'agent' : 'standard',
+@@ -6283,7 +6288,7 @@ export class ChatView extends ItemView {
+                 panel.createDiv().createEl('strong', {text: row.book || path});
+             }
+             panel.createDiv().createEl('a', {text: row.title, cls: 'internal-link',
+-                attr: {href: row.link, 'data-href': row.link}});
++                attr: {href: row.link, 'data-href': row.link, 'data-source-path': row.path}});
+         }
+     }
+ 
+diff --git a/chat/ContextAssembler.ts b/chat/ContextAssembler.ts
+index 04ad7e9..0860e95 100644
+--- a/chat/ContextAssembler.ts
++++ b/chat/ContextAssembler.ts
+@@ -1,3 +1,4 @@
++import { bindEvidence } from '../library/ModelEvidence';
+ // ============================================================================
+ //  ContextAssembler.ts
+ //
+@@ -664,6 +665,7 @@ export class ContextAssembler {
+             };
+ 
+             const t = lr.asGroundingText(libBundle);
++            if (state.signal && libBundle.cursor) bindEvidence(libBundle.cursor, state.signal, false);
+             if (!t) return { additionalNotes: libBundle.additionalNotes, cursor: shelfOnly, firstHit: undefined, searchIncomplete: libBundle.searchIncomplete };
+ 
+             const label = `Литература${libBundle.note ? `: ${libBundle.note.basename}` : ''}`;
+diff --git a/library/LibraryBodyContour.ts b/library/LibraryBodyContour.ts
+index 1d4ec7b..9b42331 100644
+--- a/library/LibraryBodyContour.ts
++++ b/library/LibraryBodyContour.ts
+@@ -1,7 +1,7 @@
+ import { isTranslationPath, sourceDocumentKind } from './SourceKind';
+ import { telescopeProximity } from './ChapterSearch';
+-import { concentrationForSpecies, compareSpeciesConcentration, validateSearchBundle, assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext, compareBookShelfEntries } from './RetrievalQuality';
+-import { awaitSearch, mapSearchLimited } from './SearchExecution';
++import { shelfScore, answerOrder, concentrationForSpecies, compareSpeciesConcentration, validateSearchBundle, assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext, compareBookShelfEntries } from './RetrievalQuality';
++import { awaitSearch, isSearchCancelled, mapSearchLimited } from './SearchExecution';
+ import { translationScopePredicate } from './LibrarySearchScope';
+ import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
+ import { inspectSearchEvidence, domainAdjustedConcentration, cappedSourceBoost } from './SearchEvidence';
+@@ -345,7 +345,7 @@ export class LibraryBodyContour {
+         const cursorSearchPath = domainScope?.scopeFiles && domainScope.scopeFiles.length > 0
+             ? 'domain' as const : 'body' as const;
+         qs.execution?.reportProgress?.('proof');
+-        const result = await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
++        let result = await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
+             bodyMatches, opts, bundle, scoreTokens, concepts, qs, cursorSearchPath));
+         if (!qs.bodyLinearDeferred) {
+             if (opts.forceBodySearch !== true || !qs.exhaustiveCoverage || result.cursor) return result;
+@@ -358,21 +358,56 @@ export class LibraryBodyContour {
+         // Keep the delivery validator's ownership, chapter and support-page checks.
+         // A heading alone cannot release the supplement. Validate the current PDF
+         // pages on copies so a rejected draft cannot mutate the answer or cursor.
+-        const fresh = result.hits.filter(hit => !before.hits.includes(hit) && !hit.outlineNoteFallback
+-            && !!hit.filePath && typeof hit.heading === 'string');
+-        const checked = validateSearchBundle({
+-            note: null, source: 'library', hits: fresh.map(hit => ({...hit})),
+-            comparisonParticipants: result.comparisonParticipants ?? result.cursor?.comparisonParticipants,
+-        }, concepts, qs);
+         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+         const requirements = searchRequirements(concepts, qs);
+-        const direct = !checked.additionalNotFound && checked.hits.some(hit => {
+-            if (hit.source === 'section' || hit.retrievalQuality?.status !== 'direct') return false;
+-            if ((hit.retrievalQuality.evidencePages?.length ?? 0) > 1) return true;
+-            return assessRetrieval('', hit.text, requirements, query,
+-                hit.pdfPage ? {pages:[{page:hit.pdfPage, text:hit.text}]} : undefined).status === 'direct';
+-        });
+-        qs.execution?.diagnostics?.record('body.firstProof', {direct, cursor: !!result.cursor, pages: fresh.length});
++        const proves = (candidate: LibraryBundle, attemptNo: number) => {
++            const fresh = candidate.hits.filter(hit => !before.hits.includes(hit) && !hit.outlineNoteFallback
++                && !!hit.filePath && typeof hit.heading === 'string');
++            const checked = validateSearchBundle({
++                note: null, source: 'library', hits: fresh.map(hit => ({...hit})),
++                comparisonParticipants: candidate.comparisonParticipants ?? candidate.cursor?.comparisonParticipants,
++            }, concepts, qs);
++            const direct = !checked.additionalNotFound && checked.hits.some(hit => {
++                if (hit.source === 'section' || hit.retrievalQuality?.status !== 'direct') return false;
++                if ((hit.retrievalQuality.evidencePages?.length ?? 0) > 1) return true;
++                return assessRetrieval('', hit.text, requirements, query,
++                    hit.pdfPage ? {pages:[{page:hit.pdfPage, text:hit.text}]} : undefined).status === 'direct';
++            });
++            qs.execution?.diagnostics?.record(attemptNo ? 'body.retryProof.' + attemptNo : 'body.firstProof',
++                {direct, cursor: !!candidate.cursor, pages: fresh.length, index: candidate.cursor?.currentIndex,
++                    page: fresh[0]?.pdfPage, accepted: checked.hits.length, missing: !!checked.additionalNotFound});
++            return direct;
++        };
++        let direct = proves(result, 0);
++        const initial = result.cursor;
++        if (!direct && initial?.isBodyShelf && !initial.comparisonParticipants?.length) {
++            const ordered = answerOrder(initial.shelf, requirements, !!opts.bookSearch);
++            const deadline = Date.now() + 1500;
++            let attempts = 0;
++            for (const entry of ordered) {
++                if (attempts >= 2 || Date.now() >= deadline) break;
++                const index = initial.shelf.indexOf(entry);
++                if (index === initial.currentIndex || entry.retrievalQuality?.status !== 'direct'
++                    || entry.needsSourceCheck || !entry.pdfLinktext || !entry.page) continue;
++                const copy = {...initial, shelf: initial.shelf.map(row => ({...row}))};
++                let next: LibraryBundle;
++                attempts++;
++                try {
++                    next = await awaitSearch(qs.execution, () => this.gatherBodySwitchToIndex(copy, index,
++                        {execution: qs.execution}, qs));
++                } catch (error) {
++                    if (isSearchCancelled(error)) throw error;
++                    qs.execution?.check();
++                    qs.execution?.diagnostics?.record('body.retryProof.' + attempts, {index, readError:true});
++                    continue;
++                }
++                if (!proves(next, attempts) || !next.cursor) continue;
++                result = {...result, ...next, hits: [...before.hits, ...next.hits],
++                    cursor: {...next.cursor, isBodyShelf:true}};
++                direct = true;
++                break;
++            }
++        }
+         if (!result.cursor || !direct) {
+             const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope,
+                 false, opts.forceBodySearch === true && qs.exhaustiveCoverage === true, true, attempt));
+@@ -1597,8 +1632,8 @@ export class LibraryBodyContour {
+         // of each chapter before filtering distinct results for display.
+         if (opts.bookSearch) shelf.sort(compareBookShelfEntries);
+         else if (opts.requirements?.length) shelf.sort((a, b) =>
+-            qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || b.score - a.score);
+-        else shelf.sort((a, b) => b.score - a.score);
++            qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality) || shelfScore(b) - shelfScore(a));
++        else shelf.sort((a, b) => shelfScore(b) - shelfScore(a));
+         const byChapter = dedupeBodyShelfByChapter(shelf);
+         const dedupedShelf = opts.requirements?.length && !opts.bookSearch
+             ? selectShelfEntries(byChapter, opts.requirements) : byChapter;
+@@ -1709,7 +1744,8 @@ export class LibraryBodyContour {
+         else if (concentrationMode && concentrationForSpecies(opts.requirements ?? []))
+             finalShelf.sort((a,b) => compareSpeciesConcentration(a,b)
+                 || qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+-        else finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
++        else finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality)
++            || shelfScore(b) - shelfScore(a));
+         // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
+         // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
+         // память страниц росла с полкой — KL-11-эвикция была мёртвой).
+diff --git a/library/LibraryExtendedPass.ts b/library/LibraryExtendedPass.ts
+index 7289034..b70cd58 100644
+--- a/library/LibraryExtendedPass.ts
++++ b/library/LibraryExtendedPass.ts
+@@ -1,6 +1,6 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { isRelatedNeoplasmHeading } from './RelatedTopic';
+-import { compareBookShelfEntries, markShelfContext, compareShelfNavigation, assessRetrieval, hasShelfSubject, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
++import { shelfScore, compareBookShelfEntries, markShelfContext, compareShelfNavigation, assessRetrieval, hasShelfSubject, searchRequirements, isShelfAlternative, validateSearchBundle, qualityRank, compareEvidencePriority, type SearchRequirement } from './RetrievalQuality';
+ import { confirmedTopicPages } from './TopicEvidence';
+ import { CANDIDATE_PAGE_READ_LIMIT, verifyCandidatePages } from './CandidatePageProof';
+ import { awaitSearch, awaitSearchWithTimeout, isSearchCancelled, scheduleSearchTask } from './SearchExecution';
+@@ -2488,7 +2488,7 @@ export class LibraryExtendedPass {
+             finalizeShelfScores(bodyRows, 'body');
+             // Preserve the selected entry and the already delivered hit.
+             cursor.shelf.sort((a, b) => (cursor.bookSearch ? compareBookShelfEntries(a, b) : compareShelfNavigation(a, b)) || compareEvidencePriority(a, b)
+-                || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
++                || shelfScore(b) - shelfScore(a));
+             if (selected) cursor.currentIndex = cursor.shelf.indexOf(selected);
+             this.host._lastExpansion = { cursorId: cursor.cursorId, addedCount: added.length, shelf: cursor.shelf, at: Date.now() };
+             qs.execution?.diagnostics?.recordRanking?.('updated', cursor.shelf, cursor.currentIndex, 'body');
+diff --git a/library/LibraryPdfResolution.ts b/library/LibraryPdfResolution.ts
+index b6b591d..50886fe 100644
+--- a/library/LibraryPdfResolution.ts
++++ b/library/LibraryPdfResolution.ts
+@@ -88,6 +88,27 @@ export interface PdfResolutionState {
+  *      вызыватели идут через resolvePdfFileCached)
+  *   4. fuzzy prefix-match (см. ниже)
+  */
++/** UI links must never fall through to Obsidian note creation. */
++export function safePdfLink(app: App, raw: string, source: string): string | null {
++    const link = raw.split('|')[0].trim().replace(/\\/g, '/');
++    const name = link.split('#')[0].trim();
++    const suffix = link.slice(link.split('#')[0].length);
++    if (!name || !/\.pdf$/i.test(name)) return null;
++    const exact = app.vault.getAbstractFileByPath(name);
++    if (exact instanceof TFile && exact.extension.toLowerCase() === 'pdf' && name.includes('/'))
++        return exact.path + suffix;
++    if (name.startsWith('./') || name.startsWith('../')) {
++        const relative = app.metadataCache.getFirstLinkpathDest(name, source);
++        return relative instanceof TFile && relative.extension.toLowerCase() === 'pdf' ? relative.path + suffix : null;
++    }
++    const files = app.vault.getFiles().filter(file => file.extension.toLowerCase() === 'pdf');
++    const find = (path: string) => files.filter(file =>
++        (path.includes('/') ? file.path : file.name).toLowerCase() === path.toLowerCase());
++    let candidates = find(name);
++    if (!candidates.length && /^pdf-/i.test(name)) candidates = find(name.slice(4));
++    return candidates.length === 1 ? candidates[0].path + suffix : null;
++}
++
+ export function resolvePdfFile(app: App, pdfPath: string, sourcePath: string): TFile | null {
+     if (!pdfPath) return null;
+     // Нормализация Windows-бэкслешей в прямые слэши.
+@@ -96,11 +117,11 @@ export function resolvePdfFile(app: App, pdfPath: string, sourcePath: string): T
+ 
+     // 1. Стандартный резолв wikilink.
+     const direct = app.metadataCache.getFirstLinkpathDest(cleanPath, sourcePath);
+-    if (direct instanceof TFile) return direct;
++    if (direct instanceof TFile && direct.extension.toLowerCase() === 'pdf') return direct;
+ 
+     // 2. Прямой lookup по пути.
+     const byPath = app.vault.getAbstractFileByPath(cleanPath);
+-    if (byPath instanceof TFile) return byPath;
++    if (byPath instanceof TFile && byPath.extension.toLowerCase() === 'pdf') return byPath;
+ 
+     // 3. Basename lookup (без расширения).
+     const baseName = cleanPath.split('/').pop() || cleanPath;
+diff --git a/library/LibraryRetriever.ts b/library/LibraryRetriever.ts
+index 28576e1..7699c13 100644
+--- a/library/LibraryRetriever.ts
++++ b/library/LibraryRetriever.ts
+@@ -1,8 +1,9 @@
++import { prepareEvidence } from './ModelEvidence';
+ import { findTranslationPluginFast } from '../PluginDiscovery';
+ import { isLibraryDocument } from './LibrarySearchScope';
+ import { resultKey } from './ResultIdentity';
+ import { SearchDiagnosticsStore } from './SearchDiagnostics';
+-import { shelfSourceKey, completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
++import { answerOrder, shelfSourceKey, completeSearchBundle, freshSearchBundle, qualityRank, validateSearchBundle } from './RetrievalQuality';
+ import { scheduleSearchTask, SearchExecutionRegistry, awaitSearch, type SearchExecution } from './SearchExecution';
+ import { LibraryQueryIntake } from './LibraryQueryIntake';
+ import { LibraryCascadeSearch } from './LibraryCascadeSearch';
+@@ -1576,8 +1577,10 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+         if (bundle.hits.some(h => h.retrievalQuality?.status === 'direct') || !cursor) return bundle;
+         // A rejected top page must not hide other verified chapters already found.
+         // Opening is bounded, shares cancellation, and is validated again on actual text.
+-        for (let index = 0; index < Math.min(3, cursor.shelf.length); index++) {
+-            const quality = cursor.shelf[index].retrievalQuality;
++        const ordered = answerOrder(cursor.shelf, cursor.searchRequirements ?? [], !!cursor.bookSearch);
++        for (const entry of ordered.slice(0, 3)) {
++            const index = cursor.shelf.indexOf(entry);
++            const quality = entry.retrievalQuality;
+             if (quality?.status !== 'direct' && quality?.reason !== 'heading-only') continue;
+             const next = await awaitSearch(qs.execution, () => this.cursorNav.gatherSwitchToShelfIndex(cursor, index, { execution: qs.execution }));
+             const checked = completeSearchBundle(next, qs.resolvedConcepts ?? [], qs);
+@@ -2632,7 +2635,9 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+ 
+     /** [Э3.3] Делегат → LibraryChapterSummary.asGroundingText (перенос, карта §5.1); тип возврата выводится. */
+     public asGroundingText(bundle: LibraryBundle, maxChars = this.DEFAULT_MAX_CHARS) {
+-        return this.summary.asGroundingText(bundle, maxChars);
++        const text = this.summary.asGroundingText(bundle, maxChars);
++        if (text) prepareEvidence(bundle);
++        return text;
+     }
+ 
+     public readTags(file: TFile): string[] {
+diff --git a/library/LibraryUIController.ts b/library/LibraryUIController.ts
+index c4356cd..83eb1da 100644
+--- a/library/LibraryUIController.ts
++++ b/library/LibraryUIController.ts
+@@ -1,7 +1,8 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { resolveSearchEngineSettings } from '../types/searchEngine';
+ import { searchCopy } from './SearchCopy';
+-import { concentrationForSpecies, compareSpeciesConcentration, chapterTitleBonus, chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
++import { safePdfLink } from './LibraryPdfResolution';
++import { shelfScore, concentrationForSpecies, compareSpeciesConcentration, chapterTitleBonus, chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
+ import { shelfPreview } from './ShelfPreview';
+ import { shelfDisplayText } from './ShelfDisplay';
+ import { prepareShelfNavigation } from './ShelfNavigation';
+@@ -176,10 +177,11 @@ export class LibraryUIController {
+             e.preventDefault();
+             e.stopPropagation();
+             try {
+-                await this.view.app.workspace.openLinkText(
+-                    footer.rawCite.replace(/^\[\[|\]\]$/g, ''),
+-                    footer.outlinePath || this.view.lastActiveFile?.path || '',
+-                );
++                const source = footer.outlinePath || this.view.lastActiveFile?.path || '';
++                const raw = footer.rawCite.replace(/^\[\[|\]\]$/g, '');
++                const link = /\.pdf(?:#|\||$)|#page=/i.test(raw) ? safePdfLink(this.view.app, raw, source) : raw;
++                if (!link) { new Notice('PDF не найден или имя неоднозначно'); return; }
++                await this.view.app.workspace.openLinkText(link, source);
+             } catch (error) {
+                 console.warn('Unable to open library source:', error);
+                 new Notice('Не удалось открыть источник — см. консоль');
+@@ -1499,7 +1501,7 @@ export class LibraryUIController {
+                     if (diff) return diff;
+                 }
+                 return compareShelfNavigation(x, y) || compareEvidencePriority(x, y)
+-                    || (y.score || 0) - (x.score || 0);
++                    || shelfScore(y) - shelfScore(x);
+             };
+             const anchors = new Set<number>();
+             const eligible = (index: number) => {
+@@ -2153,7 +2155,7 @@ export class LibraryUIController {
+             let link: string | null = null;
+ 
+             // (1) Полный wikilink из заголовка (сохраняет #page=N&offset=M).
+-            const wlMatch = raw.match(/\[\[([^\]]+)\]\]/);
++            const wlMatch = raw.match(/\[\[([^\]|#]+\.pdf(?:#[^\]|]*)?)\b[^\]]*\]\]/i);
+             if (wlMatch && wlMatch[1]) {
+                 link = wlMatch[1].trim();
+             }
+@@ -2197,7 +2199,10 @@ export class LibraryUIController {
+             // ссылка надёжнее для PDF-навигации.
+             const cleanLink = link.split('|')[0].trim();
+             const sourcePath = entry.outlinePath || this.view.lastActiveFile?.path || '';
+-            await this.view.app.workspace.openLinkText(cleanLink, sourcePath);
++            const resolved = safePdfLink(this.view.app, cleanLink, sourcePath)
++                ?? (entry.pdfLinktext ? safePdfLink(this.view.app, entry.pdfLinktext + '#page=' + (entry.page ?? entry.pageFrom ?? 1), sourcePath) : null);
++            if (!resolved) { new Notice('PDF не найден или имя неоднозначно'); return; }
++            await this.view.app.workspace.openLinkText(resolved, sourcePath);
+             new Notice(`Открываю книгу на странице главы «${String(entry.heading || '').replace(/\[\[[^\]]*\]\]/g, '').slice(0, 60)}»…`, 3000);
+         } catch (e) {
+             console.warn('[HOTFIX-14] openShelfEntryDirect failed:', e);
+diff --git a/library/ModelEvidence.ts b/library/ModelEvidence.ts
+new file mode 100644
+index 0000000..cc91f9a
+--- /dev/null
++++ b/library/ModelEvidence.ts
+@@ -0,0 +1,55 @@
++import type {LibraryBundle, LibraryCursor, ShelfEntry} from './LibraryRetrieverTypes';
++import type {SearchDiagnosticRun} from './SearchDiagnostics';
++
++// No text on the serializable cursor or diagnostic run. Release probes on handoff.
++const owners = new WeakMap<ShelfEntry, SearchDiagnosticRun>();
++const pending = new WeakMap<ShelfEntry, Probe>();
++const requests = new WeakMap<AbortSignal, Probe>();
++interface Probe {
++    run: SearchDiagnosticRun;
++    fragments: {page?: number; rank: number; text: string}[];
++    navigation?: boolean;
++}
++export function registerEvidenceRows(rows: readonly ShelfEntry[], run: SearchDiagnosticRun) {
++    for (const row of rows) owners.set(row, run);
++}
++export function prepareEvidence(bundle: LibraryBundle) {
++    const cursor = bundle.cursor;
++    if (!cursor?.shelf?.length) return;
++    const run = owners.get(cursor.shelf[cursor.currentIndex] ?? cursor.shelf[0]);
++    if (!run) return;
++    const fragments: Probe['fragments'] = [];
++    for (const hit of bundle.hits) {
++        const rank = cursor.shelf.findIndex(r=>r.outlinePath === hit.filePath && r.heading === hit.heading) + 1;
++        const parts = (hit.text ?? '').split(/^(?:---[ \t]*стр\.[ \t]*(\d+)[ \t]*---|\[стр\.[ \t]*(\d+)\])[ \t]*\r?$/mi);
++        for (let i=0; i<parts.length; i+=3) {
++            const text = parts[i]?.trim();
++            if (text) fragments.push({rank, page:i ? Number(parts[i-2] || parts[i-1]) : hit.pdfPage, text});
++        }
++    }
++    pending.set(cursor.shelf[cursor.currentIndex] ?? cursor.shelf[0], {run, fragments});
++}
++export function bindEvidence(cursor: LibraryCursor | null, signal: AbortSignal, navigation: boolean) {
++    if (!cursor?.shelf?.length) return;
++    const row = cursor.shelf[cursor.currentIndex] ?? cursor.shelf[0];
++    const probe = pending.get(row);
++    pending.delete(row);
++    if (probe) requests.set(signal, {...probe, navigation});
++}
++export function forwardEvidence(from: AbortSignal, to: AbortSignal) {
++    const probe = requests.get(from);
++    if (probe) requests.set(to,probe);
++}
++export function recordDispatch(signal: AbortSignal, payload: string) {
++    const probe = requests.get(signal);
++    if (!probe || signal.aborted || typeof payload !== "string") return;
++    const {run,fragments,navigation} = probe;
++    run.record('model.dispatch', {fragments: fragments.length, navigation});
++    for (const [i, {rank, page, text}] of fragments.entries()) {
++        // Match serialized strings after provider conversion, escaping and budgeting.
++        const contains = (s:string) => payload.includes(JSON.stringify(s).slice(1,-1));
++        const full = contains(text);
++        run.record('model.fragment.' + (i+1), {rank,page,chars:text.length,full,
++            prefix:full || contains(text.slice(0,96)), navigation});
++    }
++}
+diff --git a/library/RetrievalQuality.ts b/library/RetrievalQuality.ts
+index e2a2feb..0a485ac 100644
+--- a/library/RetrievalQuality.ts
++++ b/library/RetrievalQuality.ts
+@@ -32,6 +32,7 @@ export interface SearchRequirement {
+     main: boolean;
+     species: boolean;
+     subject?: boolean;
++    clinicalMeasure?: boolean;
+     navigationTopics?: Concept['navigationTopics'];
+     anatomy?: boolean;
+     abbreviations: string[];
+@@ -106,6 +107,7 @@ export function searchRequirements(concepts: readonly Concept[], qs?: Partial<Qu
+         return { source: concept.source, terms: [...new Set([concept.source, ...concept.terms, ...(concept.synonyms ?? [])])],
+             ...(concept.navigationTopics ? {navigationTopics: concept.navigationTopics} : {}),
+             anatomy: concept.class === 'anatomy',
++            clinicalMeasure: concept.class === 'laboratory' || concept.class === 'procedure',
+             ...(concept.shelfParents ? {shelfParents: concept.shelfParents} : {}),
+             subject: ['drug', 'nosology', 'entity'].includes(concept.class),
+             main: concept.isMain === true, species: concept.class === 'species',
+@@ -254,7 +256,7 @@ function evaluateRetrieval(
+     const topicAligned = topicRequirements.length > 0 && headingMatches === topicRequirements.length;
+     const wantedSpecies = new Set(requirements.filter(r => r.species).flatMap(r => [...speciesMentioned(r.terms.join(' '))]));
+     // Distance is a rank, not a 1200-character exclusion threshold.
+-    const rankingConcepts = [...requirements.filter(r => !r.species), ...requirements.flatMap(r => r.aspects ?? [])];
++    const rankingConcepts = [...requirements, ...requirements.flatMap(r => r.aspects ?? [])];
+     const proximity = scoreProximity(title, body, rankingConcepts, context);
+     function* passages(): Generator<{ text: string; scope?: ProximityContext }> {
+         if (!body.trim()) yield { text: '' };
+@@ -408,13 +410,28 @@ export function isShelfAlternative(q: RetrievalQuality | undefined, requirements
+ /** Within one book, preserve relevance tiers and then use chapter concentration. */
+ export function concentrationForSpecies(requirements: readonly SearchRequirement[]): boolean {
+     return requirements.length === 2 && requirements.some(r => r.species)
+-        && requirements.some(r => !r.species && r.subject);
++        && requirements.some(r => !r.species && (r.subject || r.clinicalMeasure));
++}
++
++/** Preserve raw scores and evidence tiers. A bibliography can still win. */
++export function referenceFactor(entry: {heading?: string}): number {
++    const title = (entry.heading ?? '').replace(/\[\[[^\]]+\]\]/g, ' ').replace(/[*_#]/g, '').trim();
++    return /^(?:\d+[.\s:-]+)?references\s*[:.]?\s*(?:p\.?\s*\d+)?$/i.test(title) ? 0.95 : 1;
++}
++export function shelfScore(entry: ShelfEntry): number {
++    return Number.isFinite(entry.score) ? entry.score * referenceFactor(entry) : 0;
++}
++export function answerOrder(rows: readonly ShelfEntry[], requirements: readonly SearchRequirement[], book = false): ShelfEntry[] {
++    const concentration = concentrationForSpecies(requirements);
++    return [...rows].sort(book ? compareBookShelfEntries : (a,b) =>
++        (concentration ? compareSpeciesConcentration(a,b) : 0)
++        || compareEvidencePriority(a,b) || shelfScore(b) - shelfScore(a));
+ }
+ 
+ /** Only compare verified CD scores with the same units. */
+ export function compareSpeciesConcentration(a: ShelfEntry, b: ShelfEntry): number {
+     const score = (e: ShelfEntry) => e.retrievalQuality?.status === 'direct' && !e.needsSourceCheck
+-        && !e.isReferences && !e.isLinear && Number.isFinite(e.chapterScore) ? e.chapterScore! : undefined;
++        && !e.isReferences && !e.isLinear && Number.isFinite(e.chapterScore) ? e.chapterScore! * referenceFactor(e) : undefined;
+     const x = score(a), y = score(b);
+     return x === undefined ? (y === undefined ? 0 : 1) : y === undefined ? -1 : y - x;
+ }
+@@ -428,7 +445,7 @@ export function compareBookShelfEntries(a: ShelfEntry, b: ShelfEntry): number {
+     };
+     const rank = (e: ShelfEntry): number => {
+         const value = e.chapterScore ?? e.cdScore ?? e.bodyRawScore ?? e.score;
+-        return Number.isFinite(value) ? value : 0;
++        return Number.isFinite(value) ? value * referenceFactor(e) : 0;
+     };
+     return tier(b) - tier(a) || rank(b) - rank(a);
+ }
+@@ -560,23 +577,25 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
+         }
+         return distinct.sort(compareBookShelfEntries).slice(0, capacity);
+     }
++    const bySpecies = concentrationForSpecies(requirements);
+     const direct = distinct.filter(e => !e.needsSourceCheck && e.retrievalQuality?.status === 'direct')
+-        .sort((a, b) => compareEvidencePriority(a, b) || b.score - a.score);
++        .sort((a, b) => (bySpecies ? compareSpeciesConcentration(a,b) : 0)
++            || compareEvidencePriority(a, b) || shelfScore(b) - shelfScore(a));
+     const partial = distinct.filter(e => !e.needsSourceCheck && isShelfAlternative(e.retrievalQuality, requirements))
+         .sort((a, b) => b.retrievalQuality!.matched.length - a.retrievalQuality!.matched.length
+-            || compareEvidencePriority(a, b) || b.score - a.score);
++            || compareEvidencePriority(a, b) || shelfScore(b) - shelfScore(a));
+     // A subject-backed title remains useful beyond five even when its source
+     // text has not been checked yet; display that uncertainty explicitly.
+     const uncheckedTopic = distinct.filter(e => (e.needsSourceCheck
+         && (e.retrievalQuality?.status === 'direct' || isShelfAlternative(e.retrievalQuality, requirements)))
+         || e.retrievalQuality?.reason === 'heading-only')
+         .sort((a, b) => compareEvidencePriority(a, b)
+-            || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
++            || shelfScore(b) - shelfScore(a));
+     const accepted = new Set([...direct, ...partial, ...uncheckedTopic]);
+     const related = distinct.filter(e => !accepted.has(e) && e.relatedTopic === true
+         && e.retrievalQuality?.reason === 'related-heading'
+         && !!e.outlinePath?.trim() && !!e.heading?.trim())
+-        .sort((a, b) => (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0));
++        .sort((a, b) => shelfScore(b) - shelfScore(a));
+     for (const entry of related) accepted.add(entry);
+     const conflict = (e: ShelfEntry) => e.retrievalQuality?.reason === 'species-conflict'
+         || e.retrievalQuality?.reason === 'opposite-direction' || e.retrievalQuality?.status === 'incidental';
+@@ -584,7 +603,7 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
+         .sort((a, b) => Number(conflict(a)) - Number(conflict(b))
+             || (b.retrievalQuality?.matched?.length ?? 0) - (a.retrievalQuality?.matched?.length ?? 0)
+             || (b.retrievalQuality?.weak?.length ?? 0) - (a.retrievalQuality?.weak?.length ?? 0)
+-            || (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0))
++            || shelfScore(b) - shelfScore(a))
+         .slice(0, Math.max(0, Math.min(5, capacity) - direct.length - partial.length - uncheckedTopic.length));
+     for (const e of direct) e.isWeakAlternative = false;
+     for (const e of partial) { e.isWeakAlternative = false; e.isTopMatch = false; }
+@@ -595,12 +614,14 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
+     const broad = requirements.find(r => broadAnatomicalSubject(r.source));
+     const filterDrafts = broad && requirements.some(r => r.anatomy)
+         && rows.some(e => navigationTier(e) >= 5);
+-    const bySpecies = concentrationForSpecies(requirements);
+-    return rows.filter(e => !(filterDrafts && e.needsSourceCheck && !e.relatedTopic && e.navigationContext !== 'parent' && e.navigationContext !== 'title'
++    const visible = rows.filter(e => !(filterDrafts && e.needsSourceCheck && !e.relatedTopic && e.navigationContext !== 'parent' && e.navigationContext !== 'title'
+         && e.retrievalQuality?.reason === 'missing-required-concepts'
+-        && e.retrievalQuality.matched.length === 1 && e.retrievalQuality.matched[0] === broad!.source))
+-        .sort((a,b) => (bySpecies ? compareSpeciesConcentration(a,b) : 0)
+-            || compareShelfNavigation(a,b)).slice(0, capacity);
++        && e.retrievalQuality.matched.length === 1 && e.retrievalQuality.matched[0] === broad!.source));
++    // Do not undo the within-book concentration order or interleave a second
++    // chapter ahead of another book's first by sorting again on title alone.
++    if (!bySpecies || !direct.some(e => Number.isFinite(e.chapterScore)))
++        visible.sort(compareShelfNavigation);
++    return visible.slice(0, capacity);
+ }
+ 
+ export function freshSearchBundle(bundle: LibraryBundle): LibraryBundle {
+diff --git a/library/SearchDiagnostics.ts b/library/SearchDiagnostics.ts
+index b353aa2..0695076 100644
+--- a/library/SearchDiagnostics.ts
++++ b/library/SearchDiagnostics.ts
+@@ -1,3 +1,4 @@
++import { registerEvidenceRows } from './ModelEvidence';
+ import { shelfDisplayText } from './ShelfDisplay';
+ import { isTranslationPath } from './SourceKind';
+ import type { ShelfEntry } from './LibraryRetrieverTypes';
+@@ -50,6 +51,7 @@ export class SearchDiagnosticRun {
+     /** Numeric evidence only. Positions refer to the shelf before UI grouping. */
+     recordRanking(phase: 'initial' | 'updated', rows: readonly ShelfEntry[], selected?: number, origin: string = phase): void {
+         const ms = Math.round(performance.now() - this.startedMs);
++        registerEvidenceRows(rows, this);
+         this.shelfSize = rows.length;
+         let direct = 0, references = 0, headingAligned = 0, partial = 0, headingZero = 0;
+         // Keep only the last compact snapshot, never the page text or cursor.
+@@ -94,7 +96,7 @@ export class SearchDiagnosticRun {
+     record(stage: string, data: DiagnosticFields = {}, increments: Record<string, number> = {}): void {
+         const point = { ms: Math.round(performance.now() - this.startedMs), data };
+         // Keep the first wave and a rolling tail. High-frequency candidate events stay aggregated.
+-        if (/^(coverage|linear|index|domain)\.|^body\.scan$/.test(stage)) {
++        if (/^(model|coverage|linear|index|domain)\.|^body\.scan$/.test(stage)) {
+             if (this.timeline.length >= 160) { this.timeline.splice(80, 1); this.dropped++; }
+             this.timeline.push({stage, ms: point.ms, data: metrics(data)});
+         }
+diff --git a/tests/clinical-groups.test.cjs b/tests/clinical-groups.test.cjs
+new file mode 100644
+index 0000000..8f5959b
+--- /dev/null
++++ b/tests/clinical-groups.test.cjs
+@@ -0,0 +1,59 @@
++const {test}=require('node:test'),assert=require('node:assert/strict');
++const {load,TFile}=require('./runtime.cjs');
++const Q=load('library/RetrievalQuality');
++const classes=['nosology','drug','entity','anatomy','procedure','subsubject','species','laboratory','generic'];
++function requirements(...types){
++ return Q.searchRequirements(types.map((type,i)=>{
++ const source=type==='species'?(i?'rabbits':'dogs'):i?'reticulocytes':'anemia';
++ return {source,terms:[source,...(type==='laboratory'?['reticulocyte count']:[])],synonyms:[],isMain:type!=='species',weight:1,class:type};
++ }));
++}
++test('81 ordered pairs use both hard concepts for proximity',()=>{
++ for(const x of classes)for(const y of classes){
++  const req=requirements(x,y);
++  assert.equal(req.length,2,x+y);
++  const q=Q.assessRetrieval('',req.map(r=>r.source).join(' '),req);
++  assert.equal(q.proximity.total,2,x+y);
++  assert.equal(Q.concentrationForSpecies(req),[x,y].includes('species')&&[x,y].some(c=>['nosology','drug','entity','laboratory','procedure'].includes(c)),x+y);
++ }
++ assert.equal(Q.concentrationForSpecies(requirements('species','laboratory','drug')),false);
++});
++test('species and laboratory proximity, bibliography and independent proof order',()=>{
++ const req=requirements('species','laboratory');
++ const make=(name,heading,text,score)=>({bookName:name,outlinePath:name+'.md',heading,score,chapterScore:score,retrievalQuality:Q.assessRetrieval(heading,text,req)});
++ const refs=make('A','REFERENCES p.157','Dogs. Reticulocyte count.',100);
++ const target=make('A','LEUKON','Dogs reticulocytes.',98);
++ assert.equal(refs.retrievalQuality.proximity.tier,'paragraph');
++ assert.equal(target.retrievalQuality.proximity.tier,'phrase');
++ assert.equal(Q.shelfScore(refs),95);
++ assert.equal(Q.shelfScore({...refs,heading:'References to dosage'}),100);
++ assert.deepEqual(Q.selectShelfEntries([refs,target],req),[target,refs]);
++ assert.equal(Q.selectShelfEntries([refs],req)[0],refs);
++ const other=make('B','Other','Dogs reticulocytes.',2);
++ const second=make('A','Second','Dogs reticulocytes.',90);
++ const shelf=Q.selectShelfEntries([target,second,other],req);
++ assert.equal(shelf[1],other);assert.equal(Q.answerOrder(shelf,req)[1],second);assert.equal(shelf[1],other);
++});
++test('safe PDF navigation excludes ghost and ambiguous names, preserves offsets',()=>{
++ const {safePdfLink,resolvePdfFile}=load('library/LibraryPdfResolution');
++ const ghost=new TFile('pdf-Book.pdf.md'), pdf=p=>Object.assign(new TFile(p),{extension:'pdf'});
++ const files=[ghost,pdf('A/Book.pdf')];
++ const app={metadataCache:{getFirstLinkpathDest:()=>ghost},vault:{getAbstractFileByPath:p=>files.find(f=>f.path===p),getFiles:()=>files}};
++ assert.equal(resolvePdfFile(app,'pdf-Book.pdf',''),null);
++ assert.equal(safePdfLink(app,'pdf-Book.pdf#page=3&offset=2|X',''),'A/Book.pdf#page=3&offset=2');
++ files.push(pdf('B/Book.pdf'));
++ assert.equal(safePdfLink(app,'Book.pdf',''),null);
++ assert.equal(safePdfLink(app,'A/Book.pdf',''),'A/Book.pdf');
++ assert.equal(safePdfLink(app,'Missing.pdf',''),null);
++});
++test('provider body distinguishes included, shortened and missing pages without logging text',()=>{
++ const E=load('library/ModelEvidence'), row={outlinePath:'x',heading:'Y'},cursor={shelf:[row],currentIndex:0};
++ const events=[],one=new AbortController(),two=new AbortController();
++ E.registerEvidenceRows([row],{record:(s,e)=>events.push([s,e])});
++ const text='unique private passage '.repeat(10);
++ E.prepareEvidence({cursor,hits:[{filePath:'x',heading:'Y',pdfPage:1,text:text+'\n--- стр. 2 ---\nsecond page\n--- стр. 3 ---\nmissing page'}]});
++ E.bindEvidence(cursor,one.signal,true);E.forwardEvidence(one.signal,two.signal);
++ E.recordDispatch(two.signal,JSON.stringify([text.slice(0,100),'second page']));
++ assert.deepEqual(events.slice(1).map(([,e])=>[e.page,e.full,e.prefix]),[[1,false,true],[2,true,true],[3,false,false]]);
++ assert.ok(!JSON.stringify(events).includes('private'));
++});
+diff --git a/tests/deep-recovery.test.cjs b/tests/deep-recovery.test.cjs
+index 19b3c49..1cdc09c 100644
+--- a/tests/deep-recovery.test.cjs
++++ b/tests/deep-recovery.test.cjs
+@@ -5,7 +5,7 @@ const {SearchExecution}=load('library/SearchExecution');
+ const {collectChapterMatches}=load('library/ChapterSearch');
+ const {concentrationPageScore}=load('library/LibraryBodySearchScoring');
+ const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['tryBodyFallback','acquireBodyMatches','appendChapterSupport','emergencyIdfRerank','bodyBuildShelf'],{...load('library/LibraryBodySearchScoring'),...load('library/LibraryShelfFinalizer'),...u,...load('library/LibrarySearchPlanner'),isMainConcept:c=>c.isMain,LINEAR_L1_MAX_FILES_DEFAULT:60,DebugLogger,assessRetrieval,searchRequirements});
+-const concepts=['кролики','ретикулоциты'].map((source,i)=>({source,terms:[source],class:i?'entity':'species',isMain:!!i,weight:1,synonyms:[]}));
++const concepts=['кролики','ретикулоциты'].map((source,i)=>({source,terms:[source],class:i?'laboratory':'species',isMain:!!i,weight:1,synonyms:[]}));
+ const both='Кролики. Ретикулоциты.';
+ function row(id,page,snippet,score){
+  return {pdfPath:id+'.pdf',transFilePath:id+'.md',page,snippet,perConcept:concepts.map(c=>snippet.toLowerCase().includes(c.source)),score};
+@@ -121,3 +121,21 @@ for(const defect of ['other-pdf','other-heading','missing-page','outside'])test(
+  await c.tryBodyFallback(concepts,{deepMode:true},{hits:[]},[],qs);
+  assert.equal(qs.deferredBodySearch,undefined);assert.equal(linear,1);assert.equal(index,1);
+ });
++test('a second verified page defers the full scan and keeps the original shelf',async()=>{
++ const c=new C(),qs={se:{},execution:new SearchExecution(),exhaustiveCoverage:true};
++ const shelf=['A','B','C'].map((id,i)=>({heading:id,outlinePath:id+'.md',pdfLinktext:id+'.pdf',page:i+1,
++    score:[100,3,98][i],chapterScore:[100,3,98][i],retrievalQuality:assessRetrieval(id,both,searchRequirements(concepts))}));
++ let scans=0;
++ c.acquireBodyMatches=async()=>{scans++;qs.bodyLinearDeferred=true;return [row('A',1,both,1)]};
++ c.gatherDeepFromBodyMatches=async()=>({source:'library',hits:[],cursor:{shelf,currentIndex:0,isBodyShelf:true}});
++ c.gatherBodySwitchToIndex=async(cursor,index)=>{
++    assert.equal(index,2);
++    return {source:'library',cursor:{...cursor,currentIndex:index},hits:[{source:'pdf',heading:'C',filePath:'C.md',pdfName:'C.pdf',pdfPage:3,text:both}]};
++ };
++ const result=await c.tryBodyFallback(concepts,{deepMode:true},{hits:[]},[],qs);
++ assert.equal(scans,1);assert.equal(result.cursor.currentIndex,2);
++ assert.equal(typeof qs.deferredBodySearch,'function');assert.equal(result.hits[0].pdfPage,3);
++ c.host={translationIndex:{getAllTransPathsSync:()=>["A"]}};
++ c.bodyBuildShelf=async(m,t,c,o)=>{assert.equal(o.requirements.length,2);assert.equal(o.qualityQuery,"");return {shelf}};
++ for await(const wave of qs.deferredBodySearch())assert.equal(wave,shelf);
++});
+diff --git a/tests/troubleshoot-ui.test.cjs b/tests/troubleshoot-ui.test.cjs
+index 072f0c0..74c7811 100644
+--- a/tests/troubleshoot-ui.test.cjs
++++ b/tests/troubleshoot-ui.test.cjs
+@@ -363,9 +363,11 @@ test('an empty shelf distinguishes a filter miss from a running or finished sear
+ test('direct open uses the outline as source and observes async rejection', async () => {
+   let args, notices = [];
+   class TestNotice { constructor(message) { notices.push(message); } }
+-  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['openShelfEntryDirect'], { Notice: TestNotice });
++  const C = methodClass('library/LibraryUIController.ts', 'LibraryUIController', ['openShelfEntryDirect'], { Notice: TestNotice, safePdfLink:load('library/LibraryPdfResolution').safePdfLink });
+   const ui = new C();
+   ui.view = { lastActiveFile: { path: 'other/active.md' }, app: { workspace: { openLinkText: async (...a) => { args = a; } } } };
++  const pdf = Object.assign(new (require('./runtime.cjs').TFile)('Book.pdf'), {extension:'pdf'});
++  ui.view.app.vault = {getFiles:()=>[pdf], getAbstractFileByPath:path=>path===pdf.path?pdf:null};
+   await ui.openShelfEntryDirect({ headingRaw: 'Chapter [[Book.pdf#page=12|alias]]', outlinePath: 'folder/outline.md' });
+   assert.deepEqual(args, ['Book.pdf#page=12', 'folder/outline.md']);
+   ui.view.app.workspace.openLinkText = async () => { throw new Error('open failed'); };
