@@ -1,0 +1,687 @@
+diff --git a/DEEP-V22.8-RU.md b/DEEP-V22.8-RU.md
+new file mode 100644
+index 0000000..947acb6
+--- /dev/null
++++ b/DEEP-V22.8-RU.md
+@@ -0,0 +1,32 @@
++# v22.8 · Исправления Deep после аудита #30
++
++Обновление исходников v22.7 из PR #28. Распакуйте Shelf-v22.8-overlay.zip поверх v22.7 или примените Shelf-v22.8.patch. Архив Search-v22.8-source.zip содержит весь доступный комплект исходников поиска. Не устанавливайте эти архивы как готовый плагин Obsidian.
++
++## Что изменилось
++
++- Раннее подтверждение использует проверку выдаваемых страниц и проверяет, что источник новый. Для двух страниц одной главы учитываются реально переданные фрагменты. Чужой PDF, другая глава, выход за границу и отсутствующая страница не подтверждают совместное попадание.
++- Для Deep и принудительного поиска по тексту проверка возможна по одной главе, даже если её основная страница содержит только часть терминов. Подтверждённый ответ при наличии курсора позволяет продолжить добор в фоне. Если проверка не пройдена, сохраняется синхронный поиск. Результат индекса переиспользуется только внутри одной попытки с прежней областью и версиями данных.
++- В режиме с полным фоновым обходом индекс может передать подходящую часть результатов для проверки после окончания очередного файла. Точка проверки наступает через 3 с от начала библиотечного поиска или 12 с для forceBodySearch. Это внутренний запас на извлечение текста до целевых 5 и 20 секунд. Если извлечение не удалось, индекс дочитывает оставшиеся пути. При изменении данных выполняется повторный поиск. Обычная фоновая очередь сохраняет полный охват и может проверять уже встреченные файлы.
++- Открытый PDF или Markdown без ввода перестаёт постоянно замедлять поиск через 1,2 с. Прокрутка, клавиатура и переключение вкладок возобновляют щадящий режим.
++- Подсказка для интерфейса хранится отдельно от исходного окна страницы. При запросе с двумя обязательными понятиями «вид + предмет» проверенные главы с измеренной концентрацией сортируются по ней до мелких различий заголовка. Включите «Учитывать концентрацию совпадений» и кэш поиска по тексту для общего поиска. Установленные значения не изменяются. Внутри одной книги концентрация уже включалась автоматически.
++- На полке посещение и текущая страница выставляются после окончательной сортировки. Специальный приоритет анатомического заголовка применяется внутри источника после определения порядка книг. Сохранены компактные ссылки, группировка и отметки перевода.
++- В диагностике появились search.settings, index.prefix, index.reused, index.resume и body.firstProof. Сравнивайте delivery с preview.sent отдельно. Доставка в чат и отрисовка требуют отдельного замера.
++
++## Контрольный пример «кролики ретикулоциты»
++
++Сценарий PR #30 использует синтетические страницы. В смешанном случае глава A содержит вид и показатель на страницах 7 и 8, в B оба встречаются на одной странице. При deep=true и force=true v22.7 вызывала индекс дважды и дожидалась линейного поиска с fullScan. Теперь зафиксирован один вызов индекса до возврата, без ожидания линейного поиска. При отсутствии подтверждённой границы склейки страниц нет.
++
++В отдельном эксперименте обе главы содержат показатель. При включённой концентрации страница с 12 упоминаниями вида получила оценку главы 57,04, конкурент с одним упоминанием 5,40. В общем поиске v22.7 выбирала вторую главу с совпадением в названии и отмечала посещённой первую. Теперь выбрана и отмечена первая. Проверено также с отключённым набором подтверждающих страниц, когда подсказка сокращалась до потери показателя.
++
++## Ограничения
++
++Загрузка метаданных индекса, чтение отдельной книги, холодная привязка PDF к оглавлениям и внешний провайдер могут занять больше целевого интервала. Ранняя глава может уступить результату из поздней партии. Новые совпадения остаются на полке. Время на пользовательском хранилище и интерфейс Obsidian не проверялись.
++
++Для локальной проверки сборки исходники наложены на предоставленное дерево b83c6ca. Выполнены esbuild production и node --check. Отдельный tsc --noEmit --skipLibCheck выдаёт 553 ошибки как до, так и после обновления. После исключения номеров строк и колонок сообщения совпадают. Бинарная сборка из смешанного дерева не публикуется.
++
++## Автоматические проверки
++
++Пройдено 384 из 384 выбранных проверок, включая 28 новых в tests/deep-recovery.test.cjs. Общий прогон Node 24 в одном процессе дал 909 успешных и 105 неуспешных против 881 и 105 в v22.7. Названия всех падений совпали. Подсчёт по строкам, поскольку yield-hidden.test.cjs завершает процесс принудительно. SEARCH_DICT указывает на medical-translations.json.
++
++    node --test --test-isolation=none tests/{book-concentration,deep-*,preview*,shelf-body-parent,shelf-preview,translation-quiet-cache,troubleshoot-cache-lifecycle,chapter-search,library-coverage-queue,progressive-waves,v22-shelf,search-diagnostics,outline-auto-deep,search-execution,shelf-dd-redesign,pilot-*,troubleshoot-ui,chat-search-lifecycle,book-search,troubleshooting-v14,troubleshooting-02}.test.cjs
++    node --test --test-isolation=none tests/*.test.cjs
+diff --git a/library/BodySearch.ts b/library/BodySearch.ts
+index 93c0aa0..6c217f2 100644
+--- a/library/BodySearch.ts
++++ b/library/BodySearch.ts
+@@ -421,6 +421,8 @@ export class TranslationIndex {
+      * fileTermsBuilt тоже НЕ сбрасываем — иначе каждый следующий поиск
+      * делал бы полный обход вместо инкрементального.
+      */
++    get searchRevision(): number { return this.fileTermsGen; }
++
+     private invalidateFileTermsCache(): void {
+         this.fileTermsGen++;
+         // fileTermsBuilt не сбрасываем: ensureFileTermsBuilt инкрементален
+diff --git a/library/BodySearchCache.ts b/library/BodySearchCache.ts
+index 6bf898b..5fb563c 100644
+--- a/library/BodySearchCache.ts
++++ b/library/BodySearchCache.ts
+@@ -284,6 +284,8 @@ export interface BuildProgress {
+  * Mirrors TranslationIndex.SearchOptions for backward compatibility.
+  */
+ export interface SearchOptions extends ChapterSearchOptions {
++    firstProofAt?: number;
++    canExtract?: (match: BodyMatch) => boolean;
+     execution?: import('./SearchExecution').SearchExecution;
+     maxResults?: number;
+     minConcepts?: number;
+@@ -316,6 +318,7 @@ export interface SearchOptions extends ChapterSearchOptions {
+  * Mirrors BodySearch.BodyMatch interface (BodySearch.ts:64-88) for backward compat.
+  */
+ export interface BodySearchBatch {
++    remainingPaths?: string[];
+     matches: BodyMatch[];
+     conceptHitMask: boolean[];
+     aliasDiagnostics: { indexed: number; total: number };
+@@ -462,6 +465,8 @@ export class BodySearchCache {
+ 
+     /** Cache generation — bumped on invalidateFile/clear. In-flight searches capture gen at start. */
+     private cacheGen: number = 0;
++    private invalidations = 0;
++    get searchRevision(): string { return this.cacheGen + '/' + this.invalidations; }
+ 
+     // [S2-E / Р5-3 — Спринт 2] Сессионная наблюдаемость REFERENCES-политики
+     // 'exclude' (жёсткий гейт P0-b): сколько страниц-литературы исключено
+@@ -2080,6 +2085,8 @@ export class BodySearchCache {
+             let fileMatches: BodyMatch[] = [];
+ 
+             let ordinal = 0;
++            let remainingPaths: string[] | undefined;
++            let extractable = false;
+             for (const { path, entry } of scanList) {
+                 opts.execution?.check();
+                 const fileStarted = Date.now();
+@@ -2356,6 +2363,15 @@ export class BodySearchCache {
+                 }
+                 opts.execution?.diagnostics?.record('index.file', {file:ordinal, matches:fileMatches.length, scanMs:Date.now()-parsedAt, elapsedMs:Date.now()-fileStarted});
+                 matches.push(...fileMatches);
++                if (opts.canExtract && opts.firstProofAt !== undefined && ordinal < scanList.length
++                    && conceptHitGlobal.every(Boolean)) {
++                    extractable ||= fileMatches.some(opts.canExtract);
++                    if (extractable && Date.now() >= opts.firstProofAt) {
++                        remainingPaths = scanList.slice(ordinal).map(row => row.path);
++                        opts.execution?.diagnostics?.record('index.prefix', {checked:ordinal, remaining:remainingPaths.length});
++                        break;
++                    }
++                }
+                 fileMatches = [];
+             }
+ 
+@@ -2371,7 +2387,7 @@ export class BodySearchCache {
+             DebugLogger.cache?.info?.('searchInFiles: complete', {
+                 // [HF15] filesScanned теперь = реально просканированные файлы
+                 // (в coverage-порядке), а не «все загруженные записи кеша».
+-                filesScanned: scanList.length,
++                filesScanned: ordinal,
+                 filesRanked: ranked.length,  // прошли Phase A (имеют попадания)
+                 filesNoHit,         // отброшены без file I/O
+                 filesDroppedByCap: ranked.length - scanList.length,
+@@ -2401,7 +2417,7 @@ export class BodySearchCache {
+                     ? top[0].cdScore.toFixed(3) : undefined,
+             });
+ 
+-            return { matches: top, conceptHitMask: conceptHitGlobal, aliasDiagnostics, cacheGeneration: startGen };
++            return { matches: top, ...(remainingPaths ? {remainingPaths} : {}), conceptHitMask: conceptHitGlobal, aliasDiagnostics, cacheGeneration: startGen };
+         } finally {
+             endGroup?.();
+         }
+@@ -2845,6 +2861,7 @@ export class BodySearchCache {
+      *   автоматически через REBUILD_DEBOUNCE_MS.
+      */
+     invalidateFile(transPath: string): void {
++        this.invalidations++;
+         getTranslationDocumentStore(this.app).invalidate(transPath);
+         if (!this.cache) return;
+         // [KH-2 / P0-a] Вычесть вклад записи из dfCorpus ДО удаления — иначе
+@@ -2911,6 +2928,7 @@ export class BodySearchCache {
+      * writing — an in-flight rebuild can never resurrect a pruned entry.
+      */
+     private removeCacheEntry(transPath: string, reason: string): boolean {
++        this.invalidations++;
+         getTranslationDocumentStore(this.app).invalidate(transPath);
+         if (!this.cache) return false;
+         // [Ф2a / Р2-1] Вычесть вклад удаляемой записи из dfCorpus ДО delete
+diff --git a/library/LibraryBodyContour.ts b/library/LibraryBodyContour.ts
+index 3ee6074..1d4ec7b 100644
+--- a/library/LibraryBodyContour.ts
++++ b/library/LibraryBodyContour.ts
+@@ -1,6 +1,6 @@
+ import { isTranslationPath, sourceDocumentKind } from './SourceKind';
+ import { telescopeProximity } from './ChapterSearch';
+-import { assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext, compareBookShelfEntries } from './RetrievalQuality';
++import { concentrationForSpecies, compareSpeciesConcentration, validateSearchBundle, assessRetrieval, searchRequirements, qualityRank, selectShelfEntries, shelfProximityContext, compareBookShelfEntries } from './RetrievalQuality';
+ import { awaitSearch, mapSearchLimited } from './SearchExecution';
+ import { translationScopePredicate } from './LibrarySearchScope';
+ import type { ChapterRange, ChapterEvidence } from './ChapterSearch';
+@@ -93,7 +93,7 @@ import { TranslationIndex, LINEAR_L1_MAX_FILES_DEFAULT } from './BodySearch';
+ import { isMainConcept } from '../concepts/ConceptBuilder';
+ import type { Concept } from '../concepts/ConceptBuilder';
+ import type { BodyMatch } from './BodySearch';
+-import type { BodySearchCache } from './BodySearchCache';
++import type { BodySearchCache, BodySearchBatch } from './BodySearchCache';
+ import type { LibraryBundle, LibraryCursor, ShelfEntry, LibraryDeepOptions, LibraryGatherOptions, OutlineMatch } from './LibraryRetrieverTypes';
+ import { LIBRARY_CURSOR_VERSION, newCursorId } from './LibraryRetrieverTypes';
+ import { bodyMatchHeading, extractSectionFromOutline, type ConcentrationOutlineMatch } from './LibraryOutlineIndex';
+@@ -113,6 +113,8 @@ import type { LibraryRetriever } from './LibraryRetriever';
+  */
+ export const PSEUDO_CHAPTER_MAX_PAGES = 60;
+ 
++// One tryBodyFallback invocation only. Never keep these rows on a cursor or in the query cache.
++type IndexAttempt = { batch?: BodySearchBatch; paths?: string[]; revision?: string };
+ export class LibraryBodyContour {
+     constructor(public readonly host: LibraryRetriever) {}
+ 
+@@ -318,7 +320,8 @@ export class LibraryBodyContour {
+         qs.deferredBodySearch = undefined;
+         qs.bodyLinearDeferred = false;
+         qs.execution?.reportProgress?.('translations');
+-        let bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true));
++        const attempt: IndexAttempt = {};
++        let bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true, false, false, attempt));
+         if (opts.bookSearch) {
+             const paths = new Set(opts.bookTranslationPaths ?? []);
+             if (!opts.bookPdfPath || !paths.size) return null;
+@@ -347,22 +350,32 @@ export class LibraryBodyContour {
+         if (!qs.bodyLinearDeferred) {
+             if (opts.forceBodySearch !== true || !qs.exhaustiveCoverage || result.cursor) return result;
+             // A forced pass with no shelf has nowhere to publish a deferred supplement.
+-            const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, false, true));
++            const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, false, true, true, attempt));
+             return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
+                 all, opts, before, scoreTokens, concepts, qs, cursorSearchPath)) : result;
+         }
+         qs.bodyLinearDeferred = false;
+-        const requirements = searchRequirements(concepts, qs);
++        // Keep the delivery validator's ownership, chapter and support-page checks.
++        // A heading alone cannot release the supplement. Validate the current PDF
++        // pages on copies so a rejected draft cannot mutate the answer or cursor.
++        const fresh = result.hits.filter(hit => !before.hits.includes(hit) && !hit.outlineNoteFallback
++            && !!hit.filePath && typeof hit.heading === 'string');
++        const checked = validateSearchBundle({
++            note: null, source: 'library', hits: fresh.map(hit => ({...hit})),
++            comparisonParticipants: result.comparisonParticipants ?? result.cursor?.comparisonParticipants,
++        }, concepts, qs);
+         const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+-        // Only release the first result when the actual extracted page, not
+-        // just an index snippet, proves the query. Otherwise retain the old
+-        // synchronous path and let the linear pass choose the answer.
+-        const direct = result.hits.some(hit => !before.hits.includes(hit) && hit.source !== 'section'
+-            && assessRetrieval('', hit.text, requirements, query,
+-            (hit.pdfPage ? { pages: [{ page: hit.pdfPage, text: hit.text }] } : undefined)).status === 'direct');
++        const requirements = searchRequirements(concepts, qs);
++        const direct = !checked.additionalNotFound && checked.hits.some(hit => {
++            if (hit.source === 'section' || hit.retrievalQuality?.status !== 'direct') return false;
++            if ((hit.retrievalQuality.evidencePages?.length ?? 0) > 1) return true;
++            return assessRetrieval('', hit.text, requirements, query,
++                hit.pdfPage ? {pages:[{page:hit.pdfPage, text:hit.text}]} : undefined).status === 'direct';
++        });
++        qs.execution?.diagnostics?.record('body.firstProof', {direct, cursor: !!result.cursor, pages: fresh.length});
+         if (!result.cursor || !direct) {
+             const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope,
+-                false, opts.forceBodySearch === true && qs.exhaustiveCoverage === true, true));
++                false, opts.forceBodySearch === true && qs.exhaustiveCoverage === true, true, attempt));
+             return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
+                 all, opts, before, scoreTokens, concepts, qs, cursorSearchPath)) : result;
+         }
+@@ -412,6 +425,7 @@ export class LibraryBodyContour {
+         allowDeferredSupplement = false,
+         exhaustiveSupplement = false,
+         resumeDeferredSupplement = false,
++        attempt?: IndexAttempt,
+     ): Promise<BodyMatch[]> {
+         qs.execution?.check();
+         const scanStarted = Date.now();
+@@ -621,13 +635,54 @@ export class LibraryBodyContour {
+                 }
+                 if (transPaths.length > 0) {
+                     const indexStart = Date.now();
+-                    qs.execution?.diagnostics?.record('index.begin', {files:transPaths.length});
+-                    const batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
+-                    indexedMatches = batch.matches?.length;
+-                    qs.execution?.diagnostics?.record('index.end', {indexedMatches, elapsedMs:Date.now()-indexStart});
+-                    bodyMatches = batch.matches;
++                    const requirements = allowDeferredSupplement && (opts.deepMode || opts.forceBodySearch)
++                        && !opts.forceBook && qs.execution ? searchRequirements(concepts, qs) : [];
++                    const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
++                    const canExtract = (m: BodyMatch) => {
++                        const proof = m.chapterEvidence;
++                        if (proof?.verified && !proof.telescopePartial && proof.pages.length > 1
++                            && planHardIdx?.every(i => proof.perConcept[i])) return true;
++                        return assessRetrieval('', m.snippet, requirements, query).status === 'direct';
++                    };
++                    if (requirements.length && qs.exhaustiveCoverage && qs.firstProofAt && !domainScope?.scopeFiles
++                        && !opts.rescueRound && qs.se.bodyLinearFallbackEnabled !== false && attempt) {
++                        bodySearchOpts.firstProofAt = qs.firstProofAt;
++                        bodySearchOpts.canExtract = canExtract;
++                    }
++                    const revision = () => [this.host.chapterCacheGeneration, this.host.translationIndex.searchRevision,
++                        bodySearchCache.searchRevision].join('/');
++                    const stamp = revision();
++                    const previous = resumeDeferredSupplement && attempt?.revision === stamp
++                        && attempt.paths?.length === transPaths.length && transPaths.every((p: string,i: number) => p === attempt.paths![i])
++                        ? attempt.batch : undefined;
++                    let batch: BodySearchBatch;
++                    if (previous) {
++                        const tail = previous.remainingPaths;
++                        qs.execution?.diagnostics?.record('index.reused', {files:transPaths.length - (tail?.length ?? 0)});
++                        if (tail?.length) {
++                            qs.execution?.diagnostics?.record('index.resume', {files:tail.length});
++                            const rest: BodySearchBatch = await awaitSearch(qs.execution,
++                                () => bodySearchCache.searchBatch(tail, concepts, bodySearchOpts));
++                            const combined = [...previous.matches,...rest.matches].sort((a,b) => b.score - a.score);
++                            batch = {...previous, remainingPaths:undefined,
++                                matches: concentrationMode ? combined : combined.slice(0,bodySearchOpts.maxResults)};
++                        } else batch = previous;
++                    } else {
++                        qs.execution?.diagnostics?.record('index.begin', {files:transPaths.length});
++                        batch = await awaitSearch(qs.execution, () => bodySearchCache.searchBatch(transPaths, concepts, bodySearchOpts));
++                        qs.execution?.diagnostics?.record('index.end', {indexedMatches:batch.matches.length, elapsedMs:Date.now()-indexStart});
++                        if (attempt && allowDeferredSupplement && stamp === revision()) {
++                            attempt.batch = batch;
++                            attempt.paths = transPaths.slice();
++                            attempt.revision = stamp;
++                        }
++                    }
++                    indexedMatches = batch.matches.length;
++                    // Merging and domain boosts mutate the working scores.
++                    bodyMatches = batch.matches.map(m => ({...m}));
++                    if (batch.remainingPaths?.length) qs.bodyLinearDeferred = true;
+                     DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
+-                        filesScanned: transPaths.length,
++                        filesScanned: transPaths.length - (batch.remainingPaths?.length ?? 0),
+                         matchesFound: bodyMatches.length,
+                     });
+                     // [FIX P2-12 / OVERHAUL] ЧАСТИЧНЫЙ фолбэк при непустом
+@@ -737,12 +792,7 @@ export class LibraryBodyContour {
+                         && (opts.forceBodySearch !== true || allowDeferredSupplement || resumeDeferredSupplement || exhaustiveSupplement)
+                         && (exhaustiveSupplement || !Array.isArray(batch.conceptHitMask) || batch.conceptHitMask.length !== concepts.length
+                             || batch.conceptHitMask.every((hit: boolean) => hit))) {
+-                        const requirements = allowDeferredSupplement && opts.deepMode === true && !opts.forceBook && qs.execution
+-                            ? searchRequirements(concepts, qs) : [];
+-                        const query = qs.roleTelemetry?.tokens.map(t => t.token).join(' ') ?? '';
+-                        const canDefer = requirements.length > 0 && bodyMatches.some(m =>
+-                            assessRetrieval('', m.snippet, requirements, query).status === 'direct');
+-                        if (canDefer) {
++                        if (batch.remainingPaths?.length || (requirements.length && bodyMatches.some(canExtract))) {
+                             qs.bodyLinearDeferred = true;
+                             DebugLogger.lib?.info?.('body linear supplement deferred until after first verified result');
+                         } else try {
+@@ -1460,6 +1510,7 @@ export class LibraryBodyContour {
+                 // лучшего кластера концептов), свёрнутый в tooltip-блок ±10 слов.
+                 // Дедуп по главам (dedupeBodyShelfByChapter) мутирует те же
+                 // записи — сниппет лучшей страницы остаётся у выжившей записи.
++                bodyEvidenceText: p.m.chapterEvidence?.pages.length ? undefined : p.m.snippet,
+                 matchExcerpt: buildMatchContextExcerpt(p.m.snippet, scoreTokens) || undefined,
+             };
+             pairOf.set(entry, p);
+@@ -1522,7 +1573,7 @@ export class LibraryBodyContour {
+         // Записи без outline-резолва (за REVERSE_LOOKUP_LIMIT) остаются
+         // постраничными — поведение не хуже исходного.
+         if (opts.requirements?.length) for (const entry of shelf) {
+-            const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n') ?? entry.matchExcerpt ?? '';
++            const support = entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n') || entry.bodyEvidenceText || entry.matchExcerpt || '';
+             entry.retrievalQuality = assessRetrieval(entry.heading, support, opts.requirements, opts.qualityQuery ?? '', shelfProximityContext(entry));
+         }
+         // Chapter mode collapses each engine to one row before the two lanes
+@@ -1632,14 +1683,6 @@ export class LibraryBodyContour {
+                 return b.score - a.score;
+             });
+             // Позиционные флаги — по НОВЫМ индексам (паритет дедупа).
+-            for (let i = 0; i < finalShelf.length; i++) {
+-                opts.execution?.check();
+-                if (opts.execution?.needsYield()) await opts.execution.yield();
+-
+-                finalShelf[i].visited = i === 0;
+-                finalShelf[i].currentPage = i === 0 ? finalShelf[i].page : undefined;
+-                finalShelf[i].isTopMatch = i < 3 && finalShelf[i].retrievalQuality?.status === 'direct';
+-            }
+             concentrationTopPair = finalShelf.length > 0
+                 ? (pairOf.get(finalShelf[0]) ?? null) : null;
+             DebugLogger.lib?.info?.('[Ф2b] bodyBuildShelf: концентрационная полка', {
+@@ -1660,7 +1703,12 @@ export class LibraryBodyContour {
+         // [Ф2b] За флагом — пара топ-ГЛАВЫ (после G-пересортировки), а не
+         // глобально лучшей CD-страницы: G-множитель coPages может поднять
+         // многостраничную главу над одностраничной (поведение V7).
++        // For species + one clinical subject compare concentration inside a proof tier.
++        // Preserve phrase/aspect ordering for complex queries and avoid comparing linear and CD scales.
+         if (opts.bookSearch) finalShelf.sort(compareBookShelfEntries);
++        else if (concentrationMode && concentrationForSpecies(opts.requirements ?? []))
++            finalShelf.sort((a,b) => compareSpeciesConcentration(a,b)
++                || qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+         else finalShelf.sort((a, b) => qualityRank(b.retrievalQuality) - qualityRank(a.retrievalQuality));
+         // ── [KS-4 / P0-d / Спринт 1 §3.8] КАП ПОЛКИ BODY-ПУТИ ─────────────────
+         // До фикса полка строилась без maxHits-капа (сотни записей в dropdown;
+@@ -1701,7 +1749,7 @@ export class LibraryBodyContour {
+             } catch { opts.execution?.check(); /* телеметрический вызов — не имеет права ломать полку */ }
+         }
+ 
+-        if (opts.bookSearch) for (let i = 0; i < finalShelf.length; i++) {
++        for (let i = 0; i < finalShelf.length; i++) {
+             finalShelf[i].visited = i === 0;
+             finalShelf[i].currentPage = i === 0 ? finalShelf[i].page : undefined;
+             finalShelf[i].isTopMatch = i < 3 && finalShelf[i].retrievalQuality?.status === 'direct';
+diff --git a/library/LibraryQueryState.ts b/library/LibraryQueryState.ts
+index c05338a..b0617d6 100644
+--- a/library/LibraryQueryState.ts
++++ b/library/LibraryQueryState.ts
+@@ -41,6 +41,7 @@ export interface QueryState {
+     bodyLinearScanMemo?: Map<string, Map<string, import('./BodySearch').BodyMatch[]>>;
+     /** Supplemental linear search, continued after a verified foreground hit. */
+     exhaustiveCoverage?: boolean;
++    firstProofAt?: number;
+     deferredBodySearch?: (execution?: import('./SearchExecution').SearchExecution) => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
+     bodyLinearDeferred?: boolean;
+     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
+diff --git a/library/LibraryRetriever.ts b/library/LibraryRetriever.ts
+index 89dc8e7..28576e1 100644
+--- a/library/LibraryRetriever.ts
++++ b/library/LibraryRetriever.ts
+@@ -1599,6 +1599,7 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+         execution.diagnostics = this.searchDiagnostics?.start(execution.requestId,
+             typeof input === 'string' ? input : input?.basename ?? '', {
+                 deep: opts.deepMode === true, bodyOnly: opts.forceBodySearch === true,
++                telescope: !!opts.telescope, selectedBook: !!opts.bookSearch,
+                 forceLibrary: opts.forceLibraryMode === true, book: opts.forceBook,
+             }, execution.signal);
+         // [FIX C1.2 / OVERHAUL = noteGatherViaBasename, ВП-4] TFile-вход
+@@ -1643,9 +1644,15 @@ export class LibraryRetriever implements Retriever, ShelfNavigator, ChapterReade
+         // перекрывающиеся запросы не затирают состояние друг друга (R-4/R-5).
+         const searchSettings = this.getSearchEngineSnapshot();
+         execution.setSliceBudget?.(searchSettings.sliceBudgetMs);
++        execution.diagnostics?.record('search.settings', {
++            concentration: !!opts.bookSearch || searchSettings.deepSearchConcentrationMode === true,
++            linearSupplement: searchSettings.bodyLinearFallbackEnabled !== false,
++        });
+         this.translationIndex?.applyCacheLimits?.(searchSettings.parsedFileCacheSize, searchSettings.queryCacheSize);
+         const qs: QueryState = {
+             execution,
++            // Reserve time for extraction and validation after a ranked prefix.
++            firstProofAt: requestedAt + (opts.forceBodySearch ? 12000 : 3000),
+             exhaustiveCoverage: !opts.forceBook && !opts.forceLibraryMode && opts.rescueRound !== true
+                 && (opts.forceBodySearch === true || (opts.deepMode === true
+                     && (opts.deferredExtendedPass ?? searchSettings.deferredExtendedPass) === true)),
+diff --git a/library/LibraryRetrieverTypes.ts b/library/LibraryRetrieverTypes.ts
+index df679ea..c60fb8d 100644
+--- a/library/LibraryRetrieverTypes.ts
++++ b/library/LibraryRetrieverTypes.ts
+@@ -418,6 +418,8 @@ export interface ShelfEntry {
+      * обратную совместимость старых курсоров (версия курсора не поднимается).
+      */
+     matchExcerpt?: string;
++    /** Original page window for validation. matchExcerpt is display-only for new body rows. */
++    bodyEvidenceText?: string;
+     /**
+      * [Волна 11 / SHELF-CTX-BODY] Путь .translations.md, который body-движок
+      * РЕАЛЬНО читал при поиске (источник сниппета matchExcerpt). Проставляется
+diff --git a/library/LibraryUIController.ts b/library/LibraryUIController.ts
+index 7fb183f..c4356cd 100644
+--- a/library/LibraryUIController.ts
++++ b/library/LibraryUIController.ts
+@@ -1,7 +1,7 @@
+ import { sourceDocumentKind } from './SourceKind';
+ import { resolveSearchEngineSettings } from '../types/searchEngine';
+ import { searchCopy } from './SearchCopy';
+-import { chapterTitleBonus, chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
++import { concentrationForSpecies, compareSpeciesConcentration, chapterTitleBonus, chapterTitlePriority, shelfSourceKey, compareShelfNavigation, compareEvidencePriority } from './RetrievalQuality';
+ import { shelfPreview } from './ShelfPreview';
+ import { shelfDisplayText } from './ShelfDisplay';
+ import { prepareShelfNavigation } from './ShelfNavigation';
+@@ -1488,11 +1488,16 @@ export class LibraryUIController {
+             const sections = ['Книги', 'Статьи', 'Дополнительно', 'Без перевода PDF'];
+             const section = new Map<string, number>();
+             const classify = queryLow ? undefined : titlePriority;
++            const bySpecies = !queryLow && !footer.cursor?.bookSearch && concentrationForSpecies(requirements ?? [])
++                && shelf.some(e => Number.isFinite(e.chapterScore));
+             const priority = classify ? shelf.map(classify) : undefined;
+             const rank = (a: number, b: number) => {
+                 const x = shelf[a], y = shelf[b];
+-                if (priority && priority[a] !== priority[b]) return priority[b] - priority[a];
+                 if (queryLow || footer.cursor?.bookSearch) return 0;
++                if (bySpecies) {
++                    const diff = compareSpeciesConcentration(x,y);
++                    if (diff) return diff;
++                }
+                 return compareShelfNavigation(x, y) || compareEvidencePriority(x, y)
+                     || (y.score || 0) - (x.score || 0);
+             };
+@@ -1519,14 +1524,19 @@ export class LibraryUIController {
+                 const category = rows.every(i => shelf[i].hasTranslation === false) ? 3
+                     : owner?.kind === 'article' ? 1 : /\.translations\.md$/i.test(key) || !shelf[rows[0]].outlinePath ? 2 : 0;
+                 section.set(key, category);
+-                if (priority || (!queryLow && !footer.cursor?.bookSearch)) rows.sort(rank);
+-                leader.set(key, rows.find(eligible) ?? rows.find(i => !shelf[i].isReferences) ?? rows[0]);
++                if (!queryLow && !footer.cursor?.bookSearch) rows.sort(rank);
++                leader.set(key, rows.find(i => !shelf[i].isReferences) ?? rows[0]);
+             }
+             // Select a page by relevance before grouping, so articles remain reachable.
+             const keys = [...sources.keys()];
+             if (!queryLow && !footer.cursor?.bookSearch) keys.sort((a,b) => rank(leader.get(a)!, leader.get(b)!));
+             // Apply only inside each source after freezing book order.
+-            const boost = !queryLow && !footer.cursor?.bookSearch && !priority
++            if (priority) for (const [source, rows] of sources) {
++                rows.sort((a,b) => priority[b] - priority[a]);
++                leader.set(source,
++                    rows.find(eligible) ?? rows[0]);
++            }
++            const boost = !queryLow && !footer.cursor?.bookSearch && !priority && !bySpecies
+                 ? chapterTitleBonus(requirements ?? [], footer.cursor?.originalQuery ?? '') : undefined;
+             const reasons = new Map<number, string>();
+             if (boost) for (const rows of sources.values()) {
+diff --git a/library/RetrievalQuality.ts b/library/RetrievalQuality.ts
+index 72d2587..e2a2feb 100644
+--- a/library/RetrievalQuality.ts
++++ b/library/RetrievalQuality.ts
+@@ -341,7 +341,8 @@ export function shelfProximityContext(entry: ShelfEntry): ProximityContext | und
+     const proof = entry.originalBodyEvidence;
+     if (proof?.status === 'confirmed' && proof.current?.() !== false)
+         return { pages: proof.pages.map(p => ({ page: p.page, text: p.snippet })), chapter: { from: proof.from, to: proof.to, verified: true } };
+-    return entry.page && entry.matchExcerpt ? { pages: [{ page: entry.page, text: entry.matchExcerpt }] } : undefined;
++    const source = entry.bodyEvidenceText ?? entry.matchExcerpt;
++    return entry.page && source ? { pages: [{ page: entry.page, text: source }] } : undefined;
+ }
+ 
+ export function qualityRank(q?: RetrievalQuality): number {
+@@ -405,6 +406,19 @@ export function isShelfAlternative(q: RetrievalQuality | undefined, requirements
+ }
+ 
+ /** Within one book, preserve relevance tiers and then use chapter concentration. */
++export function concentrationForSpecies(requirements: readonly SearchRequirement[]): boolean {
++    return requirements.length === 2 && requirements.some(r => r.species)
++        && requirements.some(r => !r.species && r.subject);
++}
++
++/** Only compare verified CD scores with the same units. */
++export function compareSpeciesConcentration(a: ShelfEntry, b: ShelfEntry): number {
++    const score = (e: ShelfEntry) => e.retrievalQuality?.status === 'direct' && !e.needsSourceCheck
++        && !e.isReferences && !e.isLinear && Number.isFinite(e.chapterScore) ? e.chapterScore! : undefined;
++    const x = score(a), y = score(b);
++    return x === undefined ? (y === undefined ? 0 : 1) : y === undefined ? -1 : y - x;
++}
++
+ export function compareBookShelfEntries(a: ShelfEntry, b: ShelfEntry): number {
+     const tier = (e: ShelfEntry): number => {
+         const q = e.retrievalQuality;
+@@ -581,10 +595,12 @@ export function selectShelfEntries(entries: ShelfEntry[], requirements: readonly
+     const broad = requirements.find(r => broadAnatomicalSubject(r.source));
+     const filterDrafts = broad && requirements.some(r => r.anatomy)
+         && rows.some(e => navigationTier(e) >= 5);
++    const bySpecies = concentrationForSpecies(requirements);
+     return rows.filter(e => !(filterDrafts && e.needsSourceCheck && !e.relatedTopic && e.navigationContext !== 'parent' && e.navigationContext !== 'title'
+         && e.retrievalQuality?.reason === 'missing-required-concepts'
+         && e.retrievalQuality.matched.length === 1 && e.retrievalQuality.matched[0] === broad!.source))
+-        .sort(compareShelfNavigation).slice(0, capacity);
++        .sort((a,b) => (bySpecies ? compareSpeciesConcentration(a,b) : 0)
++            || compareShelfNavigation(a,b)).slice(0, capacity);
+ }
+ 
+ export function freshSearchBundle(bundle: LibraryBundle): LibraryBundle {
+@@ -738,10 +754,11 @@ export function validateSearchBundle(bundle: LibraryBundle, concepts: readonly C
+             const invalidParentProof = entry.parentCandidate === true && entry.originalBodyEvidence?.current?.() !== true;
+             const support = invalidParentProof ? '' : entry.chapterEvidence?.pages.map(p => p.snippet).join('\n\n')
+                 || (entry.originalBodyEvidence?.current?.() !== false ? entry.originalBodyEvidence?.pages?.map(p => p.snippet).join('\n\n') : undefined)
+-                || entry.retrievalQuality?.evidence || entry.matchExcerpt || '';
++                || entry.bodyEvidenceText || entry.retrievalQuality?.evidence || entry.matchExcerpt || '';
+             if (invalidParentProof) {
+                 entry.needsSourceCheck = true;
+                 entry.isWeakAlternative = true;
++                entry.bodyEvidenceText = undefined;
+                 entry.matchExcerpt = undefined;
+             }
+             if (!delivered && !support.trim()) entry.needsSourceCheck = true;
+diff --git a/library/SearchDiagnostics.ts b/library/SearchDiagnostics.ts
+index b1e50e4..b353aa2 100644
+--- a/library/SearchDiagnostics.ts
++++ b/library/SearchDiagnostics.ts
+@@ -188,6 +188,11 @@ export function searchSummary(history?: ReturnType<SearchDiagnosticsStore['snaps
+     const lines = ['Запрос №' + run.requestId + ' · ' + new Date(run.startedAt).toLocaleTimeString()];
+     const initial = point('library.checked');
+     if (initial) lines.push('Первичная проверка библиотеки · ' + initial.ms + ' мс');
++    const prefix = point('index.prefix');
++    if (prefix) lines.push('Ранняя проверка главы · ' + prefix.ms + ' мс · осталось файлов ' + prefix.data.remaining);
++    const proof = point('body.firstProof');
++    if (proof) lines.push('Проверка текста · ' + proof.ms + ' мс · ' +
++        (proof.data.direct ? 'совпадение подтверждено' : 'нужен добор'));
+     const preview = point('preview.sent')?.data;
+     if (preview) lines.push('Предпросмотр отправлен · ' + preview.elapsedMs + ' мс из ' + preview.target + ' мс · глав ' + preview.count);
+     const ready = point('delivery')?.data;
+diff --git a/library/SearchWorkspaceInteraction.ts b/library/SearchWorkspaceInteraction.ts
+index 6d3d7f3..fa6751a 100644
+--- a/library/SearchWorkspaceInteraction.ts
++++ b/library/SearchWorkspaceInteraction.ts
+@@ -39,7 +39,9 @@ export function trackSearchWorkspaceInteraction(workspace: Workspace, mainWindow
+     const leafRef = workspace.on('active-leaf-change', refreshLeaf);
+     refreshLeaf();
+ 
+-    const current = () => reading || Date.now() - lastActivity < 180;
++    // Give a newly opened document time to settle. An idle reader should not
++    // force every search slice into interactive throttling indefinitely.
++    const current = () => Date.now() - lastActivity < (reading ? 1200 : 180);
+     isBusy = current;
+     return () => {
+         if (isBusy === current) isBusy = undefined;
+diff --git a/tests/deep-recovery.test.cjs b/tests/deep-recovery.test.cjs
+new file mode 100644
+index 0000000..19b3c49
+--- /dev/null
++++ b/tests/deep-recovery.test.cjs
+@@ -0,0 +1,123 @@
++const {test}=require('node:test'), assert=require('node:assert/strict');
++const {load,methodClass,DebugLogger,u}=require('./runtime.cjs');
++const {assessRetrieval,searchRequirements,validateSearchBundle,qualityRank,chapterTitlePriority,chapterTitleBonus}=load('library/RetrievalQuality');
++const {SearchExecution}=load('library/SearchExecution');
++const {collectChapterMatches}=load('library/ChapterSearch');
++const {concentrationPageScore}=load('library/LibraryBodySearchScoring');
++const C=methodClass('library/LibraryBodyContour.ts','LibraryBodyContour',['tryBodyFallback','acquireBodyMatches','appendChapterSupport','emergencyIdfRerank','bodyBuildShelf'],{...load('library/LibraryBodySearchScoring'),...load('library/LibraryShelfFinalizer'),...u,...load('library/LibrarySearchPlanner'),isMainConcept:c=>c.isMain,LINEAR_L1_MAX_FILES_DEFAULT:60,DebugLogger,assessRetrieval,searchRequirements});
++const concepts=['кролики','ретикулоциты'].map((source,i)=>({source,terms:[source],class:i?'entity':'species',isMain:!!i,weight:1,synonyms:[]}));
++const both='Кролики. Ретикулоциты.';
++function row(id,page,snippet,score){
++ return {pdfPath:id+'.pdf',transFilePath:id+'.md',page,snippet,perConcept:concepts.map(c=>snippet.toLowerCase().includes(c.source)),score};
++}
++async function run(name,deepMode,forceBodySearch){
++ const c=new C(),qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution(),exhaustiveCoverage:deepMode||forceBodySearch};
++ const pages=[row('A',7,'Кролики. Кролики. Кролики.',4),row('A',8,name==='same'?both:'Ретикулоциты.',5)];
++ if(name==='mixed')pages.push(row('B',9,both,1));
++ const matches=await collectChapterMatches(pages,[0,1],1,async(file,page)=>name==='boundary'?null:{from:file==='A.pdf'?7:9,to:file==='A.pdf'?8:9,verified:true});
++ let scans=0,linear=[],pick='';
++ c.host={DEFAULT_MAX_HITS:5,makeCiteWithAlias:()=>'',plugin:{settings:{},bodySearchCache:{getDfCorpus:()=>null,searchBatch:async()=>{
++   scans++;return {conceptHitMask:[true,true],matches:structuredClone(matches)};
++ }}},translationIndex:{getAllTransPathsSync:()=>['A.md','B.md'],findRareTerms:async(_,opts)=>{linear.push(opts.fullScan?'full':'limited');return []}}};
++ c.gatherDeepFromBodyMatches=async(m,o,b)=>{
++   const a=m[0];pick=a.pdfPath;
++   const r={...b,cursor:{shelf:[]},hits:[{filePath:a.transFilePath,heading:'H',source:'pdf',pdfName:a.pdfPath,text:a.snippet,pdfPage:a.page}]};
++   c.appendChapterSupport(r,a.chapterEvidence,{bookName:'A',outlinePath:a.transFilePath,heading:'H',pdfLinktext:a.pdfPath});return r;
++ };
++ const result=await c.tryBodyFallback(concepts,{deepMode,forceBodySearch},{hits:[]},[],qs);
++ const delivered=validateSearchBundle({source:'library',hits:result?.hits??[]},concepts,qs);
++ assert.equal(scans,1);
++ if(name==='boundary'){
++   assert.equal(delivered.hits.length,0);
++   assert.equal(linear.length,1);
++ }else{
++   assert.equal(pick,'A.pdf');
++   assert.ok(delivered.hits.some(h=>h.retrievalQuality?.status==='direct'));
++   assert.equal(linear.length,0);
++   assert.equal(typeof qs.deferredBodySearch,'function');
++ }
++}
++async function shelf(bookSearch,alternative,proof){
++ const p=new C();
++ p.host={plugin:{},kindCache:new Map(),DEFAULT_MAX_HITS:6,chapterMap:{
++  resolveConcentrationChapterForPdfPage:async(pdf,page)=>{const heading=page===7?'Кролики':alternative;
++   return {outlinePath:'book.md',bookName:'Book',heading,chapterTitle:heading,headingRaw:heading,chapterFrom:page,chapterTo:page}},
++  bodyMatchHeading:(_,outline)=>outline.heading},makeCiteWithAlias:()=>'',computeMatchedTerms:()=>[],noteName:()=> 'Book'};
++ p.resolvePseudoChapterFiles=async()=>new Map();
++ const matches=[12,1].map((n,i)=>{
++  const text=('Кролики. '.repeat(n)+'Ретикулоциты. ').padEnd(500,' ');
++  return {...row('book',7+i,text,1),cdScore:concentrationPageScore(text.toLowerCase(),concepts).cd};
++ });
++ const grouped=proof?await collectChapterMatches(matches,[0,1],1,async(pdf,page)=>({from:page,to:page,verified:true}),undefined,bookSearch):matches;
++ const result=await p.bodyBuildShelf(grouped,concepts.map(c=>c.source),concepts,{bookSearch,forceBook:bookSearch?'book.md':undefined,concentrationMode:true,maxHits:6,requirements:searchRequirements(concepts)});
++ assert.equal(result.top.page,7);
++ assert.equal(result.shelf.length,2);
++ assert.deepEqual(result.shelf.filter(e=>e.visited).map(e=>e.page),[7]);
++ assert.equal(result.shelf[0].retrievalQuality.status,'direct');
++ const final=load('library/RetrievalQuality').selectShelfEntries(result.shelf,searchRequirements(concepts),Infinity,bookSearch);
++ assert.equal(final[0].page,7);
++}
++for(const name of ['same','split','mixed','boundary'])for(const flags of [[true,false],[true,true],[false,true]])
++ test('chapter gate '+name+' deep/force '+flags,()=>run(name,...flags));
++for(const b of [false,true])for(const alt of ['Ретикулоциты','Гематология'])for(const proof of [true,false])
++ test('concentration and visit book='+b+' proof='+proof+' '+alt,()=>shelf(b,alt,proof));
++test('early index return records exactly the unvisited tail',async()=>{
++ const Cache=methodClass('library/BodySearchCache.ts','BodySearchCache',['searchBatch'],{
++  ...u,...require('./runtime.cjs').score,...load('library/ChapterSearch'),DebugLogger,concentrationPageScore,
++  referencesPagesOf:()=>new Set(),REFERENCE_FP_CAP:20});
++ const p=new Cache();
++ const pages=new Map([[1,{ru:'',en:'rabbits '+ 'other '.repeat(50)}]]);
++ Object.assign(p,{cache:{},cacheGen:0,refExcludedTotal:0,refFalsePositives:[],getDfCorpus:()=>null,
++  get:async path=>({pdfPath:path+'.pdf',pagesCount:1,termPages:new Map([['rabbit',[1]]])}),
++  getPagesMapCached:async()=>pages});
++ const paths=['A','B','C'],query=[{...concepts[0],terms:['rabbit','rabbits']}];
++ const opts={firstProofAt:1,hardConceptIdx:[0],minConcepts:1,driverConceptIdx:0};
++ const batch=await p.searchBatch(paths,query,{...opts,canExtract:()=>true});
++ assert.deepEqual(batch.remainingPaths,['B','C']);assert.equal(batch.matches.length,1);
++ assert.equal((await p.searchBatch(paths,query,{...opts,canExtract:()=>false})).matches.length,3);
++});
++for(const invalidate of [false,true])test('rejected page resumes safely, invalidation='+invalidate,async()=>{
++ const c=new C(),calls=[],qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution(),firstProofAt:1,exhaustiveCoverage:true};
++ const cache={searchRevision:0,getDfCorpus:()=>null,searchBatch:async(paths,terms,opts)=>{
++  calls.push([...paths]);
++  const first=calls.length===1;
++  if(first)assert.ok(opts.canExtract(row('A',1,both,4)));
++  return {matches:[row(first?'A':'B',1,both,first?4:6)],conceptHitMask:[true,true],remainingPaths:first?['B']:undefined};
++ }};
++ c.host={DEFAULT_MAX_HITS:5,plugin:{settings:{},bodySearchCache:cache},
++  translationIndex:{getAllTransPathsSync:()=>['A','B'],findRareTerms:async()=>[]}};
++ let round=0;
++ c.gatherDeepFromBodyMatches=async(m,o,b)=>{
++  if(!round++ && invalidate)cache.searchRevision++;
++  return {...b,cursor:{shelf:[]},hits:[{source:'pdf',filePath:'A.md',heading:'A',pdfName:'A.pdf',pdfPage:1,text:'other'}]};
++ };
++ await c.tryBodyFallback(concepts,{deepMode:true},{hits:[]},[],qs);
++ assert.deepEqual(calls,[['A','B'],invalidate?['A','B']:['B']]);
++ assert.equal(qs.deferredBodySearch,undefined);
++});
++test('idle PDF stops throttling, wheel restores it',t=>{
++ let time=1;t.mock.method(Date,'now',()=>time);
++ const win=new EventTarget();
++ const stop=load('library/SearchWorkspaceInteraction').trackSearchWorkspaceInteraction({
++  activeLeaf:{view:{getViewType:()=>'pdf'}},iterateAllLeaves(){},on(){},offref(){}},win);
++ try{
++  const run=new SearchExecution();time=2000;assert.equal(run.isInteractionBusy(),false);
++  win.dispatchEvent(new Event('wheel'));assert.equal(run.isInteractionBusy(),true);
++ }finally{stop()}
++});
++for(const defect of ['other-pdf','other-heading','missing-page','outside'])test('do not release joint proof: '+defect,async()=>{
++ const c=new C(),qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution()};
++ let linear=0,index=0;
++ const pages=[{page:7,text:'Кролики.'},{page:8,text:'Ретикулоциты.'}];
++ const chapter={from:defect==='outside'?8:7,to:8,verified:true,perConcept:[true,true],
++  pages:pages.map(p=>({...p,snippet:p.text}))};
++ c.host={DEFAULT_MAX_HITS:5,plugin:{settings:{},bodySearchCache:{getDfCorpus:()=>null,
++  searchBatch:async()=>{index++;return {matches:[{...row('A',8,pages[1].text,2),chapterEvidence:chapter}],conceptHitMask:[true,true]}}}},
++  translationIndex:{getAllTransPathsSync:()=>['A.md'],findRareTerms:async()=>{linear++;return []}}};
++ c.gatherDeepFromBodyMatches=async(m,o,b)=>({...b,cursor:{shelf:[]},hits:pages.slice(defect==='missing-page'?1:0).map(p=>({
++  filePath:'A.md',heading:p.page===7&&defect==='other-heading'?'Y':'X',source:p.page===7?'section':'pdf',
++  pdfName:p.page===7&&defect==='other-pdf'?'B.pdf':'A.pdf',pdfPage:p.page,text:p.text,proximityContext:{pages,chapter}
++ }))});
++ await c.tryBodyFallback(concepts,{deepMode:true},{hits:[]},[],qs);
++ assert.equal(qs.deferredBodySearch,undefined);assert.equal(linear,1);assert.equal(index,1);
++});
