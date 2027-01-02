@@ -1,0 +1,274 @@
+diff --git a/DEEP-V22.10-RU.md b/DEEP-V22.10-RU.md
+new file mode 100644
+index 0000000..711fa97
+--- /dev/null
++++ b/DEEP-V22.10-RU.md
+@@ -0,0 +1,40 @@
++# v22.10 · Обновление полки при автоматическом переходе к поиску по тексту
++
++Для проекта на v22.9 из PR #33 используйте Shelf-v22.10-overlay.zip или Shelf-v22.10.patch. Search-v22.10-source.zip содержит комплект исходников поиска. Для установки в Obsidian нужна сборка полного проекта.
++
++## Диагностика случая «кролики ретикулоциты»
++
++В выгрузке один запрос с deep=true, bodyOnly=false. Отдельный успешный принудительный поиск описан пользователем. Временем отмены нельзя доказать причину отмены.
++
++| Секунды | Событие |
++|---:|---|
++| 15,410 | Провайдер оглавлений вернул 145 файлов |
++| 20,012 | Предпросмотр из 9 строк |
++| 26,465 | Индекс прерван на первом достаточном совпадении после 3 из 41 файлов |
++| 39,155 | Выдача 12 строк |
++| 39,158 | В запросе к модели обнаружен полный фрагмент со страницы 31 |
++| 39,161 | Запущен полный обход 340 файлов |
++| 40,755 | Завершены две партии по 3 файла без кандидатов |
++| 47,485 | Индекс третьей партии дал 4 совпадения. Линейный поиск задержал проверку и публикацию |
++| 80,084 | Внутри третьей партии ещё шло сопоставление страниц |
++| 81,017–81,029 | Отмена, завершено 6 из 340 файлов |
++
++Все строки снимка относятся к начальной выдаче. До отмены нет события проверки третьей партии. Принадлежность четырёх совпадений конкретным книгам неизвестна. Данных об отклонении LEUKON по оценке нет. Файл запроса и тексты пользователя не включены в PR.
++
++## Изменения
++
++После успешного раннего ответа обычного поиска с автоматическим углублением сохраняются пути необработанной части индекса. Полный обход раньше начинал общую очередь заново. Теперь сначала читаются оставшиеся индексные кандидаты небольшими партиями. Каждая партия проходит проверку и обычный механизм слияния полки. Выбранный источник сохраняется. При установленном бюджете времени после половины бюджета новые ускоренные партии не запускаются. При ограничении размера партии обрабатывается один файл за раз.
++
++Затем выполняется обычный полный обход, включая поиск пропусков индекса. При этом возможны повторные обращения к индексу. Счётчик полного покрытия не увеличивается за предварительное чтение. Не менялись принудительный поиск по тексту, формула концентрации и порог подтверждения. Изменение рассчитано на время появления дополнительных глав после первого ответа, не на сокращение времени самого ответа.
++
++Кнопка Deep сохраняет курсор до создания снимка состояния в sendMessage. Новый поиск в том же канале отменяет старую задачу. Предыдущая полка может быть восстановлена при прерывании или пустом ответе, прежняя фоновая задача при этом не возобновляется.
++
++В журнале coverage.index-preview показывает checked, total, candidates, verified, added и updated. Ошибка ускоренной партии отмечается coverage.index-preview-error. Полный обход остаётся доступен. request.superseded отмечает замену активного поиска в том же канале.
++
++## Проверки
++
++68 целевых проверок прошли. Новые тесты проверяют продолжение после смены ревизии индекса, публикацию до линейного прохода с сохранением курсора и покрытия, передачу исходного вопроса из кнопки Deep и отмену только прежнего поиска. Проверка страницы 1062 использует синтетические данные.
++
++Сборка esbuild в полном проекте прошла. Ошибки TypeScript базового проекта сохраняются без новых диагностик. Нужна проверка в реальном хранилище. Ожидаемая последовательность при ранней остановке индекса — index.prefix, delivery, coverage.start, coverage.index-preview, затем обычные coverage.batch. Появление конкретной главы зависит от её наличия и доказательств в индексе.
++
++Общий прогон Node 24 с examples/medical-translations.json дал 917 успешных проверок вместо 913. Во всех 106 падениях названия совпадают с v22.9. Подсчёт по строкам вывода node --test --test-isolation=none tests/*.test.cjs.
+diff --git a/chat/ChatView.ts b/chat/ChatView.ts
+index 842a7e0..d2cfb90 100644
+--- a/chat/ChatView.ts
++++ b/chat/ChatView.ts
+@@ -6678,8 +6678,8 @@ export class ChatView extends ItemView {
+             if (!rawQuestion) return;  // user cancelled
+         }
+ 
+-        // Теперь безопасно сбросить pinned cursor — мы начинаем свежий поиск.
+-        this.libraryCursor = null;
++        // sendMessage snapshots the previous shelf before resetting it for Deep.
++        // Keep the live cursor here so an empty or aborted retry can restore it.
+ 
+         // Кладём rawQuestion в inputTextArea — sendMessage reads from there.
+         this.inputTextArea.value = rawQuestion;
+diff --git a/library/LibraryBodyContour.ts b/library/LibraryBodyContour.ts
+index 9b42331..8f87e54 100644
+--- a/library/LibraryBodyContour.ts
++++ b/library/LibraryBodyContour.ts
+@@ -320,6 +320,7 @@ export class LibraryBodyContour {
+         qs.deferredBodySearch = undefined;
+         qs.bodyLinearDeferred = false;
+         qs.execution?.reportProgress?.('translations');
++        qs.pendingIndexPaths = undefined;
+         const attempt: IndexAttempt = {};
+         let bodyMatches = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope, true, false, false, attempt));
+         if (opts.bookSearch) {
+@@ -409,6 +410,7 @@ export class LibraryBodyContour {
+             }
+         }
+         if (!result.cursor || !direct) {
++            qs.pendingIndexPaths = undefined;
+             const all = await awaitSearch(qs.execution, () => this.acquireBodyMatches(concepts, opts, qs, domainScope,
+                 false, opts.forceBodySearch === true && qs.exhaustiveCoverage === true, true, attempt));
+             return all.length ? await awaitSearch(qs.execution, () => this.gatherDeepFromBodyMatches(
+@@ -601,7 +603,14 @@ export class LibraryBodyContour {
+         const useCache = this.host.plugin.settings?.bodySearchCacheEnabled !== false;
+         const bodySearchCache = (this.host.plugin as any).bodySearchCache;
+         let bodyMatches: BodyMatch[] = [];
+-        if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
++        if (qs.coverageIndexOnly) {
++            const paths = domainScope?.scopeFiles;
++            if (!paths?.length || !useCache || !bodySearchCache?.searchBatch) return [];
++            const indexed: BodySearchBatch = await awaitSearch(qs.execution, () =>
++                bodySearchCache.searchBatch(paths, concepts, bodySearchOpts));
++            bodyMatches = indexed.matches.map(m => ({...m}));
++            indexedMatches = bodyMatches.length;
++        } else if (useCache && bodySearchCache && typeof bodySearchCache.searchBatch === 'function') {
+             try {
+                 // searchInFiles принимает transPaths первым аргументом.
+                 // scopeFiles (domain-scoped) или все translation paths.
+@@ -715,7 +724,11 @@ export class LibraryBodyContour {
+                     indexedMatches = batch.matches.length;
+                     // Merging and domain boosts mutate the working scores.
+                     bodyMatches = batch.matches.map(m => ({...m}));
+-                    if (batch.remainingPaths?.length) qs.bodyLinearDeferred = true;
++                    if (batch.remainingPaths?.length) {
++                        qs.bodyLinearDeferred = true;
++                        if (allowDeferredSupplement && !opts.forceBodySearch && qs.exhaustiveCoverage)
++                            qs.pendingIndexPaths = batch.remainingPaths.slice();
++                    }
+                     DebugLogger.lib?.info?.('tryBodyFallback: BodySearchCache used', {
+                         filesScanned: transPaths.length - (batch.remainingPaths?.length ?? 0),
+                         matchesFound: bodyMatches.length,
+diff --git a/library/LibraryExtendedPass.ts b/library/LibraryExtendedPass.ts
+index b70cd58..662ff10 100644
+--- a/library/LibraryExtendedPass.ts
++++ b/library/LibraryExtendedPass.ts
+@@ -2617,6 +2617,37 @@ export class LibraryExtendedPass {
+                 files: paths.length, domains, parentsPending, earlyBatchSize, batchSize, budgetMs, target, maxBytes,
+             });
+             const requirements = searchRequirements(ctx.concepts, qs);
++            // Publish indexed chapters before slow vocabulary scans. Full coverage
++            // remains authoritative for progress, completeness and resumption.
++            if (!checkpoint && qs.pendingIndexPaths?.length) {
++                const allowed = new Set(paths);
++                const tail = [...new Set(qs.pendingIndexPaths)].filter(path => allowed.has(path));
++                const width = maxBytes > 0 ? 1 : Math.min(batchSize, 8);
++                for (let i = 0; i < tail.length; i += width) {
++                    execution?.check();
++                    if (bundle.cursor !== cursor) return;
++                    if (budgetMs && Date.now() - started >= budgetMs / 2) break;
++                    const slice = tail.slice(i, i + width);
++                    const state: QueryState = {...qs, trace:null, coverageIndexOnly:true, pendingIndexPaths:undefined};
++                    try {
++                        const entries = await awaitSearch(execution, () => this.host.bodyContour.searchDomainShelfEntries(
++                            ctx.concepts, ctx.opts, ctx.scoreTokens, state, slice, false));
++                        execution?.check();
++                        if (bundle.cursor !== cursor) return;
++                        const verified = this.mergeDomainShelfEntries(entries, [], requirements);
++                        const progress = verified.length ? await this.runDeferredBodySearch(state, bundle, cursor,
++                            async function* () { yield verified; }) : undefined;
++                        execution?.diagnostics?.record('coverage.index-preview', {files:slice.length,
++                            checked:i + slice.length, total:tail.length, candidates:entries.length,
++                            verified:verified.length, added:progress?.added ?? 0, updated:progress?.updated ?? 0});
++                    } catch {
++                        execution?.check();
++                        execution?.diagnostics?.record('coverage.index-preview-error', {files:slice.length});
++                        break;
++                    }
++                    if (execution?.needsYield()) await execution.yield();
++                }
++            }
+             let offset = coverage.filesFinished;
+             while (offset < paths.length || parentsPending) {
+                 execution?.check();
+diff --git a/library/LibraryQueryState.ts b/library/LibraryQueryState.ts
+index b0617d6..78716c7 100644
+--- a/library/LibraryQueryState.ts
++++ b/library/LibraryQueryState.ts
+@@ -44,6 +44,9 @@ export interface QueryState {
+     firstProofAt?: number;
+     deferredBodySearch?: (execution?: import('./SearchExecution').SearchExecution) => AsyncIterable<import('./LibraryRetrieverTypes').ShelfEntry[]>;
+     bodyLinearDeferred?: boolean;
++    /** Unvisited index paths from an early answer. Never persisted on a cursor. */
++    pendingIndexPaths?: string[];
++    coverageIndexOnly?: boolean;
+     /** Explicit source scope shared by retrieval, fallbacks and shelf assembly. */
+     telescopeCount?: number;
+     forceBook?: string;
+diff --git a/library/SearchExecution.ts b/library/SearchExecution.ts
+index b74a689..e728735 100644
+--- a/library/SearchExecution.ts
++++ b/library/SearchExecution.ts
+@@ -244,7 +244,9 @@ export class SearchExecutionRegistry {
+     private channels = new Map<string, SearchExecution>();
+     begin(key = 'foreground', external?: AbortSignal, isInteractionActive?: () => boolean,
+         onProgress?: SearchProgressListener): SearchExecution {
+-        this.channels.get(key)?.cancel();
++        const previous = this.channels.get(key);
++        if (previous && !previous.signal.aborted) previous.diagnostics?.record('request.superseded');
++        previous?.cancel();
+         const execution = new SearchExecution(external, 8, isInteractionActive, onProgress);
+         this.channels.set(key, execution);
+         return execution;
+diff --git a/tests/chat-search-lifecycle.test.cjs b/tests/chat-search-lifecycle.test.cjs
+index 90cd8f6..634cca5 100644
+--- a/tests/chat-search-lifecycle.test.cjs
++++ b/tests/chat-search-lifecycle.test.cjs
+@@ -213,3 +213,29 @@ test('loading status updates text in place and ignores another or finished messa
+     chat.updateSearchLoadingText('current', 'Позднее событие');
+     assert.equal(content.textContent, 'Ищу по оглавлениям…');
+ });
++
++test('Deep button keeps the previous shelf until the send snapshot and reuses the original question', async()=>{
++ const C=methodClass('chat/ChatView.ts','ChatView',['handleForceDeepSearch']);
++ const cursor={cursorId:'old',shelf:[{heading:'First'}]};
++ const view=Object.assign(new C(),{libraryCursor:cursor,guardBusy:()=>false,guardDraft:()=>false,
++   lastUserQuery:'кролики ретикулоциты',lastRawQuestion:'Переключись на главу',inputTextArea:{}});
++ let called=false;
++ view.sendMessage=async()=>{
++   called=true;
++   assert.equal(view.libraryCursor,cursor);
++   assert.equal(view._forceBodySearchNext,true);
++   assert.equal(view.inputTextArea.value,view.lastUserQuery);
++ };
++ await view.handleForceDeepSearch('first');
++ assert.ok(called);
++});
++
++test('replacement cancels only the old background and leaves a diagnostic reason',()=>{
++ const registry=new SearchExecutionRegistry(), old=registry.begin('chat'), stages=[];
++ old.diagnostics={record:stage=>stages.push(stage)};
++ const coverage=old.forkBackground();
++ const next=registry.begin('chat');
++ assert.ok(coverage.signal.aborted);
++ assert.equal(next.signal.aborted,false);
++ assert.deepEqual(stages,['request.superseded']);
++});
+diff --git a/tests/deep-recovery.test.cjs b/tests/deep-recovery.test.cjs
+index 1cdc09c..8eb1c91 100644
+--- a/tests/deep-recovery.test.cjs
++++ b/tests/deep-recovery.test.cjs
+@@ -139,3 +139,21 @@ test('a second verified page defers the full scan and keeps the original shelf',
+  c.bodyBuildShelf=async(m,t,c,o)=>{assert.equal(o.requirements.length,2);assert.equal(o.qualityQuery,"");return {shelf}};
+  for await(const wave of qs.deferredBodySearch())assert.equal(wave,shelf);
+ });
++test('auto Deep resumes the exact unvisited index tail without a linear scan',async()=>{
++ const c=new C(),qs={se:{bodyLinearFallbackEnabled:true},execution:new SearchExecution(),firstProofAt:1,exhaustiveCoverage:true};
++ const calls=[];
++ const cache={searchRevision:0,getDfCorpus:()=>null,searchBatch:async(paths,terms,opts)=>{
++   calls.push(paths);
++   if(calls.length===1){cache.searchRevision++;return {matches:[row('A',31,both,4)],conceptHitMask:[true,true],remainingPaths:['B.md']};}
++   assert.equal(opts.firstProofAt,undefined);
++   return {matches:[row('B',1062,both,10)],conceptHitMask:[true,true]};
++ }};
++ c.host={DEFAULT_MAX_HITS:5,plugin:{settings:{},bodySearchCache:cache},translationIndex:{
++    getAllTransPathsSync:()=>['A.md','B.md'],findRareTerms:async()=>assert.fail('linear scan before index publication')}};
++ c.gatherDeepFromBodyMatches=async()=>({source:'library',cursor:{shelf:[]},hits:[
++   {source:'pdf',heading:'A',filePath:'A.md',pdfName:'A.pdf',pdfPage:31,text:both}]});
++ await c.tryBodyFallback(concepts,{deepMode:true},{hits:[]},[],qs);
++ assert.deepEqual(qs.pendingIndexPaths,['B.md']);
++ const rows=await c.acquireBodyMatches(concepts,{deepMode:true},{...qs,coverageIndexOnly:true},{scopeFiles:qs.pendingIndexPaths});
++ assert.equal(rows[0].page,1062);assert.equal(calls.length,2);
++});
+diff --git a/tests/library-coverage-queue.test.cjs b/tests/library-coverage-queue.test.cjs
+index 4de544f..fd7826a 100644
+--- a/tests/library-coverage-queue.test.cjs
++++ b/tests/library-coverage-queue.test.cjs
+@@ -149,3 +149,28 @@ test('cancellation before the first turn keeps coverage from opening files', (t)
+     assert.equal(f.cursor.searchCoverage.status, 'cancelled');
+     assert.deepEqual(events, [['coverage.terminal', 'cancelled']]);
+ });
++test('publish indexed chapter before the first full scan without advancing coverage or moving the cursor',async()=>{
++ const f=fixture(),first={outlinePath:'first.md',heading:'First',score:4,retrievalQuality:{status:'direct'}};
++ f.cursor.shelf=[first];f.cursor.currentIndex=0;
++ f.host.shelfAssembly={preResolveShelfTranslations:async()=>{}};
++ f.qs.pendingIndexPaths=[paths[20],paths[20],'excluded'];
++ f.qs.exhaustiveCoverage=true;
++ const scans=[],early=[];
++ f.host.bodyContour.searchDomainShelfEntries=async(c,o,t,state,selected,full)=>{
++   if(state.coverageIndexOnly){
++     early.push(...selected);
++     return [{outlinePath:'later.md',heading:'LEUKON',page:1062,score:100,retrievalQuality:{
++       status:'direct',reason:'local-source-evidence',matched:[concept.source],missing:[],weak:[]}}];
++   }
++   scans.push([full,selected,f.cursor.shelf.some(e=>e.page===1062),f.cursor.searchCoverage.filesFinished]);
++   return [];
++ };
++ await f.pass.runLibraryCoverage(f.ctx,f.bundle,f.cursor,false);
++ assert.deepEqual(early,[paths[20]]);
++ assert.deepEqual(scans[0].slice(2),[true,0]);
++ assert.ok(scans.every(s=>s[0]));
++ assert.deepEqual(scans.flatMap(s=>s[1]).sort(),paths.slice().sort());
++ assert.equal(f.cursor.shelf[f.cursor.currentIndex],first);
++ assert.equal(f.cursor.searchCoverage.filesFinished,45);
++ assert.ok(f.calls.some(([event,n])=>event==='published'&&n===1));
++});
